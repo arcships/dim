@@ -1231,9 +1231,9 @@ async fn node_workflow_files_enforces_project_and_original_row_package_authority
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_the_five_host_ports_through_the_product_owners() {
     use dim_agent_capabilities::{
-        execution_settings::ExecutionSettingsHost,
+        execution_settings::ExecutionSettingsRead,
         host::{ModelSelectionHost, ModelSelectionRequest, SelectableModelsHost},
-        prompt_suggestion::PromptSuggestionSettingsHost,
+        prompt_suggestion::PromptSuggestionSettingsRead,
         toolchain::ToolchainSourceHost,
     };
     let home = home();
@@ -1271,9 +1271,9 @@ async fn node_reads_the_five_host_ports_through_the_product_owners() {
     assert_eq!(
         reply,
         json!({
-            "execution": server.service::<ExecutionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
+            "execution": server.service::<dyn ExecutionSettingsRead>().unwrap().read(cancel.clone()).await.unwrap(),
             "toolchains": server.service::<ToolchainSourceHost>().unwrap().list(dim_agent_capabilities::Empty {}).unwrap(),
-            "suggestions": server.service::<PromptSuggestionSettingsHost>().unwrap().read(cancel.clone()).await.unwrap(),
+            "suggestions": server.service::<dyn PromptSuggestionSettingsRead>().unwrap().read(cancel.clone()).await.unwrap(),
             "models": models.selectable_models(cancel.clone()).await.unwrap(),
             "modalities": models.selectable_for_modality(cancel).await.unwrap()
         })
@@ -2787,8 +2787,8 @@ async fn node_skills_registration_uses_the_native_catalog_owner() {
 #[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
 async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
     use dim_agent_capabilities::{
-        prompt_sources::BasePromptSettingsHost, skills::SkillsInstructionsSettingsHost,
-        summary_strategy::SummaryPromptSettingsHost,
+        prompt_sources::BasePromptSettings, skills::SkillsInstructionsSettings,
+        summary_strategy::SummaryPromptSettings,
     };
     let home = home();
     let mut parts = session_typescript::fixture();
@@ -2820,9 +2820,9 @@ async fn node_reads_prompt_overrides_from_the_same_owner_as_native_consumers() {
                 .await,
         );
         let read = files_available(&mut client, "promptsettingsprobe.read", json!({})).await;
-        let base = server.service::<BasePromptSettingsHost>().unwrap();
-        let skills = server.service::<SkillsInstructionsSettingsHost>().unwrap();
-        let summary = server.service::<SummaryPromptSettingsHost>().unwrap();
+        let base = server.service::<dyn BasePromptSettings>().unwrap();
+        let skills = server.service::<dyn SkillsInstructionsSettings>().unwrap();
+        let summary = server.service::<dyn SummaryPromptSettings>().unwrap();
         assert_eq!(
             read,
             json!({

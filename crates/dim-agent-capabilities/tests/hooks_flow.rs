@@ -2,7 +2,7 @@
 //! (`docs/design/plugins/Hooks.md`, appendix D).
 use dim_agent_capabilities::{
     defaults,
-    execution_settings::ExecutionSettingsHost,
+    execution_settings::Switches,
     history::HistoryRenderer,
     hooks::{
         HookSourceId, HookSourceSnapshot, HookSourceState, HookSourcesHost, HookSourcesSnapshot,
@@ -555,7 +555,7 @@ impl Env {
         }))
         .unwrap();
         facts.home = dir.join("home");
-        facts.execution = Some(ExecutionSettingsHost::fixed(Default::default()));
+        facts.execution = Some(fixed(Default::default()));
         let platform = testing::platform_with(facts);
         let sources = Arc::new(Sources::default());
         *sources.home.lock().unwrap() = Some(dir.join("home"));
@@ -569,7 +569,7 @@ impl Env {
             .process_value(Arc::new(ModelHost(model.clone())))
             .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
             .session_value(Arc::new(ContextModelHost(context_model)))
-            .session_data_value(Arc::new(CommandRules(rules.clone())))
+            .session_data_value(Arc::new(rules.clone())))
             .session_value(Arc::new(CompactionStrategyHost(compaction)))
             .session_value(Arc::new(HookSourcesHost(sources.clone())))
             .require_feature(Feature::new("PrepareModelHost").session(

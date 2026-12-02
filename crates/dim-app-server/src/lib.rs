@@ -1161,20 +1161,22 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 names,
             )?))
         })?);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsRead,
+        >(builder.catalog_mut(), None);
         builder
             .catalog_mut()
-            .register_shared(dim_agent_runtime::names::name_of::<
-                dim_agent_capabilities::prompt_suggestion::PromptSuggestionSettingsHost,
-            >());
-        builder
-            .catalog_mut()
-            .register_shared("basePromptSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("skillsInstructionsSettingsHost");
-        builder
-            .catalog_mut()
-            .register_shared("summaryPromptSettingsHost");
+            .register_shared("promptSuggestionSettings");
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::prompt_sources::BasePromptSettings,
+        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::skills::SkillsInstructionsSettings,
+        >(builder.catalog_mut(), None);
+        dim_agent_runtime::names::register::<
+            dyn dim_agent_capabilities::summary_strategy::SummaryPromptSettings,
+        >(builder.catalog_mut(), None);
+        builder.catalog_mut().register_shared("promptSettings");
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
             Ok(Box::new(
                 prompt_suggestion_settings::PromptSuggestionSettingsPlugin::new(names)?,
@@ -1675,7 +1677,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<ui_host::UiHost>(catalog, None);
     register::<ui_extensions::UiExtensions>(catalog, None);
     register::<ui_extensions::UiResources>(catalog, Some(SESSION_GROUP));
-    register::<settings::SettingsService>(catalog, None);
     register::<settings::Settings>(catalog, None);
     register::<storage::SessionMetadataService>(catalog, None);
     register::<managed_provider::ManagedSearch>(catalog, None);
@@ -1705,6 +1706,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "managedSearch",
         "auxiliaryModel",
         "settings",
+        "executionSettings",
         "ocrHelper",
     ] {
         catalog.register_shared(name);

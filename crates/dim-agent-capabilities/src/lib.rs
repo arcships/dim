@@ -96,7 +96,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<host::CompactionStrategyHost>(catalog, session);
     catalog.register_shared_instance("promptHost", SESSION_GROUP);
     register::<host::ToolHost>(catalog, session);
-    catalog.register_shared_instance("commandRules", SESSION_GROUP);
+    register::<dyn permission::ReadCommandRules>(catalog, Some(SESSION_GROUP));
     register::<hooks::HookSourcesHost>(catalog, session);
     register::<hooks::HooksRuntime>(catalog, session);
     register::<input_queue::SubmitChecks>(catalog, session);
@@ -150,7 +150,7 @@ fn register_names_in(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
     register::<workspace_tools::mentions::MentionIndex>(catalog, None);
     register::<skill_settings::SkillSettingsHost>(catalog, None);
     catalog.register_shared(name_of::<environment_clients::SessionClientsHost>());
-    catalog.register_shared(name_of::<execution_settings::ExecutionSettingsHost>());
+    catalog.register_shared(name_of::<dyn execution_settings::ExecutionSettingsRead>());
     catalog.register_shared(name_of::<toolchain::ToolchainSourceHost>());
     catalog.register_shared("skillsCatalog");
 }

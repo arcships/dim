@@ -1,10 +1,11 @@
 //! The user's command rules: the `permission` Settings source, its management
-//! methods, and the Session binding of Permission's `CommandRules`.
+//! methods, and the Session binding of Permission's `ReadCommandRules` port.
 use crate::{
     methods::ManagementMethods,
     protocol::Empty,
-    settings::{BusinessDocument, SettingsError, SettingsScope, SettingsService},
+    settings::{BusinessDocument, Settings, SettingsError, SettingsScope},
 };
+use dim_agent_capabilities::host::CancelledFn;
 use dim_agent_capabilities::{
     host::{HostError, HostFuture},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, params, reply},
@@ -48,14 +49,15 @@ impl BusinessDocument for PermissionSettings {
 pub fn install(builder: &mut AgentBuilder) {
     crate::register_names(builder.catalog_mut());
     builder.require_feature(
-        dim_agent_runtime::Feature::new("CommandRules").session("CommandRules", |names| {
-            Ok(Box::new(CommandRulesPlugin::new(names)?))
-        }),
+        dim_agent_runtime::Feature::new("PermissionRules")
+            .session("PermissionRulesSession", |names| {
+                Ok(Box::new(PermissionRulesSession::new(names)?))
+            }),
     );
 }
 
 /// Reads the user source on each call; nothing is cached.
-struct SettingsRules(Arc<SettingsService>);
+struct SettingsRules(Arc<Settings>);
 impl ReadCommandRules for SettingsRules {
     fn rules(&self, cancel: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
         Box::pin(async move {
@@ -74,23 +76,21 @@ impl ReadCommandRules for SettingsRules {
     }
 }
 
-struct CommandRulesPlugin {
-    host: Key<CommandRules>,
-    face: Key<dyn rutis_bridge::session::HostDispatch>,
-    settings: Key<SettingsService>,
+/// The Session part: registers the `ReadCommandRules` value the Permission
+/// decision reads, until this generation unloads.
+struct PermissionRulesSession {
+    settings: Key<Settings>,
 }
-impl CommandRulesPlugin {
+impl PermissionRulesSession {
     fn new(names: &Names<'_>) -> Result<Self, Error> {
         Ok(Self {
-            host: names.key()?,
-            face: names.named("commandRules")?,
             settings: names.key()?,
         })
     }
 }
-impl DynPlugin for CommandRulesPlugin {
+impl DynPlugin for PermissionRulesSession {
     fn name(&self) -> &str {
-        "CommandRules"
+        "PermissionRulesSession"
     }
     fn injects(&self) -> Vec<TypeKey> {
         vec![self.settings.erase()]
@@ -98,14 +98,44 @@ impl DynPlugin for CommandRulesPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
-            let rules = Arc::new(CommandRules(Arc::new(SettingsRules(settings))));
-            ctx.provide_at(self.host.clone(), rules.clone())?;
-            ctx.provide_at(
-                self.face.clone(),
-                rules as Arc<dyn rutis_bridge::session::HostDispatch>,
-            )?;
+            let rules: Arc<dyn ReadCommandRules> = Arc::new(SettingsRules(settings));
+            ctx.provide_at(Key::<dyn ReadCommandRules>::of(), rules)?;
             Ok(Effect::Done)
         })
+    }
+}
+
+/// The `permissionRules` value: the user's command rules as the Permission
+/// decision and a session part read them.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Rules {
+    pub rules: Vec<CommandRule>,
+}
+
+/// What `permissionRules` fails with: `{code, message}`.
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum PermissionRulesError {
+    #[error("{message}")]
+    Failed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+}
+
+impl dim_agent_runtime::PublicService for SettingsRules {}
+
+#[rutis::service(name = "permissionRules")]
+impl SettingsRules {
+    /// The user's command rules in force now.
+    pub async fn rules(
+        &self,
+        _cancelled: dim_agent_capabilities::host::CancelledFn,
+    ) -> std::result::Result<Rules, PermissionRulesError> {
+        let cancel = CancellationToken::new();
+        crate::permission_rules_read(&self.0, &cancel)
+            .await
+            .map(|rules| Rules { rules })
     }
 }
 
@@ -138,7 +168,7 @@ fn error(error: SettingsError) -> RpcError {
 
 /// Process owner of the `permission` source and its management methods.
 pub struct PermissionRulesPlugin {
-    settings: Key<SettingsService>,
+    settings: Key<Settings>,
     methods: Key<ManagementMethods>,
 }
 impl PermissionRulesPlugin {
@@ -160,7 +190,7 @@ impl DynPlugin for PermissionRulesPlugin {
         Box::pin(async move {
             let settings = ctx.require_at(&self.settings)?;
             let methods = ctx.require_at(&self.methods)?;
-            settings.register::<PermissionSettings>(ctx)?;
+            settings::register_typed::<PermissionSettings>(&settings, ctx)?;
             methods.register(
                 ctx,
                 "permission",
@@ -218,5 +248,26 @@ impl DynPlugin for PermissionRulesPlugin {
             )?;
             Ok(Effect::Done)
         })
+    }
+}
+
+/// One Settings read of the rules, as the service block and the Session port
+/// both answer it.
+async fn permission_rules_read(
+    settings: &crate::settings::Settings,
+    cancel: &CancellationToken,
+) -> std::result::Result<Vec<CommandRule>, PermissionRulesError> {
+    use crate::settings::{SettingsError, SettingsScope};
+    match settings
+        .read::<PermissionSettings>(SettingsScope::User, cancel)
+        .await
+    {
+        Ok(snapshot) => Ok(snapshot.document.command_rules),
+        Err(SettingsError::Cancelled) => Err(PermissionRulesError::Cancelled {
+            message: "command rules read cancelled".into(),
+        }),
+        Err(error) => Err(PermissionRulesError::Failed {
+            message: error.to_string(),
+        }),
     }
 }
