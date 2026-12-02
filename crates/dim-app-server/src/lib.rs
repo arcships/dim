@@ -1,3 +1,4 @@
+pub mod account;
 mod agent_records;
 mod agents;
 mod approval;
@@ -1655,7 +1656,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
 /// the names its process parts share across languages. Registering them again
 /// does nothing, so each installer applies them.
 pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCatalog) {
-    use dim_agent_capabilities::host::SelectableModelsHost;
     use dim_agent_runtime::{SESSION_GROUP, names::register};
     register::<ServerControl>(catalog, None);
     register::<ProcessActivity>(catalog, None);
@@ -1678,13 +1678,13 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     register::<settings::SettingsService>(catalog, None);
     register::<settings::Settings>(catalog, None);
     register::<storage::SessionMetadataService>(catalog, None);
-    register::<managed_provider::ManagedSearch>(catalog, None);
     register::<dyn managed_provider::ManagedProvider>(catalog, None);
     register::<codex_oauth::OpenAICodexOAuthService>(catalog, None);
     register::<grok_oauth::GrokOAuthService>(catalog, None);
+    register::<account::DimAccount>(catalog, None);
+    catalog.register_shared("dimAccount");
     register::<provider::ProviderSecretHost>(catalog, None);
-    register::<provider::ProviderService>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<SelectableModelsHost>());
+    catalog.register::<provider::ProviderService>("providerOwner");
     catalog.register_shared("mcpService");
     register::<hooks_settings::HooksService>(catalog, None);
     catalog.register_shared("hooksService");
@@ -1702,8 +1702,6 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         "sessions",
         "sessionMetadata",
         "sessionFiles",
-        "managedSearch",
-        "auxiliaryModel",
         "settings",
         "ocrHelper",
     ] {
@@ -1737,7 +1735,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("prepareContextHost", "hot-path"),
         ("prepareModelHost", "hot-path"),
         ("providerConnectionResolver", "host-resource"),
-        ("providerService", "secret"),
+        ("providerOwner", "owner-api"),
         ("serverControl", "control"),
         ("sessionStore", "owner-api"),
         ("settingsService", "owner-api"),
