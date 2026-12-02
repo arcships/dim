@@ -308,7 +308,7 @@ fn observers(lifecycle_file: &std::path::Path) -> SessionTypeScriptConfig {
 struct DrainLoadingBroadcast {
     dispatcher: rutis::host::Key<dim_agent_runtime::Dispatcher>,
     identity: rutis::host::Key<dim_agent_runtime::BranchLifecycle>,
-    lifecycle: rutis::host::Key<dim_agent_runtime::SessionLifecycle>,
+    lifecycle: rutis::host::Key<dim_agent_runtime::SessionScope>,
 }
 impl DrainLoadingBroadcast {
     fn new(names: &dim_agent_runtime::Names<'_>) -> rutis::Result<Self> {
@@ -339,8 +339,9 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
             let identity = ctx.require_at(&self.identity)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let emitter = ctx.clone();
-            let channel =
-                dim_agent_capabilities::session_broadcast::session_channel(&identity.session_id());
+            let channel = dim_agent_capabilities::session_broadcast::session_channel(
+                &identity.identity().session_id,
+            );
             let drained = Arc::new(tokio::sync::Notify::new());
             let fence = drained.clone();
             ctx.listen::<dim_agent_capabilities::session_broadcast::SessionBroadcast>()
@@ -352,31 +353,42 @@ impl rutis::host::DynPlugin for DrainLoadingBroadcast {
                     }
                     async { Ok(None) }
                 })?;
-            let session_id = identity.session_id().clone();
-            dispatcher.subscribe_all(ctx, self.name(), move |_| {
-                let emitter = emitter.clone();
-                let session_id = session_id.clone();
-                let lifecycle = lifecycle.clone();
-                let drained = drained.clone();
-                Box::pin(async move {
-                    if lifecycle.phase() == dim_agent_runtime::SessionPhase::Loading {
-                        use dim_agent_capabilities::session_broadcast as broadcast;
-                        let fence = broadcast::SessionBroadcastEvent::Fence {
-                            recipient: "test.loading".into(),
-                            token: 0,
-                        };
-                        let event = broadcast::SessionBroadcast::new(&session_id, fence);
-                        emitter.emit(event).map_err(|error| {
-                            dim_agent_runtime::AgentError::fault(
-                                "bootstrap fence",
-                                error.to_string(),
-                            )
-                        })?;
-                        drained.notified().await;
-                    }
-                    Ok(())
-                })
-            })?;
+            let session_id = identity.identity().session_id.clone();
+            dispatcher.listen(
+                ctx,
+                self.name().to_owned(),
+                vec!["*".to_owned()],
+                Arc::new(move |_| {
+                    let emitter = emitter.clone();
+                    let session_id = session_id.clone();
+                    let lifecycle = lifecycle.clone();
+                    let drained = drained.clone();
+                    Box::pin(async move {
+                        let result: std::result::Result<(), dim_agent_runtime::AgentError> =
+                            async move {
+                                if lifecycle.phase() == dim_agent_runtime::SessionPhase::Loading {
+                                    use dim_agent_capabilities::session_broadcast as broadcast;
+                                    let fence = broadcast::SessionBroadcastEvent::Fence {
+                                        recipient: "test.loading".into(),
+                                        token: 0,
+                                    };
+                                    let event =
+                                        broadcast::SessionBroadcast::new(&session_id, fence);
+                                    emitter.emit(event).map_err(|error| {
+                                        dim_agent_runtime::AgentError::fault(
+                                            "bootstrap fence",
+                                            error.to_string(),
+                                        )
+                                    })?;
+                                    drained.notified().await;
+                                }
+                                Ok(())
+                            }
+                            .await;
+                        result.map_err(Into::into)
+                    })
+                }),
+            )?;
             Ok(rutis::host::Effect::Done)
         })
     }
