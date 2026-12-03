@@ -1321,7 +1321,9 @@ impl Gateway {
                         }
                         let user = tokio::select! {
                             () = uploading.cancelled() => return Err(Error::new(-32800, "Request cancelled before submission")),
-                            user = crate::content::upload(&rpc, &id, parts, source_references) => user?,
+                            user = crate::content::upload(
+                                &rpc, &id, parts, source_references,
+                            ) => user?,
                         };
                         if uploading.is_cancelled() { return Err(Error::new(-32800, "Request cancelled before submission")); }
                         sent = true;

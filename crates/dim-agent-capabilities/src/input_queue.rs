@@ -879,12 +879,16 @@ impl DynPlugin for InputMethodsPlugin {
                             (None, Some(sequence)) => Some(tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                                result = pending::original_user(&tree, &p.branch_id, &p.input_id, sequence) => result?,
+                                result = pending::original_user(
+                                    &tree, &p.branch_id, &p.input_id, sequence,
+                                ) => result?,
                             }),
                             (user, None) => user,
                         };
                         if let Some(user) = &user {
-                            SessionFiles::validate_uploads(files.as_deref(), &scope.session_id(), &user.content, &cancel).await?;
+                            SessionFiles::validate_uploads(
+                                files.as_deref(), &scope.session_id(), &user.content, &cancel,
+                            ).await?;
                         }
                         let steer = user.map(|user| InputMessageData {
                             user: Some(user),

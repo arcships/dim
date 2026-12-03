@@ -156,7 +156,11 @@ impl DynPlugin for AttachmentsPlugin {
             methods.register(
                 ctx,
                 "session.sources",
-                vec![MethodDecl::new("session.sources", false, Interruption::Report)],
+                vec![MethodDecl::new(
+                    "session.sources",
+                    false,
+                    Interruption::Report,
+                )],
                 Arc::new(move |call, cancel, _| {
                     let tree = tree.clone();
                     let files = source_files.clone();
@@ -166,7 +170,9 @@ impl DynPlugin for AttachmentsPlugin {
                         tokio::select! {
                             biased;
                             _ = cancel.cancelled() => Err(RpcError::interrupted()),
-                            page = sources::list(&tree, &files, &session, request, cancel.clone()) => methods::reply(page?),
+                            page = sources::list(
+                                &tree, &files, &session, request, cancel.clone(),
+                            ) => methods::reply(page?),
                         }
                     })
                 }),

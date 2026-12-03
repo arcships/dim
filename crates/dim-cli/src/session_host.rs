@@ -717,7 +717,9 @@ async fn run(
                             if client.instance_id() != instance {
                                 return Err("Target changed during attachment preparation".into());
                             }
-                            prepare_draft(&mut client, &session, &mut parts, true, source_references).await
+                            prepare_draft(
+                                &mut client, &session, &mut parts, true, source_references,
+                            ).await
                         };
                         let result = tokio::select! {
                             result = prepare => result,
