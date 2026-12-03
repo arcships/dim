@@ -546,7 +546,6 @@ const RUN_TOOLS: &[&str] = &[
     "member_approval_allow",
     "member_approval_reject",
     "recall",
-    "schedule",
     "settings",
     "skill",
     "wait",
@@ -1011,7 +1010,7 @@ async fn rejudge(
 fn scan_ambiguous_reads(source: &Path, plan: &[(&SavedRun, usize)]) -> Result<Vec<AmbiguousRead>> {
     let mut ambiguous = Vec::new();
     for (saved, _) in plan {
-        if saved.incomplete.is_some() || saved.judge_outcome == JudgeOutcome::NotAsked {
+        if saved.incomplete.is_some() || saved.keep_unasked() {
             continue;
         }
         let path = source
@@ -2292,7 +2291,7 @@ async fn rejudge_one(
 ) -> Result<RunRecord> {
     let judging = if saved.incomplete.is_some() {
         Judging::unobserved(scenario)
-    } else if saved.judge_outcome == JudgeOutcome::NotAsked {
+    } else if saved.keep_unasked() {
         Judging::not_asked(scenario, saved.judge_error.clone())
     } else {
         let path = source
@@ -2368,6 +2367,9 @@ struct SavedRun {
     #[serde(default)]
     incomplete: Option<String>,
     judge_outcome: JudgeOutcome,
+    /// A collector completed the run and saved its view for a separate first judge call.
+    #[serde(default)]
+    ready_for_judge: bool,
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
@@ -2410,6 +2412,12 @@ struct SavedRun {
     reply_calls: Vec<ReplyCall>,
     #[serde(default)]
     probes: Vec<SavedProbe>,
+}
+
+impl SavedRun {
+    fn keep_unasked(&self) -> bool {
+        self.judge_outcome == JudgeOutcome::NotAsked && (!self.ready_for_judge || self.failed)
+    }
 }
 
 /// One probe's record in a saved run: the kind the run was judged against,
@@ -14700,18 +14708,12 @@ mod tests {
         );
     }
 
-    /// The scheduler set parses through the runner's own reader (Scheduler
-    /// §5.1): three scenarios, each with a statement to see and a statement
-    /// not to see, and no EventHub source, since the subject is the `schedule`
-    /// tool. No model runs, so CI catches a schema or layout drift before a
-    /// manual run.
+    /// Load the job management cases and the six cross-assembly outcomes
+    /// through the reader that stages a real run (Scheduler §5.1).
     #[test]
     fn the_scheduler_scenario_set_parses() {
-        let root = repository()
-            .join("xtask")
-            .join("scenario-eval")
-            .join("scheduler");
-        let scenarios = read_scenarios(&root).unwrap();
+        let root = repository().join("xtask").join("scenario-eval");
+        let scenarios = read_scenarios(&root.join("scheduler")).unwrap();
         let ids: Vec<_> = scenarios
             .iter()
             .map(|scenario| scenario.id.as_str())
@@ -14723,12 +14725,27 @@ mod tests {
                 "recurring-job-from-a-request",
                 "rename-an-existing-job",
             ],
-            "the committed set is the three scenarios"
+            "the job management scenarios"
         );
-        for scenario in &scenarios {
+        let outcomes = read_scenarios(&root.join("scheduler-loop")).unwrap();
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|case| case.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "check-once",
+                "check-until-complete",
+                "local-background-test",
+                "ongoing-check",
+                "recurring-job-from-a-request",
+                "zoned-reminder",
+            ]
+        );
+        for scenario in scenarios.iter().chain(&outcomes) {
             assert!(
                 scenario.sources.is_empty() && scenario.events.is_empty(),
-                "{}: the schedule tool is the subject, not an EventHub source",
+                "{}: Scheduler is the subject, not an EventHub source",
                 scenario.id
             );
             assert!(
@@ -14822,13 +14839,13 @@ mod tests {
         );
     }
 
-    /// The `schedule` description is injected through the product's own
+    /// The `loop` description is injected through the product's own
     /// factory member (Scheduler §5.1, model-prompts §8.1): `--text
     /// scheduler/description` lands on the `Overrides` field
     /// [`app_server::serve_home`] hands `SchedulerTexts`, never on a
     /// product string patched for the evaluation.
     #[test]
-    fn the_schedule_description_is_a_factory_member() {
+    fn the_loop_description_is_a_factory_member() {
         let overrides = overrides_in(
             TEXTS,
             &[(
@@ -14928,14 +14945,14 @@ mod tests {
     }
 
     /// The `scheduler/description` candidate survives the serve child's JSON
-    /// overrides and arrives in the run's model request as the `schedule`
+    /// overrides and arrives in the run's model request as the `loop`
     /// tool's declaration (§5.1): the candidate arm's every request names the
     /// tool with the candidate text, the current arm's with the shipped one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn the_schedule_description_candidate_reaches_the_run_through_the_child() {
-        const CANDIDATE: &str = "CANDIDATE SCHEDULE TOOL DESCRIPTION";
+    async fn the_loop_description_candidate_reaches_the_run_through_the_child() {
+        const CANDIDATE: &str = "CANDIDATE LOOP TOOL DESCRIPTION";
         /// The shipped description's opening (`session.rs` `DESCRIPTION`).
-        const SHIPPED: &str = "Manage scheduled jobs across this host";
+        const SHIPPED: &str = "Schedule an external check on this branch.";
         fn answers(text: &str) -> Option<Value> {
             judged(text).or_else(|| Some(content("ok")))
         }
@@ -14957,7 +14974,7 @@ mod tests {
             assert_eq!(record.error, None, "{arm}");
             assert!(!record.failed, "{arm}");
         }
-        // The `schedule` tool's description in each request of an arm, one
+        // The `loop` tool's description in each request of an arm, one
         // entry per request that declares the tool.
         let descriptions = |arm: &str| -> Vec<Option<String>> {
             fixture
@@ -14968,7 +14985,7 @@ mod tests {
                     request["tools"].as_array().and_then(|tools| {
                         tools
                             .iter()
-                            .find(|tool| tool["function"]["name"] == "schedule")
+                            .find(|tool| tool["function"]["name"] == "loop")
                             .map(|tool| tool["function"]["description"].as_str().map(str::to_owned))
                     })
                 })
@@ -14978,11 +14995,11 @@ mod tests {
         let offered = descriptions("candidate");
         assert!(
             !current.is_empty(),
-            "the current arm's request declares the schedule tool"
+            "the current arm's request declares the loop tool"
         );
         assert!(
             !offered.is_empty(),
-            "the candidate arm's request declares the schedule tool"
+            "the candidate arm's request declares the loop tool"
         );
         assert!(
             current.iter().all(|description| description
@@ -14994,7 +15011,7 @@ mod tests {
             offered
                 .iter()
                 .all(|description| description.as_deref() == Some(CANDIDATE)),
-            "the candidate arm's schedule tool description is the candidate text: {offered:?}"
+            "the candidate arm's loop tool description is the candidate text: {offered:?}"
         );
     }
 
@@ -21195,6 +21212,17 @@ mod tests {
         assert_eq!(asked.len(), 2, "one call per selected run with a view");
         assert!(asked[0].contains("SAVED VIEW unjudged"), "{}", asked[0]);
         assert!(asked[1].contains("SAVED VIEW judged"), "{}", asked[1]);
+        let mut collected = saved[0].clone();
+        collected["readyForJudge"] = json!(true);
+        collected["judgeOutcome"] = json!("not_asked");
+        collected["judgeError"] = Value::Null;
+        std::fs::write(source.join("runs.jsonl"), collected.to_string()).unwrap();
+        let mut first_judge = fixture.options(fixture.directory.join("first-judge"));
+        first_judge.rejudge = Some(source);
+        fixture.rejudge(&first_judge).await.unwrap();
+        let records = fixture.records(&first_judge.out);
+        assert_eq!(records[0]["judgeOutcome"], "judged", "{}", records[0]);
+        assert_eq!(records[0]["probes"][0]["verdict"], "present");
         assert!(
             asked
                 .iter()
