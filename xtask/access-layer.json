@@ -38,11 +38,6 @@
     {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/host.rs",
-      "item": "PromptHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/host.rs",
       "item": "SelectableModelsHost"
     },
     {
@@ -101,39 +96,14 @@
       "item": "Permission::update"
     },
     {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/prompt.rs",
-      "item": "InitialPromptConfiguration::fixed"
-    },
-    {
-      "kind": "service-skip",
-      "file": "crates/dim-agent-capabilities/src/prompt.rs",
-      "item": "InitialPromptConfiguration::read"
-    },
-    {
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/prompt_guide.rs",
       "item": "ForeignGuideEntries"
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/prompt_registry.rs",
-      "item": "PromptRegistry"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/prompt_sources.rs",
       "item": "BasePromptSettingsHost"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/prompt_sources.rs",
-      "item": "SessionLanguage::gate"
-    },
-    {
-      "kind": "rust-only-method",
-      "file": "crates/dim-agent-capabilities/src/prompt_sources.rs",
-      "item": "SessionLanguage::replace"
     },
     {
       "kind": "host-dispatch",

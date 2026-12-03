@@ -5,8 +5,8 @@ pub mod testing;
 use crate::{
     context_block,
     context_preparation::{ConfigurationPublisher, ToolSetAdoption},
-    host::{HostError, PromptHost},
     prompt_guide::GuideEntries,
+    prompt_sources::{PromptLoadError, PromptSources},
     prompt_state::PromptSnapshot,
 };
 use dim_agent_runtime::*;
@@ -41,27 +41,6 @@ fn validate_entry(target: &PromptSourceTarget, entry: &PromptEntry) -> Result<()
         ));
     }
     Ok(())
-}
-
-/// What a branch adopts when it opens: the Session's prompt sources, and the
-/// model a new Session adopts. Read when the branch opens, so it holds the
-/// sources registered then.
-pub struct InitialPromptConfiguration(Box<dyn Fn() -> Option<ConfigureUpdate> + Send + Sync>);
-#[rutis::service]
-impl InitialPromptConfiguration {
-    /// The same configuration for every branch; `None` adopts nothing.
-    #[service(skip)]
-    pub fn fixed(update: Option<ConfigureUpdate>) -> Self {
-        Self(Box::new(move || update.clone()))
-    }
-    /// The configuration `read` returns when a branch opens.
-    #[service(skip)]
-    pub fn read(read: impl Fn() -> Option<ConfigureUpdate> + Send + Sync + 'static) -> Self {
-        Self(Box::new(read))
-    }
-    pub fn get(&self) -> Option<ConfigureUpdate> {
-        (self.0)()
-    }
 }
 
 /// Rules and state enter the model context as inputs written with the change.
@@ -124,9 +103,8 @@ struct PromptState {
 }
 
 pub struct Prompt {
-    host: Arc<PromptHost>,
-    /// Sources the Session delivers, and the model a new Session adopts.
-    initial: Arc<InitialPromptConfiguration>,
+    /// The Session's prompt sources, and the model a new Session adopts.
+    sources: Arc<PromptSources>,
     publisher: Arc<ConfigurationPublisher>,
     timeline: Arc<Timeline>,
     dispatcher: Arc<Dispatcher>,
@@ -250,7 +228,10 @@ impl Prompt {
                 self.report_panic(panic)
             };
             let future = catch_unwind(AssertUnwindSafe(|| {
-                self.host.load(target.clone(), cancel.clone())
+                self.sources.load(
+                    target.clone(),
+                    crate::host::cancelled_fn(cancel.child_token()),
+                )
             }))
             .map_err(defect)?;
             let value = AssertUnwindSafe(future)
@@ -261,7 +242,7 @@ impl Prompt {
                 "outcome",
                 match &value {
                     Ok(_) if !cancel.is_cancelled() => "returned",
-                    Ok(_) | Err(HostError::Cancelled(_)) => "interrupted",
+                    Ok(_) | Err(PromptLoadError::Cancelled { .. }) => "interrupted",
                     Err(_) => "failure",
                 },
             );
@@ -269,7 +250,9 @@ impl Prompt {
                 span.record("prompt_version", entry.version.as_str());
             }
             let value = match value {
-                Err(HostError::Cancelled(_)) if cancel.is_cancelled() => return Ok(loaded),
+                Err(PromptLoadError::Cancelled { .. }) if cancel.is_cancelled() => {
+                    return Ok(loaded);
+                }
                 Err(other) => {
                     return Err(AgentError::InvalidInput(format!(
                         "prompt source {} failed: {other}",
@@ -721,8 +704,7 @@ impl ConfigureControl for Prompt {
 pub struct PromptPlugin {
     timeline: rutis::host::Key<Timeline>,
     dispatcher: rutis::host::Key<Dispatcher>,
-    host: rutis::host::Key<PromptHost>,
-    initial: rutis::host::Key<InitialPromptConfiguration>,
+    sources: rutis::host::Key<PromptSources>,
     publisher: rutis::host::Key<ConfigurationPublisher>,
     lifecycle: rutis::host::Key<BranchLifecycle>,
     session_lifecycle: rutis::host::Key<SessionLifecycle>,
@@ -738,8 +720,7 @@ impl PromptPlugin {
         Ok(Self {
             timeline: names.key()?,
             dispatcher: names.key()?,
-            host: names.key()?,
-            initial: names.key()?,
+            sources: names.key()?,
             publisher: names.key()?,
             lifecycle: names.key()?,
             session_lifecycle: names.key()?,
@@ -761,8 +742,7 @@ impl DynPlugin for PromptPlugin {
             self.lifecycle.erase(),
             self.timeline.erase(),
             self.dispatcher.erase(),
-            self.host.erase(),
-            self.initial.erase(),
+            self.sources.erase(),
             self.publisher.erase(),
             self.session_lifecycle.erase(),
             self.branch_phase.erase(),
@@ -774,8 +754,7 @@ impl DynPlugin for PromptPlugin {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
-            let host = ctx.require_at(&self.host)?;
-            let initial = ctx.require_at(&self.initial)?;
+            let sources = ctx.require_at(&self.sources)?;
             let publisher = ctx.require_at(&self.publisher)?;
             let _lifecycle = ctx.require_at(&self.lifecycle)?;
             let session_lifecycle = ctx.require_at(&self.session_lifecycle)?;
@@ -789,8 +768,7 @@ impl DynPlugin for PromptPlugin {
             let state = Arc::new(StateCell::new(PromptSnapshot::default()));
             let service = Arc::new(Prompt {
                 this: std::sync::OnceLock::new(),
-                host,
-                initial,
+                sources,
                 publisher,
                 timeline: timeline.clone(),
                 dispatcher: dispatcher.clone(),
@@ -1186,7 +1164,7 @@ impl Prompt {
     /// System when the initial configuration carries a model, which covers a
     /// line cut before its parent adopted and a line stored before this rule.
     async fn open(&self, event: &AgentEvent, mut current: PromptSnapshot) -> Result<()> {
-        let Some(initial) = self.initial.get() else {
+        let Some(initial) = self.sources.initial() else {
             return Ok(());
         };
         let new_session = matches!(

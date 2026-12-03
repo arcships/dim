@@ -41,6 +41,15 @@
       "old": "session_line_face",
       "new": "SessionScope::lineCall",
       "note": "a line's face is reached by name"
-    }
+    },
+    { "old": "PromptHost", "new": "PromptSources" },
+    { "old": "promptHost", "new": "promptSources" },
+    { "old": "PromptRegistry", "new": "PromptSources" },
+    { "old": "promptRegistry", "new": "promptSources" },
+    { "old": "InitialPromptConfiguration", "new": "PromptSources::initial" },
+    { "old": "initialPromptConfiguration", "new": "promptSources.initial" },
+    { "old": "PromptRegistry::names", "new": "PromptSources::initial" },
+    { "old": "SessionLanguage::gate", "new": "SessionLanguage::version" },
+    { "old": "SessionLanguage::replace", "new": "SessionLanguage::set" }
   ]
 }

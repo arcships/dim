@@ -5,22 +5,21 @@
 //! changes.
 use crate::{
     context_block,
-    host::{HostError, HostFuture, LoadPrompt, PromptHost},
+    host::{CancelledFn, HostError, HostFuture, LoadPrompt, call_until_cancelled, cancelled_fn},
     host_platform::{
         ExecShellRuntime, HostInfo, HostPlatform, Os, OutputEncoding, ShellEdition, ShellStatus,
     },
     prompt::Prompt,
-    prompt_registry::{PromptRegistry, PromptRegistryPlugin, targets},
     prompt_state::PromptSnapshot,
     tool_registry::ToolRegistry,
 };
 use dim_agent_runtime::{
     AgentBuilder, BranchLifecycle, BranchPhase, ConfigureUpdate, Names, PromptSourceTarget,
-    ReplyLanguage, SessionConfig, SessionScope, StateCell,
+    Registrations, ReplyLanguage, SessionConfig, SessionScope, StateCell,
 };
 use dim_agent_types::*;
-use rutis::Ctx;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::host::{BoxFuture, DynPlugin, Effect, Key, TypeKey};
+use rutis::{Ctx, Error};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
@@ -82,9 +81,6 @@ pub fn install_with_config(
 ) {
     builder.require_feature(
         dim_agent_runtime::Feature::new("PromptSources")
-            .session("PromptRegistry", |names| {
-                Ok(Box::new(PromptRegistryPlugin::new(names)?))
-            })
             .session("PromptSources", move |names| {
                 Ok(Box::new(PromptSourcesPlugin::with_config(
                     names,
@@ -95,11 +91,10 @@ pub fn install_with_config(
             .branch("PromptSourcesBranch", move |names| {
                 Ok(Box::new(PromptSourcesBranchPlugin {
                     branch: names.key()?,
-                    host: names.key()?,
+                    sources: names.key()?,
                     configure: names.key()?,
                     prompts: names.state_cell()?,
                     language: names.key()?,
-                    service: names.key()?,
                     every,
                 }))
             }),
@@ -431,28 +426,16 @@ impl rutis_bridge::session::HostDispatch for BasePromptSettingsHost {
 /// when the Session is created or restored.
 pub struct SessionLanguage {
     language: std::sync::Mutex<Option<ReplyLanguage>>,
-    /// Serializes the Session's reads and updates of the value and its
-    /// adopted entry with each branch's own check: an update writes the
-    /// record and the value and then has Prompt adopt it, and a check that
-    /// ran between those steps would adopt the value the update replaces.
-    gate: tokio::sync::Mutex<()>,
+    /// Bumped by each update, so a reader that loaded the value can tell an
+    /// update from the value it read apart and never adopts an older one.
+    version: std::sync::atomic::AtomicU64,
 }
 impl SessionLanguage {
     pub fn new(language: Option<ReplyLanguage>) -> Self {
         Self {
             language: std::sync::Mutex::new(language),
-            gate: tokio::sync::Mutex::new(()),
+            version: std::sync::atomic::AtomicU64::new(0),
         }
-    }
-    /// The Session's language gate: held across a value's whole update and
-    /// across a branch's whole check, so the two never interleave.
-    pub async fn gate(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        self.gate.lock().await
-    }
-    /// Replaces the value with `language`.
-    pub fn replace(&self, language: Option<ReplyLanguage>) -> Option<ReplyLanguage> {
-        *self.language.lock().expect("session language") = language;
-        language
     }
 }
 
@@ -467,24 +450,245 @@ pub struct SessionLanguageReply {
 #[rutis::service]
 impl SessionLanguage {
     /// The reply language the operator selected, as data. The App Server's
-    /// `session.language.get` answers the same value; its update also writes
-    /// the Session record and has Prompt adopt the source, so changing the
-    /// value is not this face's operation.
+    /// `session.language.get` answers the same value.
     pub fn get(&self) -> SessionLanguageReply {
         SessionLanguageReply {
             language: *self.language.lock().expect("session language"),
         }
     }
+
+    /// Replaces the live value and answers the one applied. The App Server
+    /// writes the Session record first, then has each loaded line adopt the
+    /// source; a reader holding an older version tells the two apart through
+    /// [`Self::version`].
+    pub fn set(&self, language: Option<ReplyLanguage>) -> SessionLanguageReply {
+        let applied = {
+            let mut value = self.language.lock().expect("session language");
+            *value = language;
+            *value
+        };
+        self.version
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SessionLanguageReply { language: applied }
+    }
+
+    /// The version of the live value: it changes with every update.
+    pub fn version(&self) -> u64 {
+        self.version.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
-/// The Session's reply-language cell, reachable from its branches: the App
-/// Server's Session methods read and change it through `main`'s service.
-pub struct PromptSourcesBranch {
-    language: Arc<SessionLanguage>,
+/// Every source applies to the root branch and the branches derived from it.
+pub fn targets<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<PromptSourceTarget> {
+    sources
+        .into_iter()
+        .map(|source| PromptSourceTarget {
+            source: source.into(),
+            scope: PromptScope::Branch {
+                timeline: ROOT_BRANCH_ID.into(),
+            },
+        })
+        .collect()
 }
-impl PromptSourcesBranch {
-    pub fn language(&self) -> Arc<SessionLanguage> {
-        self.language.clone()
+
+/// Why a load answered no entry (the face's `PromptLoadError`): the source
+/// failed, or the call was cancelled while it loaded.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "camelCase")]
+pub enum PromptLoadError {
+    #[error("{message}")]
+    Failed { message: String },
+    #[error("{message}")]
+    Cancelled { message: String },
+}
+
+impl PromptLoadError {
+    fn from_host(error: HostError) -> Self {
+        match error {
+            HostError::Cancelled(message) => Self::Cancelled { message },
+            other => Self::Failed {
+                message: other.to_string(),
+            },
+        }
+    }
+
+    /// The host failure this face's answer stands for.
+    pub fn into_host(self) -> HostError {
+        match self {
+            Self::Cancelled { message } => HostError::Cancelled(message),
+            Self::Failed { message } => HostError::failed(message),
+        }
+    }
+}
+
+/// Why a registration was refused.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, thiserror::Error)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum PromptRegistrationError {
+    #[error("{message}")]
+    Failed { message: String },
+}
+
+/// A source of a foreign part as the native port: the callback it registered,
+/// called with the load's own cancellation.
+struct CallbackPrompt(
+    Arc<
+        dyn Fn(
+                PromptSourceTarget,
+                CancelledFn,
+            ) -> BoxFuture<'static, Result<Option<PromptEntry>, Error>>
+            + Send
+            + Sync,
+    >,
+);
+
+impl LoadPrompt for CallbackPrompt {
+    fn load(
+        &self,
+        target: PromptSourceTarget,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, Option<PromptEntry>> {
+        let cancelled = cancelled_fn(cancel);
+        let callback = self.0.clone();
+        Box::pin(async move {
+            callback(target, cancelled)
+                .await
+                .map_err(|error| HostError::failed(error.to_string()))
+        })
+    }
+}
+
+/// A `LoadPrompt` as the callback the face's `register` takes.
+pub fn source_callback(
+    source: Arc<dyn LoadPrompt>,
+) -> impl Fn(PromptSourceTarget, CancelledFn) -> BoxFuture<'static, Result<Option<PromptEntry>, Error>>
++ Send
++ Sync
++ 'static {
+    move |target, cancelled| {
+        let source = source.clone();
+        Box::pin(async move {
+            let cancel = CancellationToken::new();
+            let _finish = cancel.clone().drop_guard();
+            call_until_cancelled(cancelled, cancel.clone(), source.load(target, cancel))
+                .await
+                .map_err(|error| Error::msg(error.to_string()))
+        })
+    }
+}
+
+impl From<PromptRegistrationError> for Error {
+    fn from(error: PromptRegistrationError) -> Self {
+        Error::from(rutis::host::ErrorKind::PluginFailed(Box::new(error)))
+    }
+}
+
+/// The Session's prompt sources: the parts that provide one register it by
+/// name here, a branch loads through this face, and a new branch adopts what
+/// [`Self::initial`] answers. A profile that binds its own host provides this
+/// same face over it.
+pub struct PromptSources {
+    sources: Arc<Registrations<Arc<dyn LoadPrompt>>>,
+    /// The assembly's own host: it answers a source no part registered.
+    host: Option<Arc<dyn LoadPrompt>>,
+    /// The Session's configuration, for the model a new branch adopts.
+    config: Option<Arc<SessionConfig>>,
+    /// A profile that fixes what a new branch adopts, including nothing.
+    fixed: Option<Option<ConfigureUpdate>>,
+}
+
+impl PromptSources {
+    /// The face the PromptSources part provides: parts register their sources.
+    pub fn registry(config: Arc<SessionConfig>) -> Self {
+        Self {
+            sources: Arc::default(),
+            host: None,
+            config: Some(config),
+            fixed: None,
+        }
+    }
+
+    /// The face an assembly binds over its own host, with what every new
+    /// branch adopts.
+    pub fn over(host: Arc<dyn LoadPrompt>, initial: Option<ConfigureUpdate>) -> Self {
+        Self {
+            sources: Arc::default(),
+            host: Some(host),
+            config: None,
+            fixed: Some(initial),
+        }
+    }
+
+    /// The names registered now, in name order.
+    fn names(&self) -> Vec<String> {
+        self.sources
+            .all()
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+}
+
+#[rutis::service]
+impl PromptSources {
+    /// Registers the source `name` on behalf of the part that owns `ctx`,
+    /// until that part unloads. A name registered already fails.
+    pub fn register(
+        &self,
+        ctx: &Ctx,
+        name: String,
+        load: impl Fn(
+            PromptSourceTarget,
+            CancelledFn,
+        ) -> BoxFuture<'static, Result<Option<PromptEntry>, Error>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> std::result::Result<(), PromptRegistrationError> {
+        self.sources
+            .register(ctx, name, Arc::new(CallbackPrompt(Arc::new(load))))
+            .map(|_| ())
+            .map_err(|error| PromptRegistrationError::Failed {
+                message: error.to_string(),
+            })
+    }
+
+    /// Loads one source. A source no part registered is the assembly's own
+    /// host, and an assembly without one refuses with the unknown source.
+    pub async fn load(
+        &self,
+        target: PromptSourceTarget,
+        cancelled: CancelledFn,
+    ) -> std::result::Result<Option<PromptEntry>, PromptLoadError> {
+        let source = match self.sources.get(&target.source) {
+            Some(registration) => registration.value,
+            None => match &self.host {
+                Some(host) => host.clone(),
+                None => {
+                    return Err(PromptLoadError::Failed {
+                        message: format!("unknown prompt source: {}", target.source),
+                    });
+                }
+            },
+        };
+        let cancel = CancellationToken::new();
+        let _finish = cancel.clone().drop_guard();
+        call_until_cancelled(cancelled, cancel.clone(), source.load(target, cancel))
+            .await
+            .map_err(PromptLoadError::from_host)
+    }
+
+    /// What a branch adopts when it opens: every source registered now and
+    /// the Session's selected model, or what the assembly fixed.
+    pub fn initial(&self) -> Option<ConfigureUpdate> {
+        if let Some(fixed) = &self.fixed {
+            return fixed.clone();
+        }
+        let config = self.config.as_ref()?;
+        Some(ConfigureUpdate {
+            sources: targets(self.names().iter().map(String::as_str)),
+            model: Some(config.model.clone()),
+        })
     }
 }
 
@@ -594,7 +798,7 @@ pub struct PromptSourcesPlugin {
     platform: Key<HostPlatform>,
     config: Key<SessionScope>,
     tools: Key<ToolRegistry>,
-    registry: Key<PromptRegistry>,
+    sources: Key<PromptSources>,
     language: Key<SessionLanguage>,
     settings: Option<Key<BasePromptSettingsHost>>,
     pub today: Today,
@@ -615,7 +819,7 @@ impl PromptSourcesPlugin {
             platform: names.key()?,
             config: names.key()?,
             tools: names.key()?,
-            registry: names.key()?,
+            sources: names.key()?,
             language: names.key()?,
             settings: names
                 .registered::<BasePromptSettingsHost>()
@@ -635,7 +839,6 @@ impl DynPlugin for PromptSourcesPlugin {
             self.platform.erase(),
             self.config.erase(),
             self.tools.erase(),
-            self.registry.erase(),
         ]
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -650,7 +853,6 @@ impl DynPlugin for PromptSourcesPlugin {
                     .config,
             );
             let tools = ctx.require_at(&self.tools)?;
-            let registry = ctx.require_at(&self.registry)?;
             // Apply runs once per Session instance: builder rows cannot
             // reload, and every rebuilt daemon or fork creates a new
             // instance, each reading its record.
@@ -677,16 +879,23 @@ impl DynPlugin for PromptSourcesPlugin {
             }
             let sources: Arc<dyn LoadPrompt> = Arc::new(Sources {
                 platform,
-                config,
+                config: config.clone(),
                 tools,
                 today: self.today.clone(),
                 stopped: ctx.cancellation_token(),
                 policy,
                 language: language.clone(),
             });
+            // The one face of this owner: parts register sources with it,
+            // branches load through it, and a new branch adopts what `initial`
+            // answers. It is provided before any branch loads, and the exposer
+            // serves it in this Session as `promptSources`.
+            let prompt_sources = Arc::new(PromptSources::registry(config));
             for name in SOURCES {
-                registry.register(ctx, name, sources.clone())?;
+                prompt_sources.register(ctx, name.to_owned(), source_callback(sources.clone()))?;
             }
+            // The instance key the exposer serves as `promptSources`.
+            ctx.provide_at(self.sources.clone(), prompt_sources)?;
             ctx.provide_at(self.language.clone(), language)?;
             Ok(Effect::Done)
         })
@@ -700,11 +909,10 @@ impl DynPlugin for PromptSourcesPlugin {
 /// later. A part reloaded on an active branch checks immediately.
 pub struct PromptSourcesBranchPlugin {
     branch: Key<BranchLifecycle>,
-    host: Key<PromptHost>,
+    sources: Key<PromptSources>,
     configure: Key<Prompt>,
     prompts: Key<StateCell<PromptSnapshot>>,
     language: Key<SessionLanguage>,
-    service: Key<PromptSourcesBranch>,
     every: Duration,
 }
 impl DynPlugin for PromptSourcesBranchPlugin {
@@ -714,7 +922,7 @@ impl DynPlugin for PromptSourcesBranchPlugin {
     fn injects(&self) -> Vec<TypeKey> {
         vec![
             self.branch.erase(),
-            self.host.erase(),
+            self.sources.erase(),
             self.configure.erase(),
             self.prompts.erase(),
             self.language.erase(),
@@ -723,7 +931,7 @@ impl DynPlugin for PromptSourcesBranchPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let branch = ctx.require_at(&self.branch)?;
-            let host = ctx.require_at(&self.host)?;
+            let host = ctx.require_at(&self.sources)?;
             let configure = ctx.require_at(&self.configure)?;
             let prompts = ctx.require_at(&self.prompts)?;
             let language = ctx.require_at(&self.language)?;
@@ -752,7 +960,10 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     {
                         let current = tokio::select! {
                             _ = lifecycle.cancelled() => return,
-                            loaded = host.load(target.clone(), lifecycle.child_token()) => loaded,
+                            loaded = host.load(
+                                target.clone(),
+                                crate::host::cancelled_fn(lifecycle.child_token()),
+                            ) => loaded,
                         };
                         match current {
                             Ok(current)
@@ -768,11 +979,14 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                             Err(error) => tracing::warn!(%error, source = target.source, "prompt source was not checked"),
                         }
                     }
-                    let language_gate = checked_language.gate().await;
+                    let language_version = checked_language.version();
                     let target = targets([LANGUAGE]).pop().expect("language target");
                     let current = tokio::select! {
                         _ = lifecycle.cancelled() => return,
-                        loaded = host.load(target.clone(), lifecycle.child_token()) => loaded,
+                        loaded = host.load(
+                            target.clone(),
+                            crate::host::cancelled_fn(lifecycle.child_token()),
+                        ) => loaded,
                     };
                     let mut language_changed = false;
                     match current {
@@ -789,7 +1003,12 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                         Ok(_) => {}
                         Err(error) => tracing::warn!(%error, source = LANGUAGE, "prompt source was not checked"),
                     }
-                    let _language_gate = language_changed.then_some(language_gate);
+                    // An update that landed while the sources were read wins:
+                    // the next pass reads the new value instead of adopting an
+                    // older one.
+                    if language_changed && checked_language.version() != language_version {
+                        continue;
+                    }
                     if !changed.is_empty() {
                         tokio::select! {
                             _ = lifecycle.cancelled() => return,
@@ -804,7 +1023,6 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                             }
                         }
                     }
-                    drop(_language_gate);
                     tokio::select! {
                         _ = lifecycle.cancelled() => return,
                         _ = branch.closing() => return,
@@ -817,10 +1035,6 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                 tasks.wait().await;
                 Ok(())
             })?;
-            ctx.provide_at(
-                self.service.clone(),
-                Arc::new(PromptSourcesBranch { language }),
-            )?;
             Ok(Effect::Done)
         })
     }

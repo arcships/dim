@@ -9,7 +9,7 @@ use dim_agent_capabilities::{
     adapters::DefaultPrepareModelPlugin,
     context_model::ProductContextModel,
     history::HistoryRenderer,
-    host::{IdentityContext, PrepareContextHost},
+    host::{EmptyPromptHost, IdentityContext, PrepareContextHost},
     prompt_state::PromptSnapshot,
     summary_strategy::ProductSummaryStrategyConfig,
 };
@@ -89,13 +89,12 @@ async fn start(home: &Path) -> RunningServer {
         .session_data_value(Arc::new(dim_agent_capabilities::permission::CommandRules(
             Arc::new(dim_agent_capabilities::permission::NoCommandRules),
         )))
-        .require_feature(
-            Feature::new("PromptRegistry").session("PromptRegistry", |names| {
-                Ok(Box::new(
-                    dim_agent_capabilities::prompt_registry::PromptRegistryPlugin::new(names)?,
-                ))
-            }),
-        )
+        .session_value(Arc::new(
+            dim_agent_capabilities::prompt_sources::PromptSources::over(
+                Arc::new(EmptyPromptHost),
+                None,
+            ),
+        ))
         .session_value(Arc::new(HistoryRenderer::default()))
         .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
         .require_feature(
