@@ -84,13 +84,14 @@ impl Drop for Home {
 /// scripted model with `read`) when `native`, otherwise the default host
 /// without native storage.
 async fn launch(home: &Home, native: bool) -> RunningServer {
-    launch_with_model(home, native, Arc::new(EchoModel)).await
+    launch_with_model(home, native, Arc::new(EchoModel), None).await
 }
 
 async fn launch_with_model(
     home: &Home,
     native: bool,
     model: Arc<dyn ModelDriver>,
+    session_postgres_url_file: Option<PathBuf>,
 ) -> RunningServer {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
@@ -98,6 +99,7 @@ async fn launch_with_model(
     let mut config = ServerConfig {
         unix_path: Some(home.0.join("server.sock")),
         websocket_address: None,
+        session_postgres_url_file,
         ..Default::default()
     };
     if native {
@@ -226,7 +228,7 @@ async fn held_upload_steer_preserves_original_files_and_checks_explicit_replacem
         entered: Default::default(),
         release: CancellationToken::new(),
     });
-    let server = launch_with_model(&home, true, model.clone()).await;
+    let server = launch_with_model(&home, true, model.clone(), None).await;
     let mut client = Client::version(&server, 4).await;
     let session = client.create(&home.0.join("work")).await;
     let other = client.create(&home.0.join("work")).await;
@@ -481,10 +483,22 @@ async fn a_put_stores_a_session_file_the_model_reads_without_approval() {
 /// reference must survive reconnect and be readable with the original Session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_sources_pages_reopened_uploads_and_tool_images() {
+    check_reopened_sources(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a disposable PostgreSQL database"]
+async fn postgres_session_sources_pages_reopened_uploads_and_tool_images() {
+    let url = std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE");
+    check_reopened_sources(Some(url.into())).await;
+}
+
+async fn check_reopened_sources(postgres_url_file: Option<PathBuf>) {
     use base64::{Engine, engine::general_purpose::STANDARD};
     use dim_agent_types::native_files::{READY, UPLOAD};
     let home = Home::new();
-    let server = launch(&home, true).await;
+    let start = || launch_with_model(&home, true, Arc::new(EchoModel), postgres_url_file.clone());
+    let server = start().await;
     let mut client = Client::version(&server, 4).await;
     let work = home.0.join("work");
     let created = client.rpc("session.create", json!({"cwd":work,"tools":["read","branch"],"permissionPolicy":{"allowedTools":["read","branch"]}})).await;
@@ -617,11 +631,15 @@ async fn session_sources_pages_reopened_uploads_and_tool_images() {
         .find(|event| event["id"] == input_id)
         .unwrap();
     assert_eq!(historical["data"]["user"]["content"][0], display);
+    assert_eq!(
+        uuid::Uuid::parse_str(input_id).unwrap().get_version_num(),
+        7
+    );
     drop(observer);
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
-    let server = launch(&home, true).await;
+    let server = start().await;
     let mut client = Client::version(&server, 4).await;
     let mut page = client
         .rpc(

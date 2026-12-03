@@ -2358,6 +2358,14 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                 panic!("missing replacement attachment")
             };
             assert_eq!(reference.key(), "attachments/referenced");
+            let companion = &stored[0].event;
+            assert_eq!(
+                uuid::Uuid::parse_str(&companion.id)
+                    .unwrap()
+                    .get_version_num(),
+                7
+            );
+            assert_eq!(companion.create_at, replacement.create_at);
             assert_eq!(
                 reference.data(),
                 &serde_json::json!({ "inputId": replacement.id, "attachments": [{"blockIndex":0,"fileId":"document","name":"notes.txt","mediaType":"text/plain","bytes":32}] })
