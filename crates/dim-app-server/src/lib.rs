@@ -50,7 +50,7 @@ mod web_entry;
 mod workspace_files;
 mod worktrees;
 
-use agents::{AgentIndex, AgentsPlugin};
+use agents::{AgentIndex, AgentsPlugin, Sessions};
 pub use agents::{SessionDeleted, SessionPermissions, SessionRef, SessionsError};
 use collaboration::CollaborationPlugin;
 use connection::{ConnectionHub, ConnectionPlugin, RpcPlugin};
@@ -1666,10 +1666,8 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared("store");
     register::<worktrees::ManagedWorktrees>(catalog, None);
     register::<AgentIndex>(catalog, None);
+    register::<Sessions>(catalog, None);
     register::<rutis_loader::Loader>(catalog, None);
-    catalog.register_shared(dim_agent_runtime::names::name_of::<
-        collaboration::CollaborationDirectory,
-    >());
     register::<ConnectionHub>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<ListenAddresses>());
     register::<ui_host::UiHost>(catalog, None);
@@ -1693,6 +1691,7 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
         methods::ManagementMethods,
     >());
     register::<runtime_manager::RuntimeService>(catalog, None);
+    register::<collaboration::CollaborationSession>(catalog, Some(SESSION_GROUP));
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
     for name in [
@@ -1719,6 +1718,7 @@ pub fn register_faces(builder: &mut dim_agent_runtime::AgentBuilder) {
         ("compactionStrategyHost", "hot-path"),
         ("configurationPublisher", "hot-path"),
         ("configureControl", "hot-path"),
+        ("collaborationConfig", "control"),
         ("connectionHub", "control"),
         ("contextModelHost", "hot-path"),
         ("contextPreparationOwner", "owner-api"),

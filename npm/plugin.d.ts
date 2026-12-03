@@ -278,6 +278,8 @@ export interface Sessions {
    * restorable Session exists. Reads only; never acquires or restores a
    * Session. */
   exists(request: { sessionId: string }): Promise<SessionsResult<{ exists: boolean }>>;
+  /** The current host bound on a new Session's policy. */
+  permissionDefaults(request: Record<string, never>): Promise<SessionsResult<import('./branch-services.js').PermissionPolicy>>;
   /** The line the Session's conversation is on; reads the tree's current
    * default and no history page. */
   defaultBranchId(request: { sessionId: string }): Promise<SessionsResult<{ defaultBranchId: string }>>;
@@ -795,9 +797,16 @@ export type ApprovalDestination = {
   interactive: boolean;
   approvalTools: boolean;
 };
+export type AgentDescriptionsReply = {
+  leader?: string;
+  member?: string;
+};
 /** Session service owned by Collaboration; reads an active delegation without changing it. */
 export interface CollaborationSession {
   approvalDestination(request: { memberSessionId: string }): ApprovalDestination | null;
+  /** The two `agent` descriptions the assembly configured, each in place of its
+   * built-in text; absent means the built-in one. */
+  agentDescriptions(): AgentDescriptionsReply;
 }
 
 /** Process MCP owner operations for PluginManager content; credentials and connections stay private. */
