@@ -499,6 +499,9 @@ export interface ToolResult {
 }
 /** How a registered tool runs a call; `cancelled` settles when the call is cancelled. */
 export type ToolExecute = (call: ToolCall, cancelled: Promise<void>) => Promise<ToolResult>;
+/** Whether a registered tool's call needs a registration before it is
+ * published. A tool whose effects begin when it runs answers false. */
+export type ToolClaim = (call: ToolCall) => Promise<boolean>;
 /** What a registration says besides its declaration and its function. It is an
  * execution property of the bound handler, not part of the persisted
  * `ToolDefinition`. */
@@ -511,7 +514,7 @@ export interface ToolRegistrationOptions {
 /** Session service `toolRegistry`: a Session row registers each of its tools,
  * which stays registered until the row unloads. The declaration must name its risk. */
 export interface ToolRegistry {
-  register(declaration: ToolDefinition, execute: ToolExecute, options?: ToolRegistrationOptions): Promise<void>;
+  register(declaration: ToolDefinition, execute: ToolExecute, claim: ToolClaim, options?: ToolRegistrationOptions): Promise<void>;
 }
 
 /** One entry of the input guide: the markers it explains, its position among
@@ -527,13 +530,23 @@ export type GuideScope = 'session' | { branch: string };
  * carries, `closed` when the effect cannot outlive its caller, and
  * `no_caller_row` for a call made outside a row. */
 export interface GuideEntryError extends Error {
-  code: 'invalid_entry' | 'duplicate_marker' | 'too_large' | 'closed' | 'no_caller_row';
+  code: 'invalid_entry' | 'duplicate_marker' | 'too_large';
+}
+/** What a branch's System is composed for: the branch, and the text the guide
+ * follows. */
+export interface GuideComposeRequest {
+  branch: string;
+  base?: import('./branch-services.js').SystemPrompt | null;
 }
 /** Session service `guideEntries`: a Session row registers the entry for a
  * marker it writes, which stays registered until the row unloads. The call
- * resolves with no value; a refusal throws a `GuideEntryError`. */
+ * resolves with no value; a refusal throws a `GuideEntryError`. `compose`
+ * answers the System for one branch, and `observe` delivers it now and after
+ * every change until the callback fails or the call is dropped. */
 export interface GuideEntries {
   register(scope: GuideScope, entry: GuideEntry): Promise<void>;
+  compose(request: GuideComposeRequest): Promise<import('./branch-services.js').SystemPrompt>;
+  observe(request: GuideComposeRequest, callback: (system: import('./branch-services.js').SystemPrompt) => Promise<void>): Promise<void>;
 }
 
 export interface MethodDeclaration {
@@ -576,9 +589,16 @@ export type SubmitCheckRequest = {
 };
 export type SubmitCheckResult<W> = { kind: 'proceed'; blocks: string[]; warnings: W[] }
   | { kind: 'block'; message: string };
+/** What the entry may write after its checks ran: the input with each check's
+ * context placed after the operator's own content, and the work a check did not
+ * do. A block is rejected instead. */
+export type SubmitCheckAnswer = {
+  user?: import('./branch-services.js').UserInput | null;
+  warnings: { check: string; message: string }[];
+};
 export interface SubmitChecks {
   register(name: string, check: (request: SubmitCheckRequest, cancelled: () => Promise<void>) => Promise<SubmitCheckResult<string>>): Promise<void>;
-  check(request: SubmitCheckRequest, cancelled: () => Promise<void>): Promise<SubmitCheckResult<{check: string; message: string}>>;
+  check(request: SubmitCheckRequest): Promise<SubmitCheckAnswer>;
 }
 
 /** Process service `managementMethods` (protected-local v3 only): a process row
@@ -845,6 +865,6 @@ export interface ToolSourceRejection { version: string; reason: string }
 export interface ToolSourceStatus { adopted: string | null; rejected: ToolSourceRejection | null }
 export type ToolSourcesState = Record<string, ToolSourceStatus>
 export interface ToolSourcesView {
-  get(request: Record<string, never>): ToolSourcesState
-  observe(request: Record<string, never>, onState: (state: ToolSourcesState) => void | Promise<void>): Promise<void>
+  get(): ToolSourcesState
+  observe(onState: (state: ToolSourcesState) => void | Promise<void>): Promise<void>
 }

@@ -62,11 +62,6 @@
     },
     {
       "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/input_queue/face.rs",
-      "item": "SubmitChecks"
-    },
-    {
-      "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/methods.rs",
       "item": "ForeignMethods"
     },
@@ -109,11 +104,6 @@
       "kind": "service-skip",
       "file": "crates/dim-agent-capabilities/src/prompt.rs",
       "item": "InitialPromptConfiguration::read"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/prompt_guide.rs",
-      "item": "ForeignGuideEntries"
     },
     {
       "kind": "host-dispatch",
@@ -169,16 +159,6 @@
       "kind": "host-dispatch",
       "file": "crates/dim-agent-capabilities/src/summary_strategy.rs",
       "item": "SummaryPromptSettingsHost"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/tool_registry.rs",
-      "item": "ForeignRegistry"
-    },
-    {
-      "kind": "host-dispatch",
-      "file": "crates/dim-agent-capabilities/src/tool_registry.rs",
-      "item": "ToolSourcesView"
     },
     {
       "kind": "rust-only-method",
