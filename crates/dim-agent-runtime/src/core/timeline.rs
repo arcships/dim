@@ -497,12 +497,12 @@ impl Timeline {
             let event_id = draft
                 .id
                 .or_else(|| original.id.clone())
-                .unwrap_or_else(|| Uuid::new_v4().to_string());
+                .unwrap_or_else(|| Uuid::now_v7().to_string());
             let create_at = create_at.unwrap_or_else(unix_millis);
             if let Some(kind) = draft.kind.commit_companion(&event_id) {
                 records.push(StoredEvent {
                     event: Arc::new(AgentEvent {
-                        id: Uuid::new_v4().to_string(),
+                        id: Uuid::now_v7().to_string(),
                         sequence: first_sequence + records.len() as u64,
                         create_at,
                         tags: None,
