@@ -1,3 +1,4 @@
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::{
     adapters::{DefaultPrepareModelPlugin, EchoModel, MockTools},
     context_preparation::ContextPreparation,
@@ -165,7 +166,6 @@ struct Extension {
     barrier: Arc<ExtensionBarrier>,
     dispatcher: Key<Dispatcher>,
     context_preparation: Key<ContextPreparation>,
-    model_progress: Key<StateCell<ModelProgress>>,
     tool_executor: Key<ToolExecutor>,
 }
 impl Extension {
@@ -175,7 +175,6 @@ impl Extension {
             dispatcher: names.key()?,
             context_preparation: rutis::host::Key::of()
                 .instance(names.instance(dim_agent_runtime::BRANCH_GROUP).unwrap()),
-            model_progress: names.state_cell()?,
             tool_executor: names.key()?,
         })
     }
@@ -188,7 +187,6 @@ impl DynPlugin for Extension {
         vec![
             self.dispatcher.erase(),
             self.context_preparation.erase(),
-            self.model_progress.erase(),
             self.tool_executor.erase(),
         ]
     }
@@ -377,7 +375,7 @@ struct InputGate {
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
     input_queue: Option<Key<InputQueue>>,
-    loop_state: Option<Key<dyn LoopState>>,
+    loop_face: Option<Key<rutis_bridge::session::Value>>,
 }
 impl InputGate {
     /// The gate as a branch part loading after `after`.
@@ -395,7 +393,9 @@ impl InputGate {
             input_queue: (after != After::Dispatcher)
                 .then(|| names.key())
                 .transpose()?,
-            loop_state: (after == After::Loop).then(|| names.key()).transpose()?,
+            loop_face: (after == After::Loop)
+                .then(|| names.named::<dyn rutis_bridge::session::HostDispatch>("agentLoop"))
+                .transpose()?,
         }))
     }
 }
@@ -406,7 +406,7 @@ impl DynPlugin for InputGate {
     fn injects(&self) -> Vec<TypeKey> {
         let mut keys = vec![self.timeline.erase(), self.dispatcher.erase()];
         keys.extend(self.input_queue.as_ref().map(Key::erase));
-        keys.extend(self.loop_state.as_ref().map(Key::erase));
+        keys.extend(self.loop_face.as_ref().map(Key::erase));
         keys
     }
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
@@ -931,11 +931,17 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     ] {
         chunks.send(chunk).unwrap();
     }
-    let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+    let mut progress = session
+        .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+        .unwrap()
+        .observe();
     soon(progress.wait_for(|progress| progress.text == "tail"))
         .await
         .unwrap();
-    let shown = session.get::<ModelProgress>("main").unwrap().unwrap();
+    let shown = session
+        .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+        .unwrap()
+        .progress();
     assert_eq!(shown.thinking, "half a thought");
     assert_eq!(
         shown.tools,
@@ -951,7 +957,10 @@ async fn a_stop_during_output_keeps_its_text_and_closes_every_started_call() {
     drop(chunks);
     soon(stop).await.unwrap().unwrap();
     assert_eq!(
-        session.get::<ModelProgress>("main").unwrap().unwrap(),
+        session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress(),
         ModelProgress::default()
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1172,7 +1181,10 @@ async fn a_replaced_request_commits_no_output_its_host_still_streams() {
         1
     );
     assert_eq!(
-        session.get::<ModelProgress>("main").unwrap().unwrap(),
+        session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .progress(),
         ModelProgress::default()
     );
     soon(agent.close()).await.unwrap();
@@ -1644,12 +1656,9 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
 
     // Another id names no open turn: nothing is written.
     assert_eq!(
-        dim_agent_capabilities::agent_loop::stop_turn(
-            &control,
-            "not-the-open-turn",
-            "operator stop".into(),
-        )
-        .unwrap(),
+        control
+            .stop_turn("not-the-open-turn".to_owned(), "operator stop".into())
+            .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1660,10 +1669,10 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
     );
 
     // The open turn is stopped, and its model call is cancelled.
-    let sequence =
-        dim_agent_capabilities::agent_loop::stop_turn(&control, &turn, "operator stop".into())
-            .unwrap()
-            .expect("the open turn is stopped");
+    let sequence = control
+        .stop_turn(turn.to_owned(), "operator stop".into())
+        .unwrap()
+        .expect("the open turn is stopped");
     soon(cancel.cancelled()).await;
     drop(chunks);
     let events = until_events(&session, |events| {
@@ -1696,12 +1705,9 @@ async fn stop_turn_stops_only_the_open_turn_it_names() {
         .filter(|event| matches!(&event.kind, EventKind::StopInterrupt(_)))
         .count();
     assert_eq!(
-        dim_agent_capabilities::agent_loop::stop_turn(
-            &control,
-            &turn,
-            "operator stop again".into(),
-        )
-        .unwrap(),
+        control
+            .stop_turn(turn.to_owned(), "operator stop again".into())
+            .unwrap(),
         None
     );
     let events = chain_events(&session, "main", ..).await.unwrap();

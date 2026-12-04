@@ -1,4 +1,5 @@
 use super::*;
+use dim_agent_capabilities::model_provider::{ModelProgress, ModelProvider};
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::TimelineQueryScope;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
@@ -1748,7 +1749,7 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let old_loop = session.service::<dyn LoopState>("main").unwrap();
+        let old_loop = session.service::<AgentLoop>("main").unwrap();
         let generation = || session.branch_diagnostics("main").unwrap().plugins
             .into_iter().find(|plugin| plugin.name == "Loop").unwrap();
         let before = generation().generation;
@@ -1768,7 +1769,7 @@ async fn stop_waits_for_an_unpublished_turn_end_seen_by_a_reloaded_loop() {
             }
             tokio::task::yield_now().await;
         }
-        assert_eq!(session.service::<dyn LoopState>("main").unwrap().state().phase, LoopPhase::Idle);
+        assert_eq!(session.service::<AgentLoop>("main").unwrap().state().phase, LoopPhase::Idle);
         drop(old_loop);
         let premature = tokio::time::timeout(Duration::from_millis(25), &mut stop).await;
         release.notify_one();
@@ -2659,7 +2660,10 @@ async fn progress_keeps_committed_output_until_it_is_published() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        let mut progress = session.on::<ModelProgress>("main").unwrap().unwrap();
+        let mut progress = session
+            .service::<dim_agent_capabilities::model_provider::ModelProvider>("main")
+            .unwrap()
+            .observe();
         session
             .submit("go".into(), InputMode::Queue, "main")
             .await
