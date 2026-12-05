@@ -924,9 +924,9 @@ async fn a_compaction_step_before_the_continuation_keeps_its_chain() {
         .await
         .unwrap();
     entered.notified().await;
-    let command =
-        dim_agent_capabilities::agent_loop::compact(&session.service::<AgentLoop>("main").unwrap())
-            .unwrap();
+    let command = (session.service::<AgentLoop>("main").unwrap())
+        .compact()
+        .unwrap();
     release.notify_one();
     session.idle("main").await.unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
@@ -1084,14 +1084,11 @@ async fn a_max_tokens_turn_keeps_the_session_usable_with_a_larger_output_limit()
         }) if reason == "output_limit"
     ));
     model.config.as_mut().unwrap().max_tokens = Some(128.0);
-    session
-        .configure(
-            ConfigureUpdate {
-                model: Some(model),
-                ..Default::default()
-            },
-            "main",
-        )
+    prompt(&session)
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model),
+            ..Default::default()
+        })
         .await
         .unwrap();
     session
@@ -4465,8 +4462,7 @@ async fn vision_and_text_models_route_images_without_changing_history() {
             .create_session(SessionConfig::default(), Default::default())
             .await
             .unwrap();
-        session
-            .configure(ConfigureUpdate { model: Some(model_with_vision("seeing", true)), ..Default::default() }, "main")
+        prompt(&session).configure(dim_agent_capabilities::prompt::PromptConfigure { model: Some(model_with_vision("seeing", true)), ..Default::default() })
             .await
             .unwrap();
         let png = TOOL_IMAGE;
@@ -4500,8 +4496,7 @@ async fn vision_and_text_models_route_images_without_changing_history() {
             ["look", "image:image/png", "image:image/jpeg", unsendable, unsendable, unsendable, unsendable, unsendable, unsendable]
         );
 
-        session
-            .configure(ConfigureUpdate { model: Some(model_with_vision("text-only", false)), ..Default::default() }, "main")
+        prompt(&session).configure(dim_agent_capabilities::prompt::PromptConfigure { model: Some(model_with_vision("text-only", false)), ..Default::default() })
             .await
             .unwrap();
         session.submit("next".into(), InputMode::Queue, "main").await.unwrap();
@@ -4520,7 +4515,7 @@ async fn vision_and_text_models_route_images_without_changing_history() {
             EventKind::ModelCall(call) if call.request.model_id == "text-only"
                 && call.request.messages.iter().any(|message| matches!(&message.content,
                     MessageContent::Parts(parts) if parts.iter().any(|part| matches!(part, MessagePart::Image { .. })))))));
-        session.configure(ConfigureUpdate { model: Some(model_with_vision("seeing-again", true)), ..Default::default() }, "main").await.unwrap();
+        prompt(&session).configure(dim_agent_capabilities::prompt::PromptConfigure { model: Some(model_with_vision("seeing-again", true)), ..Default::default() }).await.unwrap();
         session.submit("look again".into(), InputMode::Queue, "main").await.unwrap();
         session.idle("main").await.unwrap();
         let restored = requests.lock().unwrap().last().unwrap().clone();
@@ -4665,14 +4660,11 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
         });
         model
     };
-    session
-        .configure(
-            ConfigureUpdate {
-                model: Some(model("vision", true)),
-                ..Default::default()
-            },
-            "main",
-        )
+    prompt(&session)
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model("vision", true)),
+            ..Default::default()
+        })
         .await
         .unwrap();
     session
@@ -4727,14 +4719,11 @@ async fn stored_attachment_and_tool_images_route_by_vision_capability() {
             max_images: std::num::NonZeroU32::new(2),
             ..Default::default()
         });
-        session
-            .configure(
-                ConfigureUpdate {
-                    model: Some(selected),
-                    ..Default::default()
-                },
-                "main",
-            )
+        prompt(&session)
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selected),
+                ..Default::default()
+            })
             .await
             .unwrap();
         session
@@ -5557,14 +5546,11 @@ async fn a_vision_model_receives_stored_attachment_and_tool_images_as_pixels() {
         session_id: Some(session.id().into()),
         ..Default::default()
     });
-    session
-        .configure(
-            ConfigureUpdate {
-                model: Some(model),
-                ..Default::default()
-            },
-            "main",
-        )
+    prompt(&session)
+        .configure(dim_agent_capabilities::prompt::PromptConfigure {
+            model: Some(model),
+            ..Default::default()
+        })
         .await
         .unwrap();
     session
@@ -6141,4 +6127,11 @@ async fn a_tool_result_image_counts_as_one_image_in_the_estimate() {
         (1_500. ..=1_700.).contains(&counted),
         "one image, not its base64 size: {with:?} against {without:?}"
     );
+}
+
+/// The line's Prompt, for a test that changes its configuration.
+fn prompt(session: &Session) -> std::sync::Arc<dim_agent_capabilities::prompt::Prompt> {
+    session
+        .service::<dim_agent_capabilities::prompt::Prompt>("main")
+        .unwrap()
 }

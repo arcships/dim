@@ -188,11 +188,6 @@
     {
       "kind": "session-forwarding",
       "file": "crates/dim-agent-runtime/src/agent.rs",
-      "item": "Session::configure"
-    },
-    {
-      "kind": "session-forwarding",
-      "file": "crates/dim-agent-runtime/src/agent.rs",
       "item": "Session::get"
     },
     {

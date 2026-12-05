@@ -15,8 +15,8 @@ use crate::{
     tool_registry::ToolRegistry,
 };
 use dim_agent_runtime::{
-    AgentBuilder, BranchLifecycle, BranchPhase, ConfigureUpdate, Names, PromptSourceTarget,
-    ReplyLanguage, SessionConfig, SessionScope, StateCell,
+    AgentBuilder, BranchLifecycle, BranchPhase, Names, PromptSourceTarget, ReplyLanguage,
+    SessionConfig, SessionScope, StateCell,
 };
 use dim_agent_types::*;
 use rutis::Ctx;
@@ -99,7 +99,6 @@ pub fn install_with_config(
                     configure: names.key()?,
                     prompts: names.state_cell()?,
                     language: names.key()?,
-                    service: names.key()?,
                     every,
                 }))
             }),
@@ -117,19 +116,20 @@ const SOURCES: [&str; 7] = [
     LANGUAGE,
 ];
 
-/// Refreshes dynamic sources without replacing adopted System entries.
-pub fn refresh_update() -> ConfigureUpdate {
-    ConfigureUpdate {
-        sources: targets(CHECKED),
-        model: None,
+/// The configure request that has Prompt read the dynamic sources again,
+/// without replacing adopted System entries.
+pub fn refresh() -> crate::prompt::PromptConfigure {
+    crate::prompt::PromptConfigure {
+        reload: targets(CHECKED),
+        ..Default::default()
     }
 }
 
-/// The update that has Prompt adopt the reply-language state alone.
-pub fn language_update() -> ConfigureUpdate {
-    ConfigureUpdate {
-        sources: targets([LANGUAGE]),
-        model: None,
+/// The configure request that has Prompt read the reply-language source alone.
+pub fn language_update() -> crate::prompt::PromptConfigure {
+    crate::prompt::PromptConfigure {
+        reload: targets([LANGUAGE]),
+        ..Default::default()
     }
 }
 
@@ -466,25 +466,20 @@ pub struct SessionLanguageReply {
 
 #[rutis::service]
 impl SessionLanguage {
-    /// The reply language the operator selected, as data. The App Server's
-    /// `session.language.get` answers the same value; its update also writes
-    /// the Session record and has Prompt adopt the source, so changing the
-    /// value is not this face's operation.
+    /// The reply language the operator selected, as data.
     pub fn get(&self) -> SessionLanguageReply {
         SessionLanguageReply {
             language: *self.language.lock().expect("session language"),
         }
     }
-}
-
-/// The Session's reply-language cell, reachable from its branches: the App
-/// Server's Session methods read and change it through `main`'s service.
-pub struct PromptSourcesBranch {
-    language: Arc<SessionLanguage>,
-}
-impl PromptSourcesBranch {
-    pub fn language(&self) -> Arc<SessionLanguage> {
-        self.language.clone()
+    /// Replaces the live value and answers the one now in force. The Session
+    /// record is written by the owner of the store, before this operation;
+    /// the gate is held across the replacement, so a branch's check reads
+    /// either the value it replaces or its replacement, never both.
+    pub async fn update(&self, language: Option<ReplyLanguage>) -> SessionLanguageReply {
+        let _gate = self.gate.lock().await;
+        self.replace(language);
+        self.get()
     }
 }
 
@@ -704,7 +699,6 @@ pub struct PromptSourcesBranchPlugin {
     configure: Key<Prompt>,
     prompts: Key<StateCell<PromptSnapshot>>,
     language: Key<SessionLanguage>,
-    service: Key<PromptSourcesBranch>,
     every: Duration,
 }
 impl DynPlugin for PromptSourcesBranchPlugin {
@@ -791,13 +785,17 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                     }
                     let _language_gate = language_changed.then_some(language_gate);
                     if !changed.is_empty() {
+                        let request = crate::prompt::PromptConfigure {
+                            model: None,
+                            sources: changed
+                                .into_iter()
+                                .map(|(target, entry)| crate::prompt::PromptSourceAdoption { target, entry })
+                                .collect(),
+                            reload: Vec::new(),
+                        };
                         tokio::select! {
                             _ = lifecycle.cancelled() => return,
-                            result = crate::prompt::configure_loaded(
-                                configure.clone(),
-                                None,
-                                changed,
-                            ) => {
+                            result = configure.clone().configure(request) => {
                                 if let Err(error) = result {
                                     tracing::warn!(%error, "changed prompt sources were not adopted");
                                 }
@@ -817,10 +815,6 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                 tasks.wait().await;
                 Ok(())
             })?;
-            ctx.provide_at(
-                self.service.clone(),
-                Arc::new(PromptSourcesBranch { language }),
-            )?;
             Ok(Effect::Done)
         })
     }
