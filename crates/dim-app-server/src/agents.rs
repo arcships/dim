@@ -3,10 +3,7 @@ use crate::{
     ProcessActivity, ProcessHold, ServerConfig,
     protocol::{AgentInfo, CreateWorktree, SessionAttention, SessionOrigin},
     settings::SettingsService,
-    storage::{
-        LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionMetadataService, SessionStore,
-        Store,
-    },
+    storage::{LaunchKeyInput, LaunchKeyRecord, PreparedWorktree, SessionStore},
     worktrees::{CreatedWorktree, ManagedWorktrees, WorktreeError},
 };
 use dim_agent_capabilities::{approval::Approval, host::ModelSelectionHost, methods::RpcError};
@@ -22,7 +19,7 @@ use dim_agent_types::{ROOT_BRANCH_ID, TimelinePosition};
 use rutis::host::{
     BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState, FiberView, Key, TypeKey,
 };
-use rutis::{Ctx, Error, Event, Plugin};
+use rutis::{Ctx, Event, Plugin};
 use rutis_bridge::session::{HostDispatch, host_key};
 use rutis_loader::Loader;
 use rutis_loader::edit::{Instance, InstanceResult};
@@ -587,10 +584,11 @@ pub struct AgentIndex {
     /// The process loader Agents are instances of, and the root they are
     /// created from.
     loader: OnceLock<(Loader, Ctx)>,
+    /// The managed worktree owner, read once when this generation is built.
+    pub(crate) managed: Option<Arc<ManagedWorktrees>>,
     startup_timeout: Duration,
     records: Option<Arc<SessionStore>>,
-    session_store: Option<Arc<Store>>,
-    session_metadata: Option<Arc<SessionMetadataService>>,
+    session_store: Option<Arc<SessionStore>>,
     settings: Option<Arc<SettingsService>>,
     stopping: CancellationToken,
     /// Notified once an `idle` call on this generation is admitted and
@@ -1516,10 +1514,7 @@ impl AgentIndex {
             }
         }
         if !page.sessions.is_empty()
-            && let Some(managed) = self
-                .ctx
-                .get()
-                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>())
+            && let Some(managed) = &self.managed
         {
             let sessions: Vec<String> = page
                 .sessions
@@ -1599,9 +1594,9 @@ impl AgentIndex {
         session: &Session,
         version: u32,
     ) -> dim_agent_runtime::Result<crate::protocol::SessionRecord> {
-        let title = match (&self.session_metadata, version >= 3) {
+        let title = match (&self.session_store, version >= 3) {
             (_, false) => None,
-            (Some(store), true) => Some(match store.read(session.id()).await {
+            (Some(store), true) => Some(match store.metadata(session.id()).await {
                 Ok(metadata) => metadata.into(),
                 Err(_) => crate::storage::TitleFields::default(),
             }),
@@ -1980,7 +1975,7 @@ impl AgentIndex {
         cancel: &CancellationToken,
         mut launch: Option<LaunchKeyInput>,
     ) -> Result<(Session, Option<CreatedWorktree>), CreateSessionError> {
-        let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
+        let managed = self.managed.clone();
         let worktree = match (request, &managed) {
             (Some(request), Some(managed)) => Some(
                 managed
@@ -2023,7 +2018,7 @@ impl AgentIndex {
             Ok(session) => Ok((session, worktree)),
             Err(error) => {
                 if let (Some(created), Some(managed)) = (&worktree, &managed) {
-                    managed.discard(created, cancel).await;
+                    let _ = managed.discard(created, cancel).await;
                 }
                 Err(CreateSessionError::Agent(error))
             }
@@ -2920,7 +2915,7 @@ impl AgentIndex {
     }
 }
 
-type StoredKeys = (Key<Store>, Key<SessionStore>, Key<SessionMetadataService>);
+type StoredKeys = Key<SessionStore>;
 
 /// Owns every Agent subtree: the process assembly entry.
 pub(crate) struct AgentsPlugin {
@@ -2948,7 +2943,7 @@ impl AgentsPlugin {
             stored: config
                 .database_path
                 .is_some()
-                .then(|| Ok::<_, Error>((names.key()?, names.key()?, names.key()?)))
+                .then(|| names.key())
                 .transpose()?,
             settings: config
                 .local_execution()
@@ -2970,10 +2965,8 @@ impl DynPlugin for AgentsPlugin {
     }
     fn injects(&self) -> Vec<TypeKey> {
         let mut injects = Vec::new();
-        if let Some((store, native, metadata)) = &self.stored {
+        if let Some(store) = &self.stored {
             injects.push(store.erase());
-            injects.push(native.erase());
-            injects.push(metadata.erase());
         }
         if let Some(settings) = &self.settings {
             injects.push(settings.erase());
@@ -2987,11 +2980,7 @@ impl DynPlugin for AgentsPlugin {
     fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
             let stored = match &self.stored {
-                Some((store, native, metadata)) => Some((
-                    ctx.require_at(store)?,
-                    ctx.require_at(native)?,
-                    ctx.require_at(metadata)?,
-                )),
+                Some(store) => Some(ctx.require_at(store)?),
                 None => None,
             };
             let settings = match &self.settings {
@@ -3041,12 +3030,12 @@ impl DynPlugin for AgentsPlugin {
                 },
             )?;
             let mut builder = self.builder.clone();
-            let (records, session_store, session_metadata) = match stored {
-                Some((store, native, metadata)) => {
-                    builder.timeline_store(native.timeline_store());
-                    (Some(native), Some(store), Some(metadata))
+            let (records, session_store) = match stored {
+                Some(store) => {
+                    builder.timeline_store(store.timeline_store());
+                    (Some(store.clone()), Some(store))
                 }
-                None => (None, None, None),
+                None => (None, None),
             };
             let default_id = match &records {
                 Some(records) => records
@@ -3066,10 +3055,10 @@ impl DynPlugin for AgentsPlugin {
                 session_defaults: self.config.session_defaults.clone(),
                 ctx: OnceLock::from(ctx.clone()),
                 loader: OnceLock::from(((*loader).clone(), self.root.clone())),
+                managed: ctx.get::<ManagedWorktrees>(),
                 startup_timeout: self.config.startup_timeout,
                 records,
                 session_store,
-                session_metadata,
                 settings,
                 selects_models: self.config.protected_profile(),
                 stopping: CancellationToken::new(),

@@ -12,7 +12,7 @@
 //! removal meets the creation too. Git is the fact; a record is a candidate.
 use crate::methods::ManagementMethods;
 use crate::storage::{
-    PreparedWorktree, Store, WorktreeCreation, WorktreeDirectory, WorktreeDirectoryRecord,
+    PreparedWorktree, SessionStore, WorktreeCreation, WorktreeDirectory, WorktreeDirectoryRecord,
 };
 use dim_agent_capabilities::methods::{
     Interruption, MethodCall, MethodDecl, RpcError, params, reply,
@@ -20,6 +20,7 @@ use dim_agent_capabilities::methods::{
 use dim_agent_runtime::{AgentError, Names};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis_bridge::session::{Error as BridgeError, HostDispatch, Value as BridgeValue, host_key};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -39,7 +40,10 @@ const ALLOCATION_ATTEMPTS: usize = 3;
 /// or branch state; the records belong to SessionStore and Git to the host.
 pub struct ManagedWorktrees {
     root: PathBuf,
-    sessions: Arc<Store>,
+    sessions: Arc<SessionStore>,
+    /// Unadopted creations keyed by task id; `discard` settles one by id.
+    preparations: std::sync::Mutex<HashMap<String, PreparedCreation>>,
+    preparation_revoked: std::sync::Mutex<std::collections::HashSet<String>>,
     #[cfg(feature = "testing")]
     removal_hold: std::sync::Mutex<Option<Arc<crate::UnregisteredRemovalHold>>>,
     #[cfg(feature = "testing")]
@@ -52,6 +56,13 @@ pub struct ManagedWorktrees {
     source_hold: std::sync::Mutex<Option<Arc<crate::WorktreeCreationHold>>>,
     #[cfg(feature = "testing")]
     task_id_hold: std::sync::Mutex<Option<String>>,
+}
+
+/// One unadopted data-face creation and its store handle.
+struct PreparedCreation {
+    created: CreatedWorktree,
+    creation_id: uuid::Uuid,
+    handed_over: bool,
 }
 
 /// A worktree this call created, with what it needs to be reported or
@@ -128,6 +139,8 @@ pub enum WorktreeError {
     Store(String),
     /// The caller's connection closed or its load unloaded.
     Interrupted(String),
+    /// `discard` named a task id this generation did not prepare.
+    UnknownPreparation(String),
 }
 
 impl WorktreeError {
@@ -141,6 +154,7 @@ impl WorktreeError {
             Self::Git(_) => "worktree_git_failed",
             Self::Store(_) => "worktree_store_failed",
             Self::Interrupted(_) => "worktree_interrupted",
+            Self::UnknownPreparation(_) => "unknown_preparation",
         }
     }
     pub(crate) fn message(&self) -> &str {
@@ -152,7 +166,8 @@ impl WorktreeError {
             | Self::InUse(message)
             | Self::Git(message)
             | Self::Store(message)
-            | Self::Interrupted(message) => message,
+            | Self::Interrupted(message)
+            | Self::UnknownPreparation(message) => message,
         }
     }
     pub fn rpc(&self) -> RpcError {
@@ -202,9 +217,11 @@ async fn managed_root(
 }
 
 impl ManagedWorktrees {
-    pub fn new(root: PathBuf, sessions: Arc<Store>) -> Self {
+    pub fn new(root: PathBuf, sessions: Arc<SessionStore>) -> Self {
         Self {
             root,
+            preparations: std::sync::Mutex::new(HashMap::new()),
+            preparation_revoked: std::sync::Mutex::new(std::collections::HashSet::new()),
             sessions,
             #[cfg(feature = "testing")]
             removal_hold: std::sync::Mutex::new(None),
@@ -286,6 +303,132 @@ impl ManagedWorktrees {
     #[cfg(feature = "testing")]
     fn preferred_task_id(&self) -> Option<String> {
         self.task_id_hold.lock().expect("task id hold").take()
+    }
+
+    /// Creates one worktree and keeps its preparation for `discard`.
+    pub async fn create_prepared(
+        self: &Arc<Self>,
+        source: &Path,
+        base: Option<&str>,
+        branch: Option<&str>,
+        caller: &str,
+        cancel: &CancellationToken,
+    ) -> Result<CreatedWorktreeReply, WorktreeError> {
+        let created = self.create(source, base, branch, cancel).await?;
+        let creation = created
+            .take_creation()
+            .ok_or_else(|| WorktreeError::Store("the creation registration is gone".into()))?;
+        let task_id = created.task_id.clone();
+        let cleanup = {
+            let owner = self.clone();
+            let task_id = task_id.clone();
+            Box::new(move || owner.forget_preparation(&task_id))
+        };
+        let creation_id = self
+            .sessions
+            .register_created_worktree(creation, caller, cleanup);
+        let mut reply = created.reply();
+        reply.creation_id = Some(creation_id.to_string());
+        self.preparations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                created.task_id.clone(),
+                PreparedCreation {
+                    created,
+                    creation_id,
+                    handed_over: false,
+                },
+            );
+        Ok(reply)
+    }
+
+    /// Drops one preparation when its calling row unloads.
+    pub fn forget_preparation(&self, task_id: &str) {
+        self.preparation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(task_id.to_owned());
+        let removed = self
+            .preparations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(task_id);
+        if let Some(prepared) = removed {
+            self.sessions
+                .forget_worktree_creation_handle(prepared.creation_id);
+        }
+    }
+
+    /// Settles a creation by task id when its Session was not adopted. A failed
+    /// cleanup keeps the preparation so the same task id can retry.
+    pub async fn discard_prepared(&self, task_id: &str, caller: &str) -> Result<(), WorktreeError> {
+        let mut prepared = self
+            .preparations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(task_id)
+            .ok_or_else(|| {
+                WorktreeError::UnknownPreparation(format!("no preparation has task id {task_id}"))
+            })?;
+        if !prepared.handed_over {
+            if let Err(error) = self
+                .sessions
+                .hand_over_created_worktree(prepared.creation_id, caller)
+            {
+                let revoked = self
+                    .preparation_revoked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(task_id);
+                if revoked {
+                    self.sessions
+                        .forget_worktree_creation_handle(prepared.creation_id);
+                } else {
+                    self.preparations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(task_id.to_owned(), prepared);
+                }
+                return Err(match error {
+                    crate::storage::CreationHandoverError::Unknown => {
+                        WorktreeError::UnknownPreparation(format!(
+                            "no preparation has task id {task_id}"
+                        ))
+                    }
+                    crate::storage::CreationHandoverError::NotOwner => WorktreeError::Invalid(
+                        "the worktree creation belongs to another caller".into(),
+                    ),
+                });
+            }
+            prepared.handed_over = true;
+        }
+        match self
+            .discard(&prepared.created, &CancellationToken::new())
+            .await
+        {
+            Ok(()) => {
+                self.preparation_revoked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(task_id);
+                Ok(())
+            }
+            Err(error) => {
+                let revoked = self
+                    .preparation_revoked
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains(task_id);
+                if !revoked {
+                    self.preparations
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(task_id.to_owned(), prepared);
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Creates one worktree for `source` at `$HOME/worktrees/<task-id>/<repo>`
@@ -431,7 +574,8 @@ impl ManagedWorktrees {
             let root_dir = match canonical(directory.clone()).await {
                 Ok(root_dir) => root_dir,
                 Err(error) => {
-                    self.rollback_add(&repository, &directory, &branch_name, Some(creating))
+                    let _ = self
+                        .rollback_add(&repository, &directory, &branch_name, Some(creating))
                         .await;
                     return Err(error);
                 }
@@ -439,7 +583,8 @@ impl ManagedWorktrees {
             let subtree = match checked_subtree(&root_dir, &relative).await {
                 Ok(subtree) => subtree,
                 Err(error) => {
-                    self.rollback_add(&repository, &root_dir, &branch_name, Some(creating))
+                    let _ = self
+                        .rollback_add(&repository, &root_dir, &branch_name, Some(creating))
                         .await;
                     return Err(error);
                 }
@@ -476,7 +621,7 @@ impl ManagedWorktrees {
         root: &Path,
         branch: &str,
         registration: Option<WorktreeCreation>,
-    ) {
+    ) -> Result<(), WorktreeError> {
         #[cfg(feature = "testing")]
         wait_creation_hold(&self.rollback_hold).await;
         let directory = WorktreeDirectory {
@@ -512,28 +657,34 @@ impl ManagedWorktrees {
                 Ok(())
             })
         };
-        let _ = match registration {
+        match registration {
             Some(registration) => {
                 self.sessions
                     .remove_created_worktree(directory, registration, remove)
                     .await
             }
             None => self.sessions.remove_worktree(directory, remove).await,
-        };
+        }
+        .map(|_| ())
+        .map_err(WorktreeError::from)
     }
 
     /// Removes what a failed creation made: the worktree and the branch this
     /// call created. A failure leaves both for the operator, reported by the
     /// caller; a retry never reuses the task id. A Session using the root or
     /// a subtree prevents removal under the store's ownership exclusion.
-    pub async fn discard(&self, created: &CreatedWorktree, _cancel: &CancellationToken) {
+    pub async fn discard(
+        &self,
+        created: &CreatedWorktree,
+        _cancel: &CancellationToken,
+    ) -> Result<(), WorktreeError> {
         self.rollback_add(
             &created.prepared.directory.repository,
             &created.prepared.directory.root,
             &created.branch,
             created.take_creation(),
         )
-        .await;
+        .await
     }
 
     /// Lists the recorded directories under the managed root, joined with Git
@@ -661,7 +812,7 @@ impl ManagedWorktrees {
             .flat_map(|view| view.sessions.iter().cloned())
             .collect::<Vec<_>>();
         if !listed.is_empty() {
-            let origins = match self.sessions.worktree_origins(listed, cancel.clone()).await {
+            let origins = match self.sessions.worktree_origins(&listed, cancel).await {
                 Ok(origins) => origins,
                 Err(AgentError::Cancelled(reason)) => {
                     return Err(WorktreeError::Interrupted(reason));
@@ -706,11 +857,7 @@ impl ManagedWorktrees {
         let Some(root) = managed_root(lookup, cancel).await? else {
             return Ok(Vec::new());
         };
-        let origins = match self
-            .sessions
-            .worktree_origins(sessions.to_vec(), cancel.clone())
-            .await
-        {
+        let origins = match self.sessions.worktree_origins(sessions, cancel).await {
             Ok(origins) => origins,
             Err(AgentError::Cancelled(reason)) => return Err(WorktreeError::Interrupted(reason)),
             Err(error) => {
@@ -1654,6 +1801,8 @@ fn valid_task_id(task_id: &str) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct CreatedWorktreeReply {
     pub task_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub creation_id: Option<String>,
     pub root: String,
     pub cwd: String,
     pub repository: String,
@@ -1670,6 +1819,7 @@ impl CreatedWorktree {
         let directory = &self.prepared.directory;
         CreatedWorktreeReply {
             task_id: self.task_id.clone(),
+            creation_id: None,
             root: directory.root.to_string_lossy().into_owned(),
             cwd: self.prepared.subtree.to_string_lossy().into_owned(),
             repository: directory.repository.to_string_lossy().into_owned(),
@@ -1689,10 +1839,153 @@ impl CreatedWorktree {
     }
 }
 
+/// The `managedWorktrees` data face over one generation's owner.
+struct WorktreeFace(Arc<ManagedWorktrees>);
+
+impl HostDispatch for WorktreeFace {
+    fn methods(&self) -> Option<serde_json::Value> {
+        Some(serde_json::json!({
+            "create":"async", "discard":"async", "list":"async",
+            "pruneSelection":"async", "remove":"async"
+        }))
+    }
+    fn invoke(&self, method: &str, args: BridgeValue) -> rutis_bridge::session::Reply {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Create {
+            source: String,
+            base: Option<String>,
+            branch: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Discard {
+            task_id: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Empty {}
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct PruneSelection {
+            older_than_ms: Option<u64>,
+            keep: Option<usize>,
+            force: bool,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct Remove {
+            task_id: String,
+            force: bool,
+        }
+        let request = args.json()?;
+        let [object] = serde_json::from_value::<[serde_json::Value; 1]>(request)
+            .map_err(|error| BridgeError::value(error.to_string()))?;
+        if !object.is_object() {
+            return Err(BridgeError::value("Expected one request object"));
+        }
+        let owner = self.0.clone();
+        let caller_row = rutis_bridge::session::caller_row();
+        let caller = caller_row.as_ref().map(|row| row.key().to_owned());
+        let method = method.to_owned();
+        let cancellable = method != "discard";
+        let call = async move {
+            let result: Result<serde_json::Value, WorktreeError> = async {
+                match method.as_str() {
+                    "create" => {
+                        let p: Create = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let row = caller_row.as_ref().ok_or_else(|| {
+                            WorktreeError::Invalid("a caller row is required".into())
+                        })?;
+                        let reply = owner
+                            .create_prepared(
+                                Path::new(&p.source),
+                                p.base.as_deref(),
+                                p.branch.as_deref(),
+                                row.key(),
+                                &CancellationToken::new(),
+                            )
+                            .await?;
+                        let cleanup = owner.clone();
+                        let task_id = reply.task_id.clone();
+                        if let Err(error) = row.ctx().effect(|| async move {
+                            cleanup.forget_preparation(&task_id);
+                            Ok(())
+                        }) {
+                            owner.forget_preparation(&reply.task_id);
+                            return Err(WorktreeError::Store(error.to_string()));
+                        }
+                        Ok(serde_json::to_value(reply)
+                            .map_err(|error| WorktreeError::Store(error.to_string()))?)
+                    }
+                    "discard" => {
+                        let p: Discard = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let caller = caller.as_deref().ok_or_else(|| {
+                            WorktreeError::Invalid("a caller row is required".into())
+                        })?;
+                        owner.discard_prepared(&p.task_id, caller).await?;
+                        Ok(serde_json::json!({}))
+                    }
+                    "list" => {
+                        let _: Empty = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let worktrees = owner.list(&CancellationToken::new()).await?;
+                        Ok(serde_json::json!({"worktrees":worktrees}))
+                    }
+                    "pruneSelection" => {
+                        let p: PruneSelection = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        if p.older_than_ms.is_some() == p.keep.is_some() {
+                            return Err(WorktreeError::Invalid(
+                                "exactly one of olderThanMs or keep is required".into(),
+                            ));
+                        }
+                        let selection = owner
+                            .prune_selection(
+                                p.older_than_ms.map(Duration::from_millis),
+                                p.keep,
+                                p.force,
+                                &CancellationToken::new(),
+                            )
+                            .await?;
+                        Ok(serde_json::to_value(selection)
+                            .map_err(|error| WorktreeError::Store(error.to_string()))?)
+                    }
+                    "remove" => {
+                        let p: Remove = serde_json::from_value(object)
+                            .map_err(|error| WorktreeError::Invalid(error.to_string()))?;
+                        let removed = owner
+                            .remove(&p.task_id, p.force, &CancellationToken::new())
+                            .await?;
+                        Ok(serde_json::json!({"removed":removed}))
+                    }
+                    other => Err(WorktreeError::Invalid(format!("unknown method {other}"))),
+                }
+            }
+            .await;
+            result.map(BridgeValue::from).map_err(|error| {
+                rutis_bridge::exports::failure(
+                    "WorktreeError",
+                    error.code(),
+                    error.message().to_owned(),
+                    None,
+                )
+            })
+        };
+        Ok(if cancellable {
+            BridgeValue::cancellable_future(call)
+        } else {
+            BridgeValue::future(call)
+        })
+    }
+}
+
 /// The `worktree` management namespace: host commands that never take part in
 /// Permission approval and are never served to a paired device.
 pub struct ManagedWorktreesPlugin {
-    sessions: Key<Store>,
+    sessions: Key<SessionStore>,
     methods: Key<ManagementMethods>,
     root: PathBuf,
 }
@@ -1720,6 +2013,10 @@ impl DynPlugin for ManagedWorktreesPlugin {
             let methods = ctx.require_at(&self.methods)?;
             let managed = Arc::new(ManagedWorktrees::new(self.root.clone(), sessions));
             ctx.provide_as::<ManagedWorktrees>(managed.clone())?;
+            ctx.provide_at(
+                host_key("managedWorktrees"),
+                Arc::new(WorktreeFace(managed.clone())) as Arc<dyn HostDispatch>,
+            )?;
             methods.register(
                 ctx,
                 "worktree",

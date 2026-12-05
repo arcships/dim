@@ -5,7 +5,7 @@ use super::{
         WireEvent,
     },
     files,
-    metadata::{self, Titles},
+    metadata::Titles,
     postgres::{PostgresStorage, PostgresTimelineStore},
     sqlite::{LaunchKeyInput, error, record_launch_key},
 };
@@ -1438,7 +1438,7 @@ pub struct SessionStore {
     binding: Arc<TimelineStoreBinding>,
     /// The file steps on the Session's resource node: Session files and the
     /// command output a delete removes.
-    files: files::SessionFiles,
+    files: files::Files,
     /// Title metadata (S5b): its one writer.
     pub(super) titles: Titles,
     /// Serializes output ownership across Sessions: a delete's shared-owner
@@ -1461,6 +1461,14 @@ pub struct SessionStore {
     /// path meets this registration instead of deleting a worktree that is
     /// still being created.
     creating: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Data-face creations by id, with the caller row that owns the handle.
+    creation_handles: Arc<Mutex<HashMap<uuid::Uuid, (String, WorktreeCreation)>>>,
+    /// Cleanups run when a creation handle is settled.
+    creation_cleanups: Arc<Mutex<CreationCleanups>>,
+    /// Handles whose owner is gone; a reservation drop must not revive them.
+    creation_revoked: Arc<Mutex<HashSet<uuid::Uuid>>>,
+    /// Creations handed over by `removeCreatedWorktree`, taken by the removal.
+    handed_over: Arc<Mutex<HashMap<PathBuf, WorktreeCreation>>>,
 }
 
 /// A path a removal registered as being deleted. The removal's own task owns
@@ -1478,6 +1486,63 @@ impl Drop for Deleting {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.path);
+    }
+}
+
+/// Why a creation handle could not be handed over.
+pub(crate) enum CreationHandoverError {
+    Unknown,
+    NotOwner,
+}
+
+type CreationCleanups = HashMap<uuid::Uuid, Box<dyn FnOnce() + Send>>;
+
+/// A creation handle taken across the `store.create` transaction.
+pub(crate) struct CreatedWorktreeReservation {
+    store: SessionStore,
+    id: uuid::Uuid,
+    owner: String,
+    creation: Option<WorktreeCreation>,
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+impl CreatedWorktreeReservation {
+    /// Keeps the handle consumed after a committed creation.
+    pub(crate) fn adopt(mut self) {
+        self.creation = None;
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+impl Drop for CreatedWorktreeReservation {
+    fn drop(&mut self) {
+        // The revoked set is the same state transition: holding it while the
+        // handle and cleanup are restored means an unload effect either sees
+        // the restored handle and removes it, or revokes before the restore.
+        let mut revoked = self
+            .store
+            .creation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if revoked.contains(&self.id) {
+            revoked.remove(&self.id);
+            self.creation = None;
+            return;
+        }
+        if let Some(creation) = self.creation.take() {
+            self.store
+                .creation_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(self.id, (self.owner.clone(), creation));
+            if let Some(cleanup) = self.cleanup.take() {
+                self.store
+                    .creation_cleanups
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(self.id, cleanup);
+            }
+        }
     }
 }
 
@@ -1562,8 +1627,7 @@ impl SessionStore {
     /// database directory.
     pub fn new(db: Arc<SqliteStorage>, ctx: Ctx, files_root: usize) -> Self {
         let timeline = SqliteTimelineStore::new(db.clone());
-        let files =
-            files::SessionFiles::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
+        let files = files::Files::new(db, ctx.clone(), files_root, timeline.sweep_files.clone());
         Self::assemble(SessionBackend::Sqlite(timeline), files, ctx)
     }
 
@@ -1574,17 +1638,12 @@ impl SessionStore {
         root: usize,
     ) -> Self {
         let timeline = PostgresTimelineStore::new(pg.clone());
-        let files = files::SessionFiles::with_postgres(
-            local,
-            pg,
-            ctx.clone(),
-            root,
-            timeline.sweep_files.clone(),
-        );
+        let files =
+            files::Files::with_postgres(local, pg, ctx.clone(), root, timeline.sweep_files.clone());
         Self::assemble(SessionBackend::Postgres(timeline), files, ctx)
     }
 
-    fn assemble(backend: SessionBackend, files: files::SessionFiles, ctx: Ctx) -> Self {
+    fn assemble(backend: SessionBackend, files: files::Files, ctx: Ctx) -> Self {
         let binding = TimelineStoreBinding::new(match &backend {
             SessionBackend::Sqlite(store) => store.clone(),
             SessionBackend::Postgres(store) => store.clone(),
@@ -1599,6 +1658,10 @@ impl SessionStore {
             ownership: Arc::new(tokio::sync::Mutex::new(())),
             deleting: Arc::new(Mutex::new(HashSet::new())),
             creating: Arc::new(Mutex::new(HashSet::new())),
+            creation_handles: Arc::new(Mutex::new(HashMap::new())),
+            creation_cleanups: Arc::new(Mutex::new(HashMap::new())),
+            creation_revoked: Arc::new(Mutex::new(HashSet::new())),
+            handed_over: Arc::new(Mutex::new(HashMap::new())),
         }
     }
     pub fn timeline_store(&self) -> Arc<TimelineStoreBinding> {
@@ -2383,6 +2446,13 @@ impl SessionStore {
                         "Session {session} uses this worktree"
                     )));
                 }
+                let creation = creation.or_else(|| {
+                    store
+                        .handed_over
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&path)
+                });
                 match creation {
                     Some(creation) => store.begin_deletion_of_creation(creation),
                     None => store.begin_deletion(&path).await?,
@@ -2559,6 +2629,156 @@ impl SessionStore {
         })
     }
 
+    /// Registers a creation for a data-face caller and returns its id.
+    pub(crate) async fn begin_worktree_creation_handle(
+        &self,
+        path: &Path,
+        caller: String,
+    ) -> Result<uuid::Uuid> {
+        let creation = self.begin_worktree_creation(path).await?;
+        let id = uuid::Uuid::new_v4();
+        self.creation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        self.creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, (caller, creation));
+        Ok(id)
+    }
+
+    /// Releases one handle when its caller row unloads.
+    /// Forgets a handle without running its cleanup, for the cleanup itself.
+    pub(crate) fn forget_worktree_creation_handle(&self, id: uuid::Uuid) {
+        self.creation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id);
+        self.creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        self.creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+    }
+
+    pub(crate) fn drop_worktree_creation_handle(&self, id: uuid::Uuid) {
+        self.creation_revoked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id);
+        self.creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        let cleanup = self
+            .creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        if let Some(cleanup) = cleanup {
+            cleanup();
+        }
+    }
+
+    /// Hands a caller's creation registration over to the directory removal.
+    pub(crate) fn hand_over_created_worktree(
+        &self,
+        id: uuid::Uuid,
+        caller: &str,
+    ) -> std::result::Result<(), CreationHandoverError> {
+        let creation = {
+            let mut handles = self
+                .creation_handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let owner = handles
+                .get(&id)
+                .map(|(owner, _)| owner.clone())
+                .ok_or(CreationHandoverError::Unknown)?;
+            if owner != caller {
+                return Err(CreationHandoverError::NotOwner);
+            }
+            handles
+                .remove(&id)
+                .expect("the checked handle is present")
+                .1
+        };
+        self.creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        self.handed_over
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(creation.path.clone(), creation);
+        Ok(())
+    }
+
+    /// Registers an existing creation under a data-face id for its caller.
+    pub(crate) fn register_created_worktree(
+        &self,
+        creation: WorktreeCreation,
+        caller: &str,
+        cleanup: Box<dyn FnOnce() + Send>,
+    ) -> uuid::Uuid {
+        let id = uuid::Uuid::new_v4();
+        self.creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, (caller.to_owned(), creation));
+        self.creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(id, cleanup);
+        id
+    }
+
+    /// Takes a creation handle for the duration of `store.create`; a failed
+    /// creation returns it to its caller, a successful one adopts it.
+    pub(crate) async fn reserve_created_worktree(
+        &self,
+        id: uuid::Uuid,
+        caller: &str,
+        root: &Path,
+    ) -> Result<CreatedWorktreeReservation> {
+        let expected = normalized(root).await;
+        let mut handles = self
+            .creation_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (owner, path) = handles
+            .get(&id)
+            .map(|(owner, creation)| (owner.clone(), creation.path.clone()))
+            .ok_or_else(|| AgentError::InvalidInput("unknown worktree creation".into()))?;
+        if owner != caller {
+            return Err(AgentError::InvalidInput(
+                "the worktree creation belongs to another caller".into(),
+            ));
+        }
+        if path != expected {
+            return Err(AgentError::InvalidInput(
+                "the worktree creation belongs to another root".into(),
+            ));
+        }
+        let (owner, creation) = handles.remove(&id).expect("the checked handle is present");
+        let cleanup = self
+            .creation_cleanups
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        Ok(CreatedWorktreeReservation {
+            store: self.clone(),
+            id,
+            owner,
+            creation: Some(creation),
+            cleanup,
+        })
+    }
+
     /// Lists the Session associations of a recorded directory. An unknown
     /// directory or a candidate without remaining associations has no usages.
     pub async fn worktree_usages(
@@ -2681,7 +2901,7 @@ fn config_cwd(config: &str) -> Option<PathBuf> {
 }
 
 /// The Session directory, the `sessionFiles` service and the
-/// `sessionMetadata` service. Session files live below the FileStorage root
+/// `store` title operations. Session files live below the FileStorage root
 /// `files_root`, which is the database directory.
 pub struct SessionStorePlugin {
     pub(crate) postgres: Option<Arc<PostgresStorage>>,
@@ -2728,9 +2948,7 @@ impl DynPlugin for SessionStorePlugin {
             })?;
             files.start();
             ctx.provide_as::<SessionStore>(store.clone())?;
-            let binding = Arc::new(super::Store(store.clone()));
-            ctx.provide_as::<super::Store>(binding.clone())?;
-            ctx.provide_at(host_key("store"), binding as Arc<dyn HostDispatch>)?;
+            ctx.provide_at(host_key("store"), store.clone() as Arc<dyn HostDispatch>)?;
             let associations = store.clone();
             ctx.provide_as::<WorktreeAssociations>(Arc::new(WorktreeAssociations::new(Arc::new(
                 move |request: WorktreeAssociation| {
@@ -2750,17 +2968,7 @@ impl DynPlugin for SessionStorePlugin {
                 },
             ))))?;
             let binding = Arc::new(SessionFiles(Arc::new(files)));
-            ctx.provide_at(
-                host_key("sessionFiles"),
-                binding.clone() as Arc<dyn HostDispatch>,
-            )?;
             ctx.provide_as::<SessionFiles>(binding)?;
-            let metadata = Arc::new(metadata::SessionMetadataService(store));
-            ctx.provide_as::<metadata::SessionMetadataService>(metadata.clone())?;
-            ctx.provide_at(
-                host_key("sessionMetadata"),
-                metadata as Arc<dyn HostDispatch>,
-            )?;
             Ok(Effect::Done)
         })
     }

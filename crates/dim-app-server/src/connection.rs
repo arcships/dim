@@ -2308,7 +2308,7 @@ impl Connection {
                 ));
             }
         };
-        let managed = rpc.ctx.get::<crate::worktrees::ManagedWorktrees>();
+        let managed = rpc.index.managed.clone();
         let (session, worktree) = rpc
             .index
             .create_with_worktree(
@@ -2337,7 +2337,7 @@ impl Connection {
                     .await
                     .map_err(RpcError::from)?;
                 if let (Some(created), Some(managed)) = (&worktree, &managed) {
-                    managed.discard(created, &self.closed).await;
+                    let _ = managed.discard(created, &self.closed).await;
                 }
                 return Err(error);
             }

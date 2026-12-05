@@ -69,14 +69,38 @@ export interface Title { text: string; source: TitleSource }
 export interface SessionMetadataSnapshot { revision: number; title: Title | null }
 export type SessionMetadataResult<T> = { ok: true; value: T } |
   { ok: false; error: { code: 'conflict' | 'not_found' | 'storage'; message: string } };
-/** Process service `sessionMetadata`, provided by SessionStore. `setTitle` is handed over
- * when the host receives it: a lost reply neither cancels nor undoes it, so read again. */
-export interface SessionMetadata {
-  read(request: { sessionId: string }): Promise<SessionMetadataResult<SessionMetadataSnapshot>>;
-  setTitle(request: { sessionId: string; expectedRevision: number; title: Title | null }):
-    Promise<SessionMetadataResult<{ revision: number }>>;
+
+
+
+/** One managed worktree in `managedWorktrees.list`. */
+export interface ManagedWorktreeView {
+  taskId: string;
+  repository?: string;
+  sourceCwd?: string;
+  root: string;
+  branch?: string;
+  head?: string;
+  dirty: number;
+  untracked: number;
+  lastUsedAtMs?: number | null;
+  sessions: string[];
+  missing: boolean;
+  gitMissing: boolean;
+  unknown: boolean;
+  unregistered: boolean;
 }
 
+/** Process owner for the managed worktree root and its Git operations. */
+export interface ManagedWorktrees {
+  create(request: { source: string; base?: string | null; branch?: string | null }): Promise<WorktreeReply>;
+  discard(request: { taskId: string }): Promise<{}>;
+  list(request: {}): Promise<{ worktrees: ManagedWorktreeView[] }>;
+  pruneSelection(request: { olderThanMs?: number | null; keep?: number | null; force: boolean }): Promise<{
+    candidates: ManagedWorktreeView[];
+    kept: { worktree: ManagedWorktreeView; reason: string }[];
+  }>;
+  remove(request: { taskId: string; force: boolean }): Promise<{ removed: boolean }>;
+}
 export interface ModelId { providerId: string; modelId: string }
 export interface AuxiliaryRequest {
   system?: string | null;
@@ -198,6 +222,8 @@ export interface WorktreeRequest {
  * it was created from. */
 export interface WorktreeReply {
   taskId: string;
+  /** The store creation handle a successful adoption consumes. */
+  creationId?: string;
   root: string;
   cwd: string;
   repository: string;
@@ -611,15 +637,15 @@ export interface CallChannel {
   closed(request: { connectionId: string }): Promise<void>;
 }
 
-/** Process data face `sessionFiles`; errors reject with SessionFileError {code,message}. */
+/** Process data face `sessionFiles`; errors reject with SessionFileFailure {code,message}. */
 export interface SessionFiles {
   put(request: { sessionId: string; name: string; content: string }): Promise<StoredSessionFile>;
   import(request: { sessionId: string; name: string; source: string }): Promise<StoredSessionFile>;
   read(request: { sessionId: string; fileId: string; offset: number }): Promise<{ data: string; eof: boolean }>;
   size(request: { sessionId: string; fileId: string }): Promise<number | bigint>;
-  register(request: { sessionId: string; path: string }): Promise<Record<string, never>>;
+  register(request: { sessionId: string; path: string }): Promise<{}>;
   owns(request: { sessionId: string; path: string }): Promise<{ owned: boolean }>;
-  owned_paths(request: { sessionId: string }): Promise<{ paths: string[] }>;
+  ownedPaths(request: { sessionId: string }): Promise<{ paths: string[] }>;
 }
 export interface StoredSessionFile { fileId: string; path: string; bytes: number }
 
@@ -643,33 +669,7 @@ export type StoredAgentProfile = {
   name: string; description: string; systemPrompt: string; tools?: string[]; model?: ModelId;
 };
 export type StoredProviderSelection = { provider_id: string; model_id: string; version: number };
-export interface SqliteStorage extends Pick<TimelineStore, "createSession" | "sessionConfig" | "branches" | "head" | "batchEnd" | "batchEndAt"> {
-  commitTimelineRound(request: { batches: TimelineAppend[] }): Promise<{ sessions: { sessionId: string; result: { Ok: null } | { Err: { code: string; message: string } } }[] }>;
-  readSelection(request: { scope: string }): Promise<StoredProviderSelection | null>;
-  writeSelection(request: { scope: string; expectedVersion?: number | null; selection: ModelId }): Promise<StoredProviderSelection>;
-  /** Plugins write through sessionFiles. Only the SessionFiles owner supplies its active generation for reserve, commit and abandon. */
-  reserveFile(request: { sessionId: string; fileId: string; generation: string }): Promise<boolean>;
-  commitFile(request: { sessionId: string; fileId: string; generation: string }): Promise<"owned" | "sessionGone" | "superseded">;
-  abandonFile(request: { fileId: string; generation: string }): Promise<number>;
-  ownsFile(request: { sessionId: string; fileId: string }): Promise<boolean>;
-  ownsOutput(request: { sessionId: string; path: string }): Promise<boolean>;
-  ownedPaths(request: { sessionId: string }): Promise<[string[], string[]]>;
-  /** Supply a resolved absolute UTF-8 path under the Session command-output directory or a persistent shell output directory below the host execution root. */
-  registerOutput(request: { sessionId: string; path: string }): Promise<boolean>;
-  readPreferences(request: { providerId: string; modelId: string }): Promise<{ reasoningEffort?: string; serviceTier?: string } | null>;
-  agents(request: Record<string, never>): Promise<{ id: string; profile: { Ok: StoredAgentProfile } | { Err: string }; default: boolean; owner: string | null }[]>;
-  owners(request: Record<string, never>): Promise<{ sessionId: string; owner: [string, number] | null; error: string | null }[]>;
-  save(request: { id: string; profile: StoredAgentProfile; default: boolean; owner?: string | null }): Promise<void>;
-  delete(request: { id: string }): Promise<void>;
-  members(request: Record<string, never>): Promise<[string, string][]>;
-  ledMembers(request: { leader: string }): Promise<string[]>;
-  ownedAgents(request: { owner: string }): Promise<string[]>;
-  memberSessions(request: { agent: string }): Promise<string[]>;
-  agentOwner(request: { agent: string }): Promise<string | null>;
-  unfinishedOwned(request: Record<string, never>): Promise<{ incomplete: string[]; orphaned: string[] }>;
-  replaceUser(request: { source: string; expectedVersion: number | bigint; decision: { kind: 'write'; document: string } | { kind: 'reject'; field: string } }): Promise<{ version: number | bigint }>;
-  importUserIfAbsent(request: { source: string; document: string; importedRevision: string }): Promise<{ version: number | bigint; document: string }>;
-  readUser(request: { source: string }): Promise<{ version: number | bigint; document: string } | null>;
+export interface SqliteStorage {
   storageReport(request: Record<string, never>): Promise<{ databaseBytes: number; walBytes: number; reclaimableBytes: number }>;
 }
 
@@ -679,10 +679,13 @@ export interface Store {
   /** Stored page: database sequence and closed=false; the lifecycle owner supplies live enrichment. */
   catalog(request: { request: { limit?: number; cursor?: string; query?: string; cwd?: string | string[]; withPreview?: boolean; withInternal?: boolean; withAcpSessions?: boolean; withAutomationSessions?: boolean; includeClosed?: boolean }; agent?: string | null; version: number; hosts: string[]; closed: string[] }): Promise<{ sessions: import('./client-protocol.js').SessionSummary[]; nextCursor?: string }>;
 
+  title(request: { sessionId: string }): Promise<SessionMetadataResult<SessionMetadataSnapshot>>;
+  setTitle(request: { sessionId: string; expectedRevision: number; title: Title | null }):
+    Promise<SessionMetadataResult<{ revision: number }>>;
   addGrant(request: { sessionId: string; path: string; kind: 'file' | 'dir'; mode: 'read' | 'write' }): Promise<{}>;
   removeGrant(request: { sessionId: string; path: string }): Promise<{}>;
   grants(request: { sessionId: string }): Promise<{ grants: { path: string; kind: 'file' | 'dir'; mode: 'read' | 'write' }[] }>;
-  setSessionLanguage(request: { sessionId: string; language: import('./branch-services.js').ReplyLanguage | null }): Promise<{}>;
+  setLanguage(request: { sessionId: string; language: import('./branch-services.js').ReplyLanguage | null }): Promise<{}>;
   creationRecord(request: { sessionId: string }): Promise<{ origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; leaderSessionId: string | null }>;
   owner(request: { sessionId: string }): Promise<{ agentId: string | null }>;
   hasRecords(request: { sessionId: string }): Promise<{ exists: boolean }>;
@@ -693,9 +696,11 @@ export interface Store {
   sessionConfigText(request: { sessionId: string }): Promise<{ configText: string | null }>;
   sessionConfig(request: { sessionId: string }): Promise<{ config: SessionConfig | null }>;
   /** Prepare rows after admission, supported-version/configuration checks and protocol feature restrictions; caller initializes/publishes or rolls back. */
-  createOwnedSession(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
-  worktreeDirectories(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
-  sessionsUnderWorkspace(request: { root: string }): Promise<{ sessionIds: string[] }>;
+  create(request: { sessionId: string; config: SessionConfig; agentId: string; protocolVersion: number; leaderSessionId: string | null; origin: 'client' | 'acp' | 'internal' | 'unknown' | 'automation'; creationId?: string | null; worktree: (WorktreeDirectory & { subtree: string; source: string }) | null }): Promise<{}>;
+  beginWorktreeCreation(request: { root: string }): Promise<{ creationId: string }>;
+  removeCreatedWorktree(request: { creationId: string }): Promise<{}>;
+  worktrees(request: {}): Promise<{ directories: (WorktreeDirectory & { lastUsedAtMs: number | null })[] }>;
+  sessionsUnder(request: { root: string }): Promise<{ sessionIds: string[] }>;
   removeWorktreeDirectory(request: WorktreeDirectory): Promise<{ removed: boolean }>;
   worktreeUsages(request: WorktreeDirectory): Promise<{ usages: { sessionId: string; subtree: string }[] }>;
   /** Each given Session's recorded managed-worktree creation, with its canonical source workspace; Sessions without one are absent. */

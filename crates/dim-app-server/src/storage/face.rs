@@ -1,4 +1,4 @@
-use super::{PreparedWorktree, SessionStore, WorktreeCreation, WorktreeDirectory, WorktreeOrigin};
+use super::{PreparedWorktree, SessionStore, Title, WorktreeDirectory, WorktreeOrigin};
 use crate::protocol::SessionOrigin;
 use dim_agent_runtime::{AgentError, ReplyLanguage, SessionConfig};
 use dim_agent_types::grant::{GrantKind, GrantMode};
@@ -6,248 +6,22 @@ use rutis_bridge::session::{Error, HostDispatch, Reply, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::{WorktreeDirectoryRecord, WorktreeUsage};
-use dim_agent_runtime::{QueryPage, QueryResult, QuerySpec, Result, TimelineReadScope};
-use dim_agent_types::grant::SessionGrant;
+use dim_agent_runtime::Result;
 use rutis::host::BoxFuture;
-use std::{path::PathBuf, sync::Arc};
-use tokio_util::sync::CancellationToken;
-
-/// The Session repository operations of the public `store` face.
-#[derive(Clone)]
-pub struct Store(pub(super) Arc<SessionStore>);
-
-impl Store {
-    pub fn session_config(
-        &self,
-        session_id: &str,
-    ) -> impl Future<Output = Result<Option<SessionConfig>>> {
-        self.0.session_config(session_id)
-    }
-    pub fn query(
-        &self,
-        scope: &TimelineReadScope,
-        query: &QuerySpec,
-        page: Option<&QueryPage>,
-    ) -> impl Future<Output = Result<QueryResult>> {
-        self.0.query(scope, query, page)
-    }
-    pub fn catalog(
-        &self,
-        request: crate::protocol::Catalog,
-        agent: Option<String>,
-        version: u32,
-        hosts: Vec<String>,
-        closed: Vec<String>,
-        cancel: CancellationToken,
-    ) -> impl Future<Output = Result<crate::protocol::CatalogResult>> {
-        self.0
-            .catalog(request, agent, version, hosts, closed, cancel)
-    }
-    /// The Session's last activity from the catalog projection, for the
-    /// active picker's sort time.
-    pub fn catalog_updated_at(&self, session: &str) -> impl Future<Output = Result<Option<u64>>> {
-        self.0.catalog_updated_at(session)
-    }
-    pub fn workspace_summaries(
-        &self,
-        request: crate::protocol::WorkspaceSummaries,
-        version: u32,
-        hosts: Vec<String>,
-        closed: Vec<String>,
-        cancel: CancellationToken,
-    ) -> impl Future<Output = Result<crate::protocol::WorkspaceSummariesResult>> {
-        self.0
-            .workspace_summaries(request, version, hosts, closed, cancel)
-    }
-    pub fn add_grant(
-        &self,
-        session_id: &str,
-        path: PathBuf,
-        kind: GrantKind,
-        mode: GrantMode,
-    ) -> impl Future<Output = Result<()>> {
-        self.0.add_grant(session_id, path, kind, mode)
-    }
-    pub fn remove_grant(
-        &self,
-        session_id: &str,
-        path: PathBuf,
-    ) -> impl Future<Output = Result<()>> {
-        self.0.remove_grant(session_id, path)
-    }
-    pub fn grants(&self, session_id: &str) -> impl Future<Output = Result<Vec<SessionGrant>>> {
-        self.0.grants(session_id)
-    }
-    pub fn set_session_language(
-        &self,
-        session_id: &str,
-        language: Option<ReplyLanguage>,
-    ) -> impl Future<Output = Result<()>> {
-        self.0.set_session_language(session_id, language)
-    }
-    pub fn set_session_tool_mode(
-        &self,
-        session_id: &str,
-        mode: dim_agent_runtime::ToolMode,
-    ) -> impl Future<Output = Result<()>> {
-        self.0.set_session_tool_mode(session_id, mode)
-    }
-    pub fn creation_record(
-        &self,
-        session_id: &str,
-    ) -> impl Future<Output = Result<(SessionOrigin, Option<String>)>> {
-        self.0.creation_record(session_id)
-    }
-    pub fn owner(&self, id: &str) -> impl Future<Output = Result<Option<String>>> {
-        self.0.owner(id)
-    }
-    pub fn has_records(&self, id: &str) -> impl Future<Output = Result<bool>> {
-        self.0.has_records(id)
-    }
-    pub fn delete_session(&self, id: &str) -> impl Future<Output = Result<bool>> {
-        self.0.delete_session(id)
-    }
-    pub fn fork_session(
-        &self,
-        source: &str,
-        fork: &str,
-        at: u64,
-        config: &str,
-    ) -> impl Future<Output = Result<()>> {
-        self.0.fork_session(source, fork, at, config)
-    }
-    pub fn session_config_text(
-        &self,
-        session_id: &str,
-    ) -> impl Future<Output = Result<Option<String>>> {
-        self.0.session_config_text(session_id)
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the face mirrors the owner's signature, one parameter per field the Session is created with"
-    )]
-    pub fn create_owned_session(
-        &self,
-        session_id: &str,
-        config: &SessionConfig,
-        agent_id: &str,
-        protocol_version: u32,
-        leader: Option<&str>,
-        origin: SessionOrigin,
-        worktree: Option<PreparedWorktree>,
-    ) -> impl Future<Output = Result<()>> {
-        self.0.create_owned_session(
-            session_id,
-            config,
-            agent_id,
-            protocol_version,
-            leader,
-            origin,
-            worktree,
-        )
-    }
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the face mirrors the owner's signature, one parameter per field the Session is created with"
-    )]
-    pub(crate) fn create_owned_session_with_launch(
-        &self,
-        session_id: &str,
-        config: &SessionConfig,
-        agent_id: &str,
-        protocol_version: u32,
-        leader: Option<&str>,
-        origin: SessionOrigin,
-        worktree: Option<PreparedWorktree>,
-        launch: Option<super::sqlite::LaunchKeyInput>,
-    ) -> impl Future<Output = Result<()>> {
-        self.0.create_owned_session_with_launch(
-            session_id,
-            config,
-            agent_id,
-            protocol_version,
-            leader,
-            origin,
-            worktree,
-            launch,
-        )
-    }
-    pub fn worktree_directories(
-        &self,
-    ) -> impl Future<Output = Result<Vec<WorktreeDirectoryRecord>>> {
-        self.0.worktree_directories()
-    }
-    pub fn sessions_under_workspace(
-        &self,
-        root: &std::path::Path,
-    ) -> impl Future<Output = Result<Vec<String>>> {
-        self.0.sessions_under_workspace(root)
-    }
-    pub fn remove_worktree_directory(
-        &self,
-        directory: WorktreeDirectory,
-    ) -> impl Future<Output = Result<bool>> {
-        self.0.remove_worktree_directory(directory)
-    }
-    pub fn worktree_usages(
-        &self,
-        directory: WorktreeDirectory,
-    ) -> impl Future<Output = Result<Vec<WorktreeUsage>>> {
-        self.0.worktree_usages(directory)
-    }
-    pub fn worktree_origins(
-        &self,
-        sessions: Vec<String>,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> impl Future<Output = Result<Vec<WorktreeOrigin>>> {
-        let store = self.0.clone();
-        async move { store.worktree_origins(&sessions, &cancel).await }
-    }
-    pub fn remove_worktree(
-        &self,
-        directory: WorktreeDirectory,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) -> impl Future<Output = Result<bool>> {
-        self.0.remove_worktree(directory, remove)
-    }
-    /// Removes the worktree a failed creation built, taking the creation's own
-    /// registration over as the path's deletion registration. The rollback of
-    /// a managed creation is the only caller, so this stays off the face.
-    pub(crate) fn remove_created_worktree(
-        &self,
-        directory: WorktreeDirectory,
-        creation: WorktreeCreation,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) -> impl Future<Output = Result<bool>> {
-        self.0.remove_created_worktree(directory, creation, remove)
-    }
-    pub fn remove_unregistered_directory(
-        &self,
-        path: PathBuf,
-        remove: impl FnOnce(PathBuf) -> BoxFuture<'static, Result<()>> + Send + 'static,
-    ) -> impl Future<Output = Result<bool>> {
-        self.0.remove_unregistered_directory(path, remove)
-    }
-    /// Registers a worktree directory a creation selected until the returned
-    /// guard drops; the registration takes the ownership lock a removal
-    /// registers under.
-    pub(crate) fn begin_worktree_creation(
-        &self,
-        path: &std::path::Path,
-    ) -> impl Future<Output = Result<WorktreeCreation>> {
-        self.0.begin_worktree_creation(path)
-    }
-}
+use std::path::PathBuf;
 
 #[derive(Deserialize)]
 #[serde(tag = "method", content = "request", rename_all = "camelCase")]
 enum Request {
     SessionConfig(Session),
     Query(Box<Query>),
+    Title(Session),
+    SetTitle(SetTitle),
     AddGrant(Grant),
     RemoveGrant(Path),
+    AssociateWorktree(Associate),
     Grants(Session),
+    #[serde(rename = "setLanguage")]
     SetSessionLanguage(Language),
     CreationRecord(Session),
     Owner(Session),
@@ -255,11 +29,16 @@ enum Request {
     Delete(Session),
     Fork(Fork),
     SessionConfigText(Session),
+    #[serde(rename = "create")]
     CreateOwnedSession(Box<Create>),
+    #[serde(rename = "worktrees")]
     WorktreeDirectories(Empty),
+    #[serde(rename = "sessionsUnder")]
     SessionsUnderWorkspace(Root),
     RemoveWorktreeDirectory(Directory),
     WorktreeUsages(Directory),
+    BeginWorktreeCreation(Root),
+    RemoveCreatedWorktree(Created),
     WorktreeOrigins(Sessions),
 }
 #[derive(Deserialize)]
@@ -269,6 +48,14 @@ struct Empty {}
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Session {
     session_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetTitle {
+    session_id: String,
+    expected_revision: u64,
+    #[serde(deserialize_with = "Option::<Title>::deserialize")]
+    title: Option<Title>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -283,6 +70,14 @@ struct Grant {
     path: String,
     kind: GrantKind,
     mode: GrantMode,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Associate {
+    session_id: String,
+    repository: String,
+    root: String,
+    subtree: String,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -303,6 +98,8 @@ struct Fork {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Create {
     session_id: String,
+    #[serde(default)]
+    creation_id: Option<uuid::Uuid>,
     config: SessionConfig,
     agent_id: String,
     protocol_version: u32,
@@ -328,6 +125,11 @@ struct Directory {
 #[serde(deny_unknown_fields)]
 struct Root {
     root: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Created {
+    creation_id: uuid::Uuid,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -379,15 +181,18 @@ impl SessionStore {
     }
 }
 
-impl HostDispatch for Store {
+impl HostDispatch for SessionStore {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(json!({
             "sessionConfig":"async", "query":"async", "catalog":"async",
+            "title":"async", "setTitle":"async",
             "addGrant":"async", "removeGrant":"async", "grants":"async",
-            "setSessionLanguage":"async", "creationRecord":"async", "owner":"async",
+            "associateWorktree":"async",
+            "setLanguage":"async", "creationRecord":"async", "owner":"async",
             "hasRecords":"async", "delete":"async", "fork":"async",
-            "sessionConfigText":"async", "createOwnedSession":"async",
-            "worktreeDirectories":"async", "sessionsUnderWorkspace":"async",
+            "sessionConfigText":"async", "create":"async",
+            "worktrees":"async", "sessionsUnder":"async",
+            "beginWorktreeCreation":"async", "removeCreatedWorktree":"async",
             "removeWorktreeDirectory":"async", "worktreeUsages":"async", "worktreeOrigins":"async", "removeWorktree":"async",
             "removeUnregisteredDirectory":"async"
         }))
@@ -481,6 +286,7 @@ impl HostDispatch for Store {
         let request: Request = serde_json::from_value(json!({"method":method,"request":request}))
             .map_err(|error| Error::value(error.to_string()))?;
         let owner = self.clone();
+        let caller = rutis_bridge::session::caller_row().map(|row| row.key().to_owned());
         Ok(Value::future(async move {
             let result: dim_agent_runtime::Result<serde_json::Value> = async {
                 Ok(match request {
@@ -493,6 +299,18 @@ impl HostDispatch for Store {
                         serde_json::to_value(result)
                             .map_err(|error| AgentError::Storage(error.to_string()))?
                     }
+                    Request::Title(p) => match owner.metadata(&p.session_id).await {
+                        Ok(metadata) => {
+                            json!({"ok":true,"value":{"revision":metadata.revision,"title":metadata.title}})
+                        }
+                        Err(error) => json!({"ok":false,"error":{"code":error.code(),"message":error.to_string()}}),
+                    },
+                    Request::SetTitle(p) => {
+                        match owner.set_title(&p.session_id, p.expected_revision, p.title).await {
+                            Ok(revision) => json!({"ok":true,"value":{"revision":revision}}),
+                            Err(error) => json!({"ok":false,"error":{"code":error.code(),"message":error.to_string()}}),
+                        }
+                    }
                     Request::AddGrant(p) => {
                         owner
                             .add_grant(&p.session_id, p.path.into(), p.kind, p.mode)
@@ -501,6 +319,19 @@ impl HostDispatch for Store {
                     }
                     Request::RemoveGrant(p) => {
                         owner.remove_grant(&p.session_id, p.path.into()).await?;
+                        json!({})
+                    }
+                    Request::AssociateWorktree(p) => {
+                        owner
+                            .associate_worktree(
+                                &p.session_id,
+                                WorktreeDirectory {
+                                    repository: p.repository.into(),
+                                    root: p.root.into(),
+                                },
+                                p.subtree.into(),
+                            )
+                            .await?;
                         json!({})
                     }
                     Request::Grants(p) => json!({"grants":owner.grants(&p.session_id).await?}),
@@ -531,6 +362,10 @@ impl HostDispatch for Store {
                         json!({"configText":owner.session_config_text(&p.session_id).await?})
                     }
                     Request::CreateOwnedSession(p) => {
+                        let worktree_root = p
+                            .worktree
+                            .as_ref()
+                            .map(|worktree| worktree.root.clone());
                         let worktree = p.worktree.map(|worktree| PreparedWorktree {
                             directory: WorktreeDirectory {
                                 repository: worktree.repository.into(),
@@ -539,6 +374,22 @@ impl HostDispatch for Store {
                             subtree: worktree.subtree.into(),
                             source: worktree.source.into(),
                         });
+                        let reservation = match (p.creation_id, caller.as_deref(), worktree_root) {
+                            (Some(id), Some(caller), Some(root)) => {
+                                let root = std::path::Path::new(&root);
+                                Some(
+                                    owner
+                                        .reserve_created_worktree(id, caller, root)
+                                        .await?,
+                                )
+                            }
+                            (Some(_), _, None) => {
+                                return Err(AgentError::InvalidInput(
+                                    "a creation id needs a worktree root".into(),
+                                ));
+                            }
+                            _ => None,
+                        };
                         owner
                             .create_owned_session(
                                 &p.session_id,
@@ -550,6 +401,9 @@ impl HostDispatch for Store {
                                 worktree,
                             )
                             .await?;
+                        if let Some(reservation) = reservation {
+                            reservation.adopt();
+                        }
                         json!({})
                     }
                     Request::WorktreeDirectories(_) => {
@@ -596,10 +450,46 @@ impl HostDispatch for Store {
                             .collect();
                         json!({"usages":usages})
                     }
+                    Request::BeginWorktreeCreation(p) => {
+                        let caller = rutis_bridge::session::caller_row()
+                            .ok_or_else(|| AgentError::InvalidInput("a caller row is required".into()))?;
+                        let id = owner
+                            .begin_worktree_creation_handle(
+                                std::path::Path::new(&p.root),
+                                caller.key().to_owned(),
+                            )
+                            .await?;
+                        let cleanup = owner.clone();
+                        if let Err(error) = caller.ctx().effect(|| async move {
+                            cleanup.drop_worktree_creation_handle(id);
+                            Ok(())
+                        }) {
+                            owner.drop_worktree_creation_handle(id);
+                            return Err(AgentError::Storage(error.to_string()));
+                        }
+                        json!({"creationId":id})
+                    }
+                    Request::RemoveCreatedWorktree(p) => {
+                        let caller = rutis_bridge::session::caller_row()
+                            .ok_or_else(|| AgentError::InvalidInput("a caller row is required".into()))?;
+                        owner
+                            .hand_over_created_worktree(p.creation_id, caller.key())
+                            .map_err(|error| {
+                                AgentError::InvalidInput(match error {
+                                    super::CreationHandoverError::Unknown => {
+                                        "unknown worktree creation".into()
+                                    }
+                                    super::CreationHandoverError::NotOwner => {
+                                        "the worktree creation belongs to another caller".into()
+                                    }
+                                })
+                            })?;
+                        json!({})
+                    }
                     Request::WorktreeOrigins(p) => {
                         let cancel = tokio_util::sync::CancellationToken::new();
                         serde_json::to_value(WorktreeOriginsReply {
-                            origins: owner.worktree_origins(p.session_ids, cancel).await?,
+                            origins: owner.worktree_origins(&p.session_ids, &cancel).await?,
                         })
                         .map_err(|error| AgentError::Storage(error.to_string()))?
                     }
