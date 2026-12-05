@@ -2804,7 +2804,7 @@ remaining imports. Overall exit is 1 for any failed distribution, otherwise 2
 for any partial result, 0 for success, or 130 when cancelled. Explicitly scoped
 commands retain their single-home JSON result.
 
-Inspect, run and retry require stopped legacy writers. Run and retry also require
+**Current offline binding.** Inspect, run and retry require stopped legacy writers. Run and retry also require
 closed native clients and use normal verified shutdown to settle an existing target
 daemon. Without `--source-stopped`, a terminal shows the resolved homes and asks
 once for all selected sources. Declining exits 130; scripts must supply the flag.
@@ -2814,6 +2814,12 @@ The CLI binds `TARGET/rust/dimcode.sqlite`, matching its normal profile. Queries
 and inspection do not open that database. Disposal drains accepted work before
 exit. There is no persistent Migration selection or automatic trigger. Imported
 business configuration takes effect through normal feature loading.
+
+**Proposed online binding ([Migration](plugins/Migration.md#在线任务合同提案)).** Keep the channel routing, flags, foreground wait, per-home report or distribution envelope, and exits above. `run` and `retry` connect to or start the target's normal native daemon and call `migration.start`/`retry`, then read status and the paged report for that ID. Ctrl+C explicitly requests `migration.cancel` and waits for settlement. If a status poll receives `-32603` (`Server is shutting down`) or the connection drops, the interactive CLI shows **Waiting to reconnect**. After reconnecting, the command queries the accepted task ID before deciding the exit code. `interrupted`/`failed` return 1. `list` uses the owner's CLI task records. `show`, `cancel` and the waiting commands combine the first report page's task record with all object pages from that view. Both connected and stopped-daemon reads preserve the [CLI JSON fields and nulls](plugins/Migration.md#客户端协议). `--source-stopped` still supplies the operator's confirmation for scripts. The confirmation asks only about legacy writers. A missing online method is reported without opening the target database independently. The terminal example below shows the current offline prompt.
+
+`list`, `show` and `cancel` connect to an existing daemon without starting one. If the target daemon is stopped, `list` and `show` read the same private ledger locally through Migration's format 1/2 reader, without opening the native store. A `running` record whose run lease is gone reads as `interrupted` without updating the record or reconciling receipts. `cancel` requests a stop through the daemon for live work. With the daemon stopped, it returns the existing report for a terminal or interrupted task. If a live lease remains and the owner is unavailable, `cancel` reports that it cannot reach the owner. This path writes no cancel marker. `inspect` runs locally whether or not the target daemon is running. It requires the legacy-writer confirmation and scans a temporary source snapshot without opening the target store or creating a migration task.
+
+The proposed interactive home screen reads the connected daemon's notice after opening a workspace. A non-alpha CN or Global workspace offers the matching source in the table above. An Alpha workspace offers the CN source for the Alpha target, and an explicitly isolated workspace checks only its own `v2` directory. Both inline and full-screen modes offer **Start in background…** and **Later** (`Esc`), and request explicit confirmation that the old CLI and Desktop will remain closed. On acceptance restore focus to the previous composer and show the shared stage/count on the bottom line. `/migration` reopens details or a deferred pair. `Esc` there returns to chat, and **Stop task…** is independent. Resume by ID keeps its requested Session. Plain commands, pipes and JSON skip the home screen. See the [terminal example and acceptance flow](plugins/Migration.md#两端交互与验收).
 
 Open imported Global data with `dim --home ~/.dim`; the ordinary default home
 does not switch to Global. `dima` opens its imported CN data in its ordinary
