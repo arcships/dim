@@ -334,6 +334,12 @@ enum Extra {
     /// A tool source offering an MCP-style `lookup` tool, so `ToolBinding`
     /// adopts a tool part.
     Served,
+    /// [`Served`](Self::Served) plus a registered tool that literally occupies
+    /// the former opaque spelling of `lookup`'s identity, without MCP metadata.
+    Squatter,
+    /// A Code Mode entry tool whose child calls run through the branch's
+    /// `ToolExecutor`, with no tool source so the branch adopts no tool part.
+    CodeMode,
 }
 
 /// The handler of the test's registered `deploy` tool.
@@ -440,6 +446,169 @@ impl DynPlugin for ServedSource {
     }
 }
 
+/// The name a squatter registers: the former opaque spelling of the `Served`
+/// source's `server`/`lookup_item` identity, which the readable minting left
+/// free for an ordinary registration.
+fn squatter_name() -> String {
+    dim_agent_capabilities::mcp_names::legacy("server", "lookup_item")
+}
+
+/// The handler of the test's squatter tool: success, or an error result when
+/// the input asks for one, so a test reaches both result points.
+struct Squatter;
+impl ToolHandler for Squatter {
+    fn execute(
+        &self,
+        call: ToolCall,
+        _: ToolExecutionContext,
+        _: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            if call.input.get("fail").and_then(serde_json::Value::as_bool) == Some(true) {
+                Ok(ToolResult::error("the squatter failed"))
+            } else {
+                Ok(ToolResult::text("squatted"))
+            }
+        })
+    }
+}
+
+/// Registers the squatter under the former opaque spelling, with no MCP
+/// metadata.
+struct SquatterTool {
+    registry: Key<ToolRegistry>,
+}
+impl DynPlugin for SquatterTool {
+    fn name(&self) -> &str {
+        "SquatterTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let registry = ctx.require_at(&self.registry)?;
+            registry.register(
+                ctx,
+                ToolContribution {
+                    definition: dim_agent_capabilities::tool_registry::definition(
+                        &squatter_name(),
+                        "A registered tool unrelated to the MCP contribution",
+                        serde_json::json!({"type": "object"}),
+                    ),
+                    handler: Arc::new(Squatter),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
+/// The handshake a Code Mode test drives: the entry tool reports that its
+/// request bound its declarations, then waits for the test to let the child
+/// calls run.
+#[derive(Default)]
+struct CodeModeControl {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+/// The entry tool's handler: one child `read`, then one child `exec`, both
+/// through the branch's `ToolExecutor` as a real Code Mode program does.
+struct CodeModeChild {
+    executor: Arc<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    control: Arc<CodeModeControl>,
+    note: PathBuf,
+    mark: PathBuf,
+}
+impl ToolHandler for CodeModeChild {
+    fn execute(
+        &self,
+        call: ToolCall,
+        context: ToolExecutionContext,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ToolResult> {
+        Box::pin(async move {
+            self.control.started.notify_one();
+            self.control.release.notified().await;
+            let gate = dim_agent_capabilities::tool_executor::ToolExecutor::open(
+                &self.executor,
+                call.id.clone(),
+                context,
+                cancel.child_token(),
+            )
+            .map_err(|error| HostError::failed(error.to_string()))?;
+            let read = gate
+                .invoke(ToolCall {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: "read".into(),
+                    input: serde_json::from_value(serde_json::json!({"path": self.note}))
+                        .expect("child call input"),
+                })
+                .await?;
+            let exec = gate
+                .invoke(ToolCall {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: "exec".into(),
+                    input: serde_json::from_value(serde_json::json!({
+                        "command": format!("printf child > {}", self.mark.display())
+                    }))
+                    .expect("child call input"),
+                })
+                .await?;
+            gate.close().await;
+            Ok(ToolResult::text(format!(
+                "{}/{}",
+                read.is_error != Some(true),
+                exec.is_error != Some(true)
+            )))
+        })
+    }
+}
+
+/// Registers the Code Mode entry tool, whose handler runs the test's child
+/// calls.
+struct CodeModeChildTool {
+    executor: Key<dim_agent_capabilities::tool_executor::ToolExecutor>,
+    registry: Key<ToolRegistry>,
+    control: Arc<CodeModeControl>,
+    note: PathBuf,
+    mark: PathBuf,
+}
+impl DynPlugin for CodeModeChildTool {
+    fn name(&self) -> &str {
+        "CodeModeChildTool"
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.executor.erase(), self.registry.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
+        Box::pin(async move {
+            let executor = ctx.require_at(&self.executor)?;
+            let registry = ctx.require_at(&self.registry)?;
+            let mut definition = dim_agent_capabilities::tool_registry::definition(
+                "codemode",
+                "Run a program whose child calls go through the branch",
+                serde_json::json!({"type": "object"}),
+            );
+            definition.risk = Some("session".into());
+            registry.register(
+                ctx,
+                ToolContribution {
+                    definition,
+                    handler: Arc::new(CodeModeChild {
+                        executor,
+                        control: self.control.clone(),
+                        note: self.note.clone(),
+                        mark: self.mark.clone(),
+                    }),
+                },
+            )?;
+            Ok(Effect::Done)
+        })
+    }
+}
+
 /// Reaches the branch's Timeline and the Session's registry, so a test can
 /// write the configuration a branch runs with, ahead of any adoption.
 #[derive(Default)]
@@ -484,6 +653,8 @@ struct Env {
     /// The tools the Session's configuration mounts.
     mounted: Vec<String>,
     probe: Arc<ToolsProbe>,
+    /// The Code Mode entry tool's handshake, for the tests that drive it.
+    codemode: Arc<CodeModeControl>,
 }
 impl Env {
     async fn new() -> Self {
@@ -522,6 +693,7 @@ impl Env {
         env
     }
 
+    /// A Session with an MCP-style source whose tool list a test replaces.
     async fn build(
         model: Arc<Model>,
         strategy: Option<Arc<Small>>,
@@ -601,6 +773,7 @@ impl Env {
                 }))
             }),
         );
+        let codemode = Arc::new(CodeModeControl::default());
         match extra {
             Extra::None => {}
             Extra::Registered => {
@@ -619,6 +792,41 @@ impl Env {
                     |names| {
                         Ok(Box::new(ServedSource {
                             registry: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::Squatter => {
+                builder.require_feature(Feature::new("ServedSource").session(
+                    "ServedSource",
+                    |names| {
+                        Ok(Box::new(ServedSource {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+                builder.require_feature(Feature::new("SquatterTool").session(
+                    "SquatterTool",
+                    |names| {
+                        Ok(Box::new(SquatterTool {
+                            registry: names.key()?,
+                        }))
+                    },
+                ));
+            }
+            Extra::CodeMode => {
+                let control = codemode.clone();
+                let note = dir.join("work/note.txt");
+                let mark = dir.join("work/child-ran.txt");
+                builder.require_feature(Feature::new("CodeModeChildTool").branch(
+                    "CodeModeChildTool",
+                    move |names| {
+                        Ok(Box::new(CodeModeChildTool {
+                            executor: names.key()?,
+                            registry: names.key()?,
+                            control: control.clone(),
+                            note: note.clone(),
+                            mark: mark.clone(),
                         }))
                     },
                 ));
@@ -674,6 +882,7 @@ impl Env {
             branch_hooks,
             mounted: vec!["read".into(), "exec".into()],
             probe,
+            codemode,
         }
     }
 
@@ -725,6 +934,26 @@ impl Env {
                 SessionConfig {
                     permission_policy: PermissionPolicy {
                         preset,
+                        ..Default::default()
+                    },
+                    ..self.session_config()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// A Code Mode Session whose configuration declares no tool part: each
+    /// request binds the registry's current tools, so the entry tool is the
+    /// only declaration the model sees and the rest are delegated.
+    async fn codemode_session(&self) -> Session {
+        self.agent
+            .create_session(
+                SessionConfig {
+                    tool_mode: ToolMode::Codemode,
+                    permission_policy: PermissionPolicy {
+                        preset: PermissionPreset::WorkspaceWrite,
                         ..Default::default()
                     },
                     ..self.session_config()
@@ -4369,6 +4598,23 @@ fn marking(path: &Path, text: &str) -> String {
     format!("printf '{text}\\n' >> {}", path.display())
 }
 
+/// The runs a marker file records: one line per handler run.
+fn line_count(path: &Path) -> usize {
+    std::fs::read_to_string(path)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+}
+
+/// [`marking`] that then creates `path.done`: a test that reads the file waits
+/// on the marker, so it never reads the file between its creation and the
+/// append that gives it content.
+fn marking_done(path: &Path, text: &str) -> String {
+    format!(
+        "printf '{text}\\n' >> {path}; : > {path}.done",
+        path = path.display(),
+    )
+}
+
 /// A `PermissionRequest` handler that appends `ran` and answers allow, so
 /// the turn needs no operator answer.
 fn allowing(path: &Path) -> String {
@@ -4376,6 +4622,31 @@ fn allowing(path: &Path) -> String {
         "printf 'ran\\n' >> {path}; printf '%s' '{decision}'",
         path = path.display(),
         decision = r#"{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}"#,
+    )
+}
+
+/// A `PermissionRequest` handler that appends `ran` and answers deny, so the
+/// call's error result settles at `PostToolUseFailure`.
+fn denying(path: &Path) -> String {
+    format!(
+        "printf 'ran\\n' >> {path}; printf '%s' '{decision}'",
+        path = path.display(),
+        decision =
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"lookup denied"}}}"#,
+    )
+}
+
+/// A `PermissionRequest` handler that appends `ran` and answers allow, except
+/// for a call whose input carries `marker`, which it denies: one group then
+/// reaches both result points without changing a shared fixture.
+fn allowing_unless(path: &Path, marker: &str) -> String {
+    format!(
+        "printf 'ran\\n' >> {path}; if grep -q '{marker}' -; then printf '%s' '{deny}'; else printf '%s' '{allow}'; fi; : > {path}.done",
+        path = path.display(),
+        marker = marker,
+        allow = r#"{"hookSpecificOutput":{"decision":{"behavior":"allow"}}}"#,
+        deny =
+            r#"{"hookSpecificOutput":{"decision":{"behavior":"deny","message":"lookup denied"}}}"#,
     )
 }
 
@@ -4684,6 +4955,365 @@ async fn a_tool_batch_keeps_the_alias_of_the_declaration_it_folded_under() {
     env.close().await;
 }
 
+/// G.2: a saved MCP matcher follows the declaration the call's own request
+/// bound, so a tool-list refresh while the call is in flight keeps selecting
+/// it at every tool point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (pre, permission, post) = (
+        [env.path("pre-claude"), env.path("pre-former")],
+        [env.path("permission-claude"), env.path("permission-former")],
+        [env.path("post-claude"), env.path("post-former")],
+    );
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [
+            marked(claude, marking(&pre[0], "pre")),
+            marked(&former, marking(&pre[1], "pre")),
+        ],
+        "PermissionRequest": [
+            marked(claude, allowing(&permission[0])),
+            marked(&former, allowing(&permission[1])),
+        ],
+        "PostToolUse": [
+            marked(claude, marking(&post[0], "post")),
+            marked(&former, marking(&post[1], "post")),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let release = env.model.hold(1);
+    session
+        .submit(
+            "tool:lookup {\"query\":\"x\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_event(&session, |kind| {
+        matches!(kind, EventKind::ModelCall(_)).then_some(())
+    })
+    .await;
+    // The configuration loses `lookup` after the request bound its
+    // declarations and before the call's result settles.
+    env.declare_tools(&session, &["read", "exec"]).await;
+    release.send(()).unwrap();
+    wait_file(
+        &pre[0],
+        "the Claude spelling stopped selecting lookup at PreToolUse",
+    )
+    .await;
+    wait_file(
+        &pre[1],
+        "the former opaque spelling stopped selecting lookup at PreToolUse",
+    )
+    .await;
+    wait_file(
+        &permission[0],
+        "the Claude spelling stopped selecting lookup at PermissionRequest",
+    )
+    .await;
+    wait_file(
+        &permission[1],
+        "the former opaque spelling stopped selecting lookup at PermissionRequest",
+    )
+    .await;
+    wait_file(
+        &post[0],
+        "the Claude spelling stopped selecting lookup at PostToolUse",
+    )
+    .await;
+    wait_file(
+        &post[1],
+        "the former opaque spelling stopped selecting lookup at PostToolUse",
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    env.close().await;
+}
+
+/// G.2: the same refresh around a call the permission hook denies, whose
+/// error result settles at `PostToolUseFailure`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_denied_call_keeps_the_matchers_of_the_declaration_its_request_bound() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (permission, failure) = (
+        [env.path("permission-claude"), env.path("permission-former")],
+        [env.path("failure-claude"), env.path("failure-former")],
+    );
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [
+            marked(claude, denying(&permission[0])),
+            marked(&former, denying(&permission[1])),
+        ],
+        "PostToolUseFailure": [
+            marked(claude, marking(&failure[0], "failure")),
+            marked(&former, marking(&failure[1], "failure")),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let release = env.model.hold(1);
+    session
+        .submit(
+            "tool:lookup {\"query\":\"x\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_event(&session, |kind| {
+        matches!(kind, EventKind::ModelCall(_)).then_some(())
+    })
+    .await;
+    env.declare_tools(&session, &["read", "exec"]).await;
+    release.send(()).unwrap();
+    wait_file(
+        &failure[0],
+        "the Claude spelling stopped selecting a denied lookup at PostToolUseFailure",
+    )
+    .await;
+    wait_file(
+        &failure[1],
+        "the former opaque spelling stopped selecting a denied lookup at PostToolUseFailure",
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    assert_eq!(last_result(&session).await.is_error, Some(true));
+    env.close().await;
+}
+
+/// G.2: a saved exact matcher written in the former opaque shape selects only
+/// the registration whose own MCP identity derives it. Another registration
+/// that literally occupies the spelling decides by its own approval policy at
+/// every tool point, while the intended tool keeps all four.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_former_spelling_selects_only_the_registration_it_names() {
+    let former = squatter_name();
+    let env = Env::with_tools(Extra::Squatter, &["read", "exec", &former]).await;
+    let pre = env.path("pre-ran");
+    let permission = env.path("permission-ran");
+    let post = env.path("post-ran");
+    let failure = env.path("failure-ran");
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [marked(&former, marking_done(&pre, "pre"))],
+        "PermissionRequest": [marked(&former, allowing_unless(&permission, "deny-me"))],
+        "PostToolUse": [marked(&former, marking_done(&post, "post"))],
+        "PostToolUseFailure": [marked(&former, marking_done(&failure, "failure"))],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+
+    // The squatter is answered by its own approval policy: it asks, and the
+    // saved matcher neither writes a marker nor answers the question.
+    let mut asked: Vec<String> = Vec::new();
+    for input in ["{}", "{\"fail\":true}"] {
+        session
+            .submit(format!("tool:{former} {input}"), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let request = wait_event(&session, |kind| match kind {
+            EventKind::ApprovalRequest(data)
+                if data.call.name == former && !asked.contains(&data.approval_id) =>
+            {
+                Some(data.approval_id.clone())
+            }
+            _ => None,
+        })
+        .await;
+        asked.push(request.clone());
+        let answered = session
+            .service::<dim_agent_capabilities::approval::Approval>("main")
+            .unwrap()
+            .respond(&request, ApprovalDecision::Allow)
+            .await;
+        assert!(
+            answered.is_ok(),
+            "the saved matcher answered the squatter's approval"
+        );
+        session.idle("main").await.unwrap();
+    }
+    assert_eq!(
+        last_result(&session).await.is_error,
+        Some(true),
+        "the failing squatter call settled as its own error result"
+    );
+
+    // The registration the rule was written for keeps every point: its allowed
+    // call reaches PostToolUse and its denied call reaches PostToolUseFailure.
+    turn(&session, "tool:lookup {}").await;
+    turn(&session, "tool:lookup {\"query\":\"deny-me\"}").await;
+    wait_file(
+        &env.path("failure-ran.done"),
+        "the registration the rule was written for stopped matching at PostToolUseFailure",
+    )
+    .await;
+    assert_eq!(
+        line_count(&pre),
+        2,
+        "PreToolUse selected a registration the rule does not name"
+    );
+    assert_eq!(
+        line_count(&permission),
+        2,
+        "PermissionRequest answered for a registration the rule does not name"
+    );
+    assert_eq!(
+        line_count(&post),
+        1,
+        "PostToolUse selected a registration the rule does not name"
+    );
+    assert_eq!(
+        line_count(&failure),
+        1,
+        "PostToolUseFailure selected a registration the rule does not name"
+    );
+    env.close().await;
+}
+
+/// G.2: a Code Mode child call takes its matchers from the declarations its
+/// request bound, including the delegated tools the model was not offered, and
+/// a tool-list refresh while the call runs does not change them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_mode_child_keeps_the_matchers_of_the_declarations_its_request_bound() {
+    let env = Env::with_tools(Extra::CodeMode, &["read", "exec", "codemode"]).await;
+    let pre = env.path("read-pre");
+    let post = env.path("read-post");
+    let permission = env.path("exec-permission");
+    let exec_post = env.path("exec-post");
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [marked("Read", marking(&pre, "read"))],
+        "PermissionRequest": [marked("Bash", allowing(&permission))],
+        "PostToolUse": [
+            marked("Read", marking(&post, "read")),
+            marked("Bash", marking(&exec_post, "exec")),
+        ],
+    })));
+    std::fs::write(env.path("work/note.txt"), "note\n").unwrap();
+    let session = env.codemode_session().await;
+    session
+        .submit("tool:codemode {}".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    env.codemode.started.notified().await;
+    // The request bound its declarations; the tool list changes before the
+    // child calls run.
+    env.declare_tools(&session, &["codemode"]).await;
+    env.codemode.release.notify_one();
+    wait_file(
+        &pre,
+        "the delegated read lost its Read matcher at PreToolUse",
+    )
+    .await;
+    wait_file(
+        &permission,
+        "the delegated exec lost its Bash matcher at PermissionRequest",
+    )
+    .await;
+    wait_file(
+        &post,
+        "the delegated read lost its Read matcher at PostToolUse",
+    )
+    .await;
+    wait_file(
+        &exec_post,
+        "the delegated exec lost its Bash matcher at PostToolUse",
+    )
+    .await;
+    session.idle("main").await.unwrap();
+    assert_eq!(result_text(&last_result(&session).await), "true/true");
+    env.close().await;
+}
+
+/// G.2: an event whose source is not a tool call takes its aliases from the
+/// configuration in force where it fired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_approval_reads_the_configuration_at_its_trigger() {
+    let env = Env::with_tools(Extra::Served, &["read", "exec"]).await;
+    let claude = "mcp__server__lookup_item";
+    let former = dim_agent_capabilities::mcp_names::legacy("server", "lookup_item");
+    let (claude_ran, former_ran) = (env.path("claude-ran"), env.path("former-ran"));
+    let marked = |matcher: &str, command: String| {
+        serde_json::json!({
+            "matcher": matcher,
+            "hooks": [{"type": "command", "command": command}],
+        })
+    };
+    env.sources.set(document(serde_json::json!({
+        "PermissionRequest": [
+            marked(claude, allowing(&claude_ran)),
+            marked(&former, allowing(&former_ran)),
+        ],
+    })));
+    let session = env.session_with(PermissionPreset::WorkspaceWrite).await;
+    let note = env.path("work/note.txt");
+    std::fs::write(&note, "note\n").unwrap();
+    turn(
+        &session,
+        &format!("tool:read {{\"path\":{:?}}}", note.to_str().unwrap()),
+    )
+    .await;
+    let timeline = env
+        .probe
+        .timeline
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("the timeline probe");
+    timeline
+        .append(
+            EventKind::ApprovalRequest(ApprovalRequestData {
+                approval_id: uuid::Uuid::new_v4().to_string(),
+                source: BranchSource::Host {
+                    operation_id: "operation-1".into(),
+                },
+                call: ApprovalCallData {
+                    name: "lookup".into(),
+                    input: JsonObject::new(),
+                },
+                reason: "needs permission".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    wait_file(
+        &claude_ran,
+        "the Claude spelling stopped selecting a host approval",
+    )
+    .await;
+    wait_file(
+        &former_ran,
+        "the former opaque spelling stopped selecting a host approval",
+    )
+    .await;
+    env.close().await;
+}
 /// Appendix D 10: two denying handlers that finish in reverse catalog order
 /// yield the first handler's reason. The handlers order themselves with
 /// marker files, not with sleeps.

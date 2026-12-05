@@ -38,6 +38,9 @@ struct Snapshot {
     delegated: HashSet<String>,
     /// Keeps the versions this request declared alive until it is released.
     _sets: Vec<Arc<ToolSourceSet>>,
+    /// The former spelling each bound tool answered to when the request was
+    /// bound: a later registration change cannot flip an in-flight call.
+    legacy: HashMap<String, crate::mcp_names::LegacyAlias>,
     /// What the request's handlers claimed before their batch was published,
     /// by call id, released with this snapshot.
     claims: HashMap<String, Box<dyn ToolClaim>>,
@@ -61,6 +64,69 @@ pub struct ToolBinding {
     registry: Arc<ToolRegistry>,
     state: Mutex<State>,
     changed: tokio::sync::Notify,
+}
+
+/// Shortest suggestable tail segment; below this the match is noise.
+const MIN_SUGGESTION_SEGMENT: usize = 3;
+/// Cap on names listed for an ambiguous miss, so the error stays readable.
+const MAX_SUGGESTIONS: usize = 3;
+
+/// `Unknown tool: <name>`, plus the closest names of the set the call may use,
+/// matched on the trailing `_`-delimited segments of the missed name — the
+/// part a model reproduces most reliably when it mis-transcribes a long name —
+/// and, as a final pass, on everything before the missed name's last segment:
+/// a miss that copies the readable part and garbles only the suffix matches
+/// the name it started from. Purely advisory: it shapes the error text and
+/// never selects a tool.
+fn unknown_tool(name: &str, candidates: &HashSet<String>) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for boundary in ["__", "_"] {
+        let Some(index) = name.rfind(boundary) else {
+            continue;
+        };
+        let segment = &name[index + boundary.len()..];
+        if segment.len() >= MIN_SUGGESTION_SEGMENT && !segments.contains(&segment) {
+            segments.push(segment);
+        }
+    }
+    segments.sort_by_key(|segment| std::cmp::Reverse(segment.len()));
+    let mut matches: Vec<&str> = Vec::new();
+    for segment in segments {
+        let mut hits: Vec<&str> = candidates
+            .iter()
+            .map(String::as_str)
+            .filter(|candidate| {
+                *candidate != name
+                    && !matches.contains(candidate)
+                    && (*candidate == segment || candidate.ends_with(&format!("_{segment}")))
+            })
+            .collect();
+        hits.sort_unstable();
+        matches.extend(hits);
+    }
+    if let Some((prefix, _)) = name.rsplit_once('_') {
+        let mut hits: Vec<&str> = candidates
+            .iter()
+            .map(String::as_str)
+            .filter(|candidate| {
+                *candidate != name
+                    && !matches.contains(candidate)
+                    && candidate
+                        .rsplit_once('_')
+                        .is_some_and(|(head, _)| !head.is_empty() && head == prefix)
+            })
+            .collect();
+        hits.sort_unstable();
+        matches.extend(hits);
+    }
+    match matches.len() {
+        0 => format!("Unknown tool: {name}"),
+        1 => format!("Unknown tool: {name}. Did you mean {}?", matches[0]),
+        _ => format!(
+            "Unknown tool: {name}. Closest available: {}",
+            matches[..matches.len().min(MAX_SUGGESTIONS)].join(", ")
+        ),
+    }
 }
 
 /// The registry's tool part and the sets it was built from.
@@ -180,8 +246,34 @@ impl ToolBinding {
                 .ok_or_else(|| format!("tool {} has no handler", tool.name))?;
             bound.insert(tool.name.clone(), handler);
         }
+        let mut legacy = HashMap::new();
+        for tool in visible.iter().chain(delegated.iter()) {
+            let alias = match crate::mcp_names::identity(tool) {
+                Some((server, original)) => {
+                    let owners: Vec<(Option<&str>, &str)> = sets
+                        .iter()
+                        .flat_map(|set| {
+                            set.tools.iter().filter_map(|candidate| {
+                                (crate::mcp_names::identity(&candidate.definition)
+                                    == Some((server, original)))
+                                .then_some((
+                                    Some(set.key.as_str()),
+                                    candidate.definition.name.as_str(),
+                                ))
+                            })
+                        })
+                        .collect();
+                    let origin = self.registry.legacy_origin(server, original);
+                    crate::mcp_names::legacy_alias(tool, owners, origin.as_ref())
+                }
+                None => crate::mcp_names::LegacyAlias::None,
+            };
+            legacy.insert(tool.name.clone(), alias);
+        }
         let mut state = self.state.lock().unwrap();
-        register(&mut state, request_id, bound, sets, visible, delegated)
+        register(
+            &mut state, request_id, bound, sets, legacy, visible, delegated,
+        )
     }
 
     /// The tool a call of `request_id` runs: its definition (for admission)
@@ -192,11 +284,14 @@ impl ToolBinding {
             .snapshots
             .get(request_id)
             .ok_or_else(|| format!("request {request_id} has no active tool binding"))?;
-        snapshot
-            .tools
-            .get(name)
-            .cloned()
-            .ok_or_else(|| format!("Unknown tool: {name}"))
+        snapshot.tools.get(name).cloned().ok_or_else(|| {
+            let candidates: HashSet<String> = snapshot
+                .visible
+                .union(&snapshot.delegated)
+                .cloned()
+                .collect();
+            unknown_tool(name, &candidates)
+        })
     }
 
     /// Every visible declaration the request pinned, sorted by name, from the
@@ -210,6 +305,32 @@ impl ToolBinding {
         self.definitions_where(request_id, |snapshot, name| {
             snapshot.delegated.contains(name)
         })
+    }
+
+    /// Every declaration the request pinned, visible and delegated, sorted by
+    /// name: the set its Hooks read to decide an MCP identity's ownership.
+    pub(crate) fn bound_definitions(
+        &self,
+        request_id: &str,
+    ) -> Result<Vec<ToolDefinition>, String> {
+        self.definitions_where(request_id, |_, _| true)
+    }
+
+    /// The former spelling `name` answered to when this request was bound:
+    /// fixed at binding, so admission, a pending approval, a `before` hook
+    /// that narrowed the visible set and a retry all read one judgment.
+    pub(crate) fn legacy_alias(
+        &self,
+        request_id: &str,
+        name: &str,
+    ) -> crate::mcp_names::LegacyAlias {
+        let state = self.state.lock().unwrap();
+        state
+            .snapshots
+            .get(request_id)
+            .and_then(|snapshot| snapshot.legacy.get(name))
+            .cloned()
+            .unwrap_or(crate::mcp_names::LegacyAlias::None)
     }
 
     fn definitions_where(
@@ -248,7 +369,26 @@ impl ToolBinding {
         if allowed.contains(name) {
             Ok(())
         } else {
-            Err(format!("Unknown tool: {name}"))
+            Err(unknown_tool(name, allowed))
+        }
+    }
+
+    /// Narrows a bound request's visible set to the tool list its
+    /// `model/call` actually committed: before-commit hooks may narrow or
+    /// replace the declaration after the snapshot was taken, and only what
+    /// the model was finally offered may execute at the top level. Names the
+    /// final list added cannot enter the snapshot — nothing in it could serve
+    /// them. The delegated set is untouched: it is not part of the top-level
+    /// declaration a hook edits.
+    pub fn constrain(&self, request_id: &str, tools: Option<&[ToolDefinition]>) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(snapshot) = state.snapshots.get_mut(request_id) {
+            let offered: HashSet<&str> = tools
+                .map(|tools| tools.iter().map(|tool| tool.name.as_str()).collect())
+                .unwrap_or_default();
+            snapshot
+                .visible
+                .retain(|name| offered.contains(name.as_str()));
         }
     }
 
@@ -323,6 +463,86 @@ impl ToolBinding {
             .remove(call_id)
     }
 
+    /// Restores the first ownership each MCP identity had in the persisted
+    /// configurations of this branch's chain, oldest first, before this
+    /// generation's live observations count: a restarted branch must not let a
+    /// source that reconnected first take an identity the previous generation
+    /// had already bound. Reads the `name` and MCP metadata of
+    /// `settings.tools`; a configuration names the declaration, so a restored
+    /// record carries no source key.
+    async fn restore_origins(&self, timeline: &Timeline) -> dim_agent_runtime::Result<()> {
+        let mut after = None;
+        let mut origins = Vec::new();
+        let mut recorded: HashSet<(String, String)> = HashSet::new();
+        loop {
+            let reply = timeline
+                .query(TimelineQuery {
+                    scope: TimelineQueryScope::Chain,
+                    from: None,
+                    through: Some(timeline.sequence()),
+                    include_publishing: false,
+                    query: QuerySpec {
+                        filter: Some(QueryFilter::In {
+                            value: QueryOperand::Field {
+                                path: "kind".into(),
+                            },
+                            values: vec!["context/configured".into()],
+                        }),
+                        select: QuerySelect::Events,
+                        group_by: vec![],
+                        pick: None,
+                        order_by: vec![],
+                    },
+                    page: Some(QueryPage {
+                        limit: std::num::NonZeroU64::new(128)
+                            .expect("a page keeps at least one event"),
+                        after,
+                    }),
+                })
+                .await?;
+            let QueryOutput::Events { events } = reply.result else {
+                unreachable!("event selection returns events")
+            };
+            for event in &events {
+                let EventKind::ContextConfigured(data) = &event.event.kind else {
+                    continue;
+                };
+                let Some(tools) = data.settings.tools.as_deref() else {
+                    continue;
+                };
+                let mut owners: HashMap<(String, String), HashSet<&str>> = HashMap::new();
+                for tool in tools {
+                    if let Some((server, original)) = crate::mcp_names::identity(tool) {
+                        owners
+                            .entry((server.to_owned(), original.to_owned()))
+                            .or_default()
+                            .insert(tool.name.as_str());
+                    }
+                }
+                for (identity, names) in owners {
+                    if !recorded.insert(identity.clone()) {
+                        continue;
+                    }
+                    let origin = if names.len() == 1 {
+                        crate::mcp_names::LegacyOrigin::Bound {
+                            source_key: None,
+                            tool_name: names.into_iter().next().expect("one name").to_owned(),
+                        }
+                    } else {
+                        crate::mcp_names::LegacyOrigin::Undetermined
+                    };
+                    origins.push((identity, origin));
+                }
+            }
+            after = reply.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        self.registry.restore_origins(origins);
+        Ok(())
+    }
+
     /// Matches the adopted configuration's tool part with the registry once a
     /// model configuration exists. Without one the branch prepares requests
     /// through PrepareModelHost and binds them with `bind_current`.
@@ -332,6 +552,7 @@ impl ToolBinding {
         timeline: &Timeline,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
+        self.restore_origins(timeline).await?;
         let (adoption, sets) = current(&self.registry);
         let reply = timeline
             .query(TimelineQuery {
@@ -441,6 +662,7 @@ fn register(
     request_id: &str,
     tools: HashMap<String, Arc<ToolContribution>>,
     sets: Vec<Arc<ToolSourceSet>>,
+    legacy: HashMap<String, crate::mcp_names::LegacyAlias>,
     visible: &[ToolDefinition],
     delegated: &[ToolDefinition],
 ) -> Result<(), String> {
@@ -454,6 +676,7 @@ fn register(
             visible: visible.iter().map(|tool| tool.name.clone()).collect(),
             delegated: delegated.iter().map(|tool| tool.name.clone()).collect(),
             _sets: sets,
+            legacy,
             claims: HashMap::new(),
         },
     );
