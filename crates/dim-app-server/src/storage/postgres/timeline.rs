@@ -225,7 +225,8 @@ async fn insert_event(tx: &Transaction<'_>, key: &TimelineKey, r: &StoredEvent) 
             BranchCreateAt::Create {} => sequence,
             BranchCreateAt::Sequence { sequence } => integer(sequence)?,
         };
-        tx.execute("INSERT INTO timeline_branches(session_id,branch_id,parent,branch_point,create_anchor) VALUES($1,$2,$3,$4,$5)",&[&key.session_id,&data.branch,&key.branch_id,&point,&sequence]).await.map_err(db_error)?;
+        let title = dim_agent_types::branch_title(data.title.as_deref(), &data.prompt).into_bytes();
+        tx.execute("INSERT INTO timeline_branches(session_id,branch_id,parent,branch_point,create_anchor,title) VALUES($1,$2,$3,$4,$5,$6)",&[&key.session_id,&data.branch,&key.branch_id,&point,&sequence,&title]).await.map_err(db_error)?;
     }
     Ok(())
 }
@@ -344,7 +345,7 @@ pub(crate) async fn fork_timeline(
     ] {
         tx.execute(&format!("INSERT INTO {table}(session_id,{cols}) SELECT $2,{cols} FROM {table} WHERE session_id=$1 AND branch_id='main' AND sequence<=$3"),&[&source,&dest,&cut]).await.map_err(db_error)?;
     }
-    tx.execute("INSERT INTO timeline_branches(session_id,branch_id,parent,branch_point,create_anchor) SELECT $2,branch_id,parent,branch_point,create_anchor FROM timeline_branches WHERE session_id=$1 AND parent='main' AND create_anchor<=$3",&[&source,&dest,&cut]).await.map_err(db_error)?;
+    tx.execute("INSERT INTO timeline_branches(session_id,branch_id,parent,branch_point,create_anchor,title) SELECT $2,branch_id,parent,branch_point,create_anchor,title FROM timeline_branches WHERE session_id=$1 AND parent='main' AND create_anchor<=$3",&[&source,&dest,&cut]).await.map_err(db_error)?;
     if through > 0 {
         tx.execute(
             "UPDATE timeline_branches SET sequence=$2 WHERE session_id=$1 AND branch_id='main'",
@@ -432,27 +433,34 @@ impl TimelineStore for PostgresTimelineStore {
     }
     fn branches<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<Vec<StoredBranch>>> {
         Box::pin(async move {
-            let rows=self.db.client().await?.query("SELECT branch_id,parent,branch_point,create_anchor,sequence FROM timeline_branches WHERE session_id=$1",&[&id]).await.map_err(db_error)?;
-            super::super::timeline::validate_directory(
-                rows.iter()
-                    .map(|r| {
-                        let id: String = r.get(0);
-                        let number = |n| r.get::<usize, Option<i64>>(n).map(|v| v as u64);
-                        (
-                            id.clone(),
-                            StoredBranch {
-                                info: BranchRecord {
-                                    id,
-                                    parent: r.get(1),
-                                    branch_point: number(2),
-                                    create_anchor: number(3),
-                                },
-                                sequence: r.get::<_, i64>(4) as u64,
-                            },
-                        )
+            let rows=self.db.client().await?.query("SELECT branch_id,parent,branch_point,create_anchor,sequence,title FROM timeline_branches WHERE session_id=$1",&[&id]).await.map_err(db_error)?;
+            let mut directory = std::collections::BTreeMap::new();
+            for r in rows {
+                let id: String = r.get(0);
+                let number = |n| r.get::<usize, Option<i64>>(n).map(|v| v as u64);
+                let title = r
+                    .get::<_, Option<&[u8]>>(5)
+                    .map(|bytes| {
+                        std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| {
+                            AgentError::Storage("PostgreSQL branch title is not valid UTF-8".into())
+                        })
                     })
-                    .collect(),
-            )
+                    .transpose()?;
+                directory.insert(
+                    id.clone(),
+                    StoredBranch {
+                        info: BranchRecord {
+                            id,
+                            parent: r.get(1),
+                            branch_point: number(2),
+                            create_anchor: number(3),
+                            title,
+                        },
+                        sequence: r.get::<_, i64>(4) as u64,
+                    },
+                );
+            }
+            super::super::timeline::validate_directory(directory)
         })
     }
     fn head<'a>(&'a self, key: &'a TimelineKey) -> BoxFuture<'a, Result<u64>> {
