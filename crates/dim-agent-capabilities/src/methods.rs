@@ -225,6 +225,7 @@ impl RpcError {
                 return Self::session_read_failed();
             }
             AgentError::InvalidInput(_) => "InvalidInput",
+            AgentError::InUse(_) => "InvalidInput",
             AgentError::UnknownBranch(_) => "UnknownBranch",
             AgentError::Closed(_) => "Closed",
             AgentError::Build(_) => "Build",
@@ -331,6 +332,10 @@ impl std::fmt::Display for NotifyError {
 pub trait CallerConnection: Send + Sync + 'static {
     /// The contract's `connectionId`.
     fn id(&self) -> &str;
+    /// The capabilities the calling connection declared at hello.
+    fn features(&self) -> &[String] {
+        &[]
+    }
     /// Writes the notification to this connection only, in order with
     /// replies and other notices.
     fn notify(
@@ -365,6 +370,14 @@ impl Caller {
     /// The contract's `connectionId`.
     pub fn id(&self) -> &str {
         self.0.connection.id()
+    }
+    /// Whether the calling connection declared `feature` at hello.
+    pub fn offers(&self, feature: &str) -> bool {
+        self.0
+            .connection
+            .features()
+            .iter()
+            .any(|offered| offered == feature)
     }
     /// The foreign binding's `callId` of this call. A part of another
     /// language sends its notifications with it so they follow its own
