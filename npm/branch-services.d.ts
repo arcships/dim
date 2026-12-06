@@ -159,6 +159,161 @@ export interface WorktreeAssociations {
   associate(request: WorktreeAssociation): Promise<void>
 }
 
+export type ReadRequest = {
+  path: string
+  offset?: number | bigint | null
+  length?: number | bigint | null
+}
+
+/**
+ * Base64-encoded bytes on the wire. A JSON array would grow every byte into
+ * its decimal digits; the contract keeps binary data one string.
+ */
+export type Bytes = string
+
+export type ReadReply = {
+  /** `None` when nothing exists at the path. */
+  data?: Bytes | null
+  size: number | bigint
+  eof: boolean
+}
+
+/**
+ * The eight failure kinds of the face. `Rejected` carries the code the
+ * failing callback threw.
+ */
+export type FileError =
+  | { code: "invalid"; message: string }
+  | { code: "missing_parent"; message: string }
+  | { code: "too_large"; message: string }
+  | { code: "rejected"; reason: string; message: string }
+  | { code: "io"; message: string }
+  | { code: "unsynced"; message: string }
+  | { code: "cancelled"; message: string }
+  | { code: "closed"; message: string }
+
+export type RootRef = {
+  root: number | bigint
+}
+
+export type RootPathReply = {
+  path: string
+}
+
+export type PathRequest = {
+  path: string
+}
+
+export type StatKind = "file" | "directory" | "other" | "missing"
+
+/** What `stat` answers. */
+export type Stat = {
+  kind: StatKind
+  /** The file's size; zero for every other kind. */
+  size: number | bigint
+}
+
+/** Replacements preserve an existing file's mode unless asked otherwise. */
+export type Permissions = "preserve" | "private" | "privateReadOnly"
+
+export type WriteRequest = {
+  path: string
+  permissions?: Permissions
+}
+
+export type Written = {
+  size: number | bigint
+}
+
+export type ImportRequest = {
+  path: string
+  source: string
+  maxBytes: number | bigint
+  permissions?: Permissions
+}
+
+export type UpdateRequest = {
+  path: string
+}
+
+export type Updated = {
+  applied: boolean
+}
+
+/** What a directory entry is, without following links. */
+export type EntryKind =
+  | "file"
+  | "directory"
+  | /** A symbolic link, reparse point or special file. Storage operations never follow it. */ "other"
+
+/** One entry of a listing. */
+export type Entry = {
+  name: import('./plugin.js').FsEntryName
+  kind: EntryKind
+}
+
+export type Listing = {
+  entries: Entry[]
+}
+
+export type RemoveTarget = { path: string } | { parent: string; name: import('./plugin.js').FsEntryName }
+
+export interface FileStorage {
+  /**
+   * Reads a whole document, capped at 16 MiB plus the text envelope, or one
+   * 64 KiB page when `offset` and `length` are both given. `offset == size` is an empty
+   * last page; `offset > size` is `invalid`.
+   * @throws {FileErrorThrown}
+   */
+  read(request: ReadRequest): Promise<ReadReply>
+  /**
+   * The absolute path of an authorized root.
+   * @throws {FileErrorThrown}
+   */
+  rootPath(request: RootRef): Promise<RootPathReply>
+  /**
+   * What exists at `path`, without following links.
+   * @throws {FileErrorThrown}
+   */
+  stat(request: PathRequest): Promise<Stat>
+  /**
+   * Replaces `path` with the chunks `source` yields, one chunk at a time,
+   * under the file's key. A failing or cancelled source leaves the target
+   * as it was and removes the temporary file.
+   * @throws {FileErrorThrown}
+   */
+  write(request: WriteRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<Written>
+  /**
+   * Copies a host regular file into `path`, atomically.
+   * @throws {FileErrorThrown}
+   */
+  import(request: ImportRequest): Promise<Written>
+  /**
+   * Reads the current content under the file's key, lets `change` decide
+   * the next content, and writes it back atomically. `change` returning
+   * `None` writes nothing.
+   * @throws {FileErrorThrown}
+   */
+  update(request: UpdateRequest, change: (arg0: Bytes | null) => Bytes | null | Promise<Bytes | null>): Promise<Updated>
+  /**
+   * Creates `path` and every missing parent beneath its root.
+   * @throws {FileErrorThrown}
+   */
+  createDirectory(request: PathRequest): Promise<void>
+  /**
+   * Lists a directory, sorted by name, without this module's resources.
+   * @throws {FileErrorThrown}
+   */
+  list(request: PathRequest): Promise<Listing>
+  /**
+   * Removes one entry, a tree for a directory. Waits for a writer's key;
+   * cancellation ends the wait with `cancelled`. An absent entry counts as
+   * removed.
+   * @throws {FileErrorThrown}
+   */
+  remove(request: RemoveTarget): Promise<void>
+}
+
 /** The `variables` reply: the names only, never a credential value. */
 export type CredentialVariablesReply = {
   variables: string[]
@@ -711,7 +866,10 @@ export type ImageSource = {
   url?: string | null
 }
 
-export type ContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
+export type ContentBlock =
+  | { type: "text"; text: string }
+  | /** A user-visible attachment reference whose display text is preserved. */ { type: "attachment"; text: string; fileId: string; name: string; mediaType?: string | null; bytes: number | bigint }
+  | { type: "image"; source: ImageSource }
 
 export type UserInput = {
   content: ContentBlock[]
@@ -739,6 +897,11 @@ export type InputMessageData = {
   user?: UserInput | null
   blocks?: InputBlock[]
   mode?: InputMode | null
+  /**
+   * The per-turn provider web-search switch this input asks for; absent
+   * leaves the turn's current value.
+   */
+  web_search?: boolean
   handover?: InputHandover | null
 }
 
@@ -786,6 +949,17 @@ export type WithdrawalOutcome = {
   warnings?: SubmitWarning[]
 } & Withdrawal
 
+/** What one `inputQueue.pending` call asks. */
+export type PendingRequest = {
+  inputId: string
+  publishedCutoff?: number | bigint | null
+}
+
+/** Whether the queue still held the input at the cutoff. */
+export type PendingReply = {
+  pending: boolean
+}
+
 /**
  * Consumes `input/message` and decides by its mode when Loop may consume
  * it, writing `input/applied` with the mode then: steer and append inputs
@@ -806,6 +980,15 @@ export interface InputQueue {
    * @throws {AgentErrorThrown}
    */
   withdraw(command: InputWithdrawData): Promise<WithdrawalOutcome>
+  /**
+   * Whether `input_id` is still pending: held by this queue and neither
+   * consumed nor deleted (session-access §2). An id this queue does not
+   * hold is not pending. The answer is this queue's state at
+   * `publishedCutoff`, or at the published head this call captures, after
+   * dispatch has consumed through that head.
+   * @throws {AgentErrorThrown}
+   */
+  pending(request: PendingRequest): Promise<PendingReply>
 }
 
 /** The operator-input entry that asks the submit checks (Hooks A.6.2). */
@@ -938,6 +1121,11 @@ export type ModelCapabilities = {
   vision: boolean
   audio: boolean
   reasoning: boolean
+  /**
+   * The route executes provider-side web search and accepts a per-turn
+   * search switch. Derived from the route, never a user capability.
+   */
+  providerWebSearch?: boolean
   contextWindow: number | bigint
   maxOutputTokens: number | bigint
   providerState?: import('./plugin.js').BridgeJsonObject | null
@@ -1035,6 +1223,8 @@ export type ModelStartup = {
 export type RequestMetadata = {
   /** Operator message position for this turn, or background when it has no operator input. */
   turnInput?: TurnInput | null
+  /** The turn's provider web-search switch; absent means search is off. */
+  webSearch?: boolean
   sessionId?: string | null
   runId?: string | null
   traceId?: string | null
@@ -1485,6 +1675,11 @@ export interface TimelineTree {
    * @throws {AgentErrorThrown}
    */
   line(id: string): Promise<BranchDirectoryEntry>
+  /**
+   * The live dispatcher's cutoff, or the fixed head of an ended line.
+   * @throws {AgentErrorThrown}
+   */
+  dispatchedHead(id: string): Promise<number | bigint>
   /**
    * Ends the line `id` with `source`; only the target is checked. A tool
    * end's `final_message` rides on the line's `branch/end`, and the parent
@@ -2058,6 +2253,11 @@ export type BranchStatus = {
   stopping: boolean
   closed: boolean
   failure?: string | null
+  /**
+   * The active turn's identity: the `turn_id` its `turn/start` and
+   * `turn/end` carry. Absent unless a started turn is running or stopping.
+   */
+  turnId?: string | null
 }
 
 /**
@@ -2284,7 +2484,10 @@ export type McpWidgetResult = {
   app?: import('./plugin.js').BridgeJsonObject | null
 }
 
-export type ToolContent = string | ContentBlock[]
+/** A text or image block returned by a tool to the model. */
+export type ToolContentBlock = { type: "text"; text: string } | { type: "image"; source: ImageSource }
+
+export type ToolContent = string | ToolContentBlock[]
 
 /**
  * A view's tool result (MCP Apps §4.2), `_meta` included. It is the reply to
@@ -2330,67 +2533,121 @@ export interface McpSession {
   call(server: string, tool: string, arguments: import('./plugin.js').BridgeJsonObject): Promise<McpAppCallResult>
 }
 
-export type WorkflowRoot = { project: string } | { package: string }
-
-export type WorkflowReadRequest = {
-  root: WorkflowRoot
-  path: string
-}
-
-export type WorkflowFilesError =
-  | { code: "invalid_path"; message: string }
-  | { code: "closed"; message: string }
-  | { code: "cancelled"; message: string }
-  | { code: "locked"; message: string }
-  | { code: "unsupported"; message: string }
-  | { code: "unsynced"; message: string }
-  | { code: "io"; message: string }
-  | { code: "not_found"; message: string }
-  | { code: "invalid_data"; message: string }
-
-export type WorkflowDirectoryRequest = {
-  root: WorkflowRoot
-}
-
-/** What a directory entry is, without following links. */
-export type EntryKind =
-  | "file"
-  | "directory"
-  | /** A symbolic link, reparse point or special file. Storage operations never follow it. */ "other"
-
-export type WorkflowFileEntry = {
+export type WithLock = {
   name: string
+}
+
+/**
+ * What one `withLock` change returns: the replacement text (`None` keeps the
+ * file as it is) and the value the operation answers.
+ */
+export type WithLockChange = {
+  text?: string | null
+  value: import('./plugin.js').BridgeJsonValue
+}
+
+/** Why a file operation did not run or did not commit. */
+export type PluginFileError =
+  | { code: "closed" }
+  | { code: "cancelled" }
+  | { code: "invalid_path" }
+  | /** The file cannot be used by this operation and is left unchanged: not a version 1 text envelope for a text transaction, or larger than [`MAX_WHOLE_FILE_BYTES`] for a whole-buffer operation. */ { code: "invalid_data" }
+  | /** The change callback failed with `reason`; the file is unchanged. */ { code: "rejected"; message: { reason: string; message: string } }
+  | /** The change was applied and visible, but its durability could not be confirmed. */ { code: "unsynced"; message: string }
+  | { code: "io"; message: string }
+
+export type Read = {
+  name: string
+  offset: number | bigint
+  length: number | bigint
+}
+
+export type ReadReply2 = {
+  /** `None` when the file is absent. */
+  data?: Bytes | null
+  size: number | bigint
+  eof: boolean
+}
+
+export type NameRequest = {
+  name: string
+}
+
+export type WriteRequestBytes = {
+  name: string
+  bytes: Bytes
+}
+
+export type ListRequest = {
+  prefix: string
+}
+
+/** One entry of a [`PluginFiles::list`] result. */
+export type PluginFileEntry = {
+  /**
+   * The entry's path relative to the authorized root, ready to pass to
+   * another operation.
+   */
+  name: string
+  /** What the entry is, without following links. */
   kind: EntryKind
 }
 
-export type WorkflowReplaceRequest = {
-  root: WorkflowRoot
-  path: string
-  bytes: Uint8Array
-}
-
-/** Generated access to authorized project definitions and the calling row's packages. */
-export interface WorkflowFiles {
+/** Plugin-owned files under the configured root. */
+export interface PluginFiles {
   /**
-   * Reads raw bytes from one .yaml basename; no S10 envelope or text conversion.
-   * @throws {WorkflowFilesErrorThrown}
+   * Runs `change` on the inner text of `name` under the file's key. A
+   * missing file passes `None`; the returned text replaces the record, and
+   * `None` keeps the file as it is. The answered value is the change's
+   * `value`.
+   * @throws {PluginFileErrorThrown}
    */
-  read(request: WorkflowReadRequest): Promise<Uint8Array>
+  withLock(request: WithLock, change: (arg0: string | null) => WithLockChange | null | Promise<WithLockChange | null>): Promise<import('./plugin.js').BridgeJsonValue>
   /**
-   * Lists the fixed definition directory; non-UTF-8 names fail without aliases.
-   * @throws {WorkflowFilesErrorThrown}
+   * One page of `name`: at most 64 KiB from `offset`. An absent file
+   * answers `data: null`; `offset > size` is `invalid`.
+   * @throws {PluginFileErrorThrown}
    */
-  list(request: WorkflowDirectoryRequest): Promise<WorkflowFileEntry[]>
+  read(request: Read): Promise<ReadReply2>
   /**
-   * Atomically replaces a project definition. Package selectors return invalid_path.
-   * @throws {WorkflowFilesErrorThrown}
+   * The whole bytes of `name`, or `None` when it is absent. Over
+   * [`MAX_WHOLE_FILE_BYTES`] fails with [`PluginFileError::InvalidData`].
+   * @throws {PluginFileErrorThrown}
    */
-  replace(request: WorkflowReplaceRequest): Promise<void>
+  readBytes(request: NameRequest): Promise<Bytes | null>
   /**
-   * Ensures only the project's .dimcode and .dimcode/workflows directories.
-   * @throws {WorkflowFilesErrorThrown}
+   * Replaces `name` with `bytes`, at most [`MAX_WHOLE_FILE_BYTES`],
+   * atomically under the file's key.
+   * @throws {PluginFileErrorThrown}
    */
-  createDirectory(request: WorkflowDirectoryRequest): Promise<void>
+  replaceBytes(request: WriteRequestBytes): Promise<void>
+  /**
+   * Replaces `name` with the chunks `source` yields, one at a time, under
+   * the file's key. No text envelope is involved.
+   * @throws {PluginFileErrorThrown}
+   */
+  write(request: NameRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<void>
+  /**
+   * Makes `name` an existing directory beneath the root, creating every
+   * missing parent, and answers its absolute path.
+   * @throws {PluginFileErrorThrown}
+   */
+  createDirectory(request: NameRequest): Promise<string>
+  /**
+   * The entries directly under `prefix`, sorted by name and named relative
+   * to the root. One level; a directory entry is listed, not entered. An
+   * entry whose name is not UTF-8 is omitted, because these operations
+   * address names as strings.
+   * @throws {PluginFileErrorThrown}
+   */
+  list(request: ListRequest): Promise<PluginFileEntry[]>
+  /**
+   * Removes `name`: a file, or a directory and everything beneath it.
+   * Waits for a writer's key until cancellation; an absent entry counts as
+   * removed.
+   * @throws {PluginFileErrorThrown}
+   */
+  remove(request: NameRequest): Promise<void>
 }
 
 /**
@@ -2447,7 +2704,7 @@ export interface UiResources {
 }
 
 /** What a method returning `Err(AgentError)` throws. */
-export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
+export type AgentErrorThrown = RustError<"AgentError", "InvalidInput" | "Closed" | "UnknownBranch" | "InputBlocked" | "BranchEnded" | "BranchRefused" | "Storage" | "StorageBusy" | "PublicationUnknown" | "Build" | "Cancelled" | "Reloading" | "AmbiguousSubmission" | "PartialSubmission" | "Fault" | "Framework" | "Multiple", undefined>
 
 /** What a method returning `Err(ApprovalRespondError)` throws. */
 export type ApprovalRespondErrorThrown = RustError<"ApprovalRespondError", "Unknown" | "Cancelled" | "Closed", undefined>
@@ -2460,6 +2717,9 @@ export type ErrorThrown = RustError<"Error", string, undefined>
 
 /** What a method returning `Err(ExecShellSettingsError)` throws. */
 export type ExecShellSettingsErrorThrown = RustError<"ExecShellSettingsError", "invalid" | "conflict" | "unavailable" | "storage", ExecShellSettingsError>
+
+/** What a method returning `Err(FileError)` throws. */
+export type FileErrorThrown = RustError<"FileError", "invalid" | "missing_parent" | "too_large" | "rejected" | "io" | "unsynced" | "cancelled" | "closed", FileError>
 
 /** What a method returning `Err(HostError)` throws. */
 export type HostErrorThrown = RustError<"HostError", "Failed" | "Cancelled", undefined>
@@ -2478,6 +2738,9 @@ export type McpErrorThrown = RustError<"McpError", "Settings" | "InvalidId" | "U
 
 /** What a method returning `Err(OutputPageError)` throws. */
 export type OutputPageErrorThrown = RustError<"OutputPageError", "read" | "unknown" | "unavailable" | "closed" | "invalidLimit", OutputPageError>
+
+/** What a method returning `Err(PluginFileError)` throws. */
+export type PluginFileErrorThrown = RustError<"PluginFileError", "closed" | "cancelled" | "invalid_path" | "invalid_data" | "rejected" | "unsynced" | "io", PluginFileError>
 
 /** What a method returning `Err(ReservedMethodsError)` throws. */
 export type ReservedMethodsErrorThrown = RustError<"ReservedMethodsError", "reserved", ReservedMethodsError>
@@ -2509,9 +2772,6 @@ export type WaitCallErrorThrown = RustError<"WaitCallError", "AlreadyWaiting" | 
 /** What a method returning `Err(WaitError)` throws. */
 export type WaitErrorThrown = RustError<"WaitError", "read" | "unknown" | "closed" | "timeout", WaitError>
 
-/** What a method returning `Err(WorkflowFilesError)` throws. */
-export type WorkflowFilesErrorThrown = RustError<"WorkflowFilesError", "invalid_path" | "closed" | "cancelled" | "locked" | "unsupported" | "unsynced" | "io" | "not_found" | "invalid_data", WorkflowFilesError>
-
 /** What a method returning `Err(WorktreeAssociationError)` throws. */
 export type WorktreeAssociationErrorThrown = RustError<"WorktreeAssociationError", "failed", WorktreeAssociationError>
 
@@ -2522,6 +2782,7 @@ export interface Services {
   contextPreparation: ContextPreparation
   sessionClientsHost: SessionClientsHost
   worktreeAssociations: WorktreeAssociations
+  fsHost: FileStorage
   credentialVariablesHost: CredentialVariablesHost
   toolHost: ToolHost
   hostPlatform: HostPlatform
@@ -2554,7 +2815,7 @@ export interface Services {
   collaborationDirectory: CollaborationDirectory
   processActivity: ProcessActivity
   mcpSession: McpSession
-  workflowFiles: WorkflowFiles
+  pluginFiles: PluginFiles
   listenAddresses: ListenAddresses
   uiResources: UiResources
 }

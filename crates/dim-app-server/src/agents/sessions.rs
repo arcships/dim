@@ -3,16 +3,15 @@
 //! Sessions for process plugins in any language. The typed methods live on
 //! [`AgentIndex`]; Agents' directory part, which never reloads, serves them by
 //! name and looks up the index on each call.
-use super::AgentIndex;
+use super::{AgentHost, AgentIndex, Session};
 use crate::protocol::{Empty, PROTOCOL_VERSION, SessionId, SessionOrigin, session_cwd};
 use dim_agent_capabilities::{
-    host::ModelSelectionRequest,
-    input_queue::{InputQueue, Withdrawal},
+    host::{ModelPortError, ModelSelectionRequest},
     permission::PermissionState,
     timeline_tree::TimelineTree,
 };
-use dim_agent_runtime::{AgentError, Publication};
-use dim_agent_types::{AgentEvent, InputWithdrawData, ModelId, ModelSelection, PermissionPolicy};
+use dim_agent_runtime::AgentError;
+use dim_agent_types::{AgentEvent, ModelId, ModelSelection, PermissionPolicy};
 use rutis::Ctx;
 use rutis_bridge::session::{HostDispatch, Reply, Value, caller_row};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -101,7 +100,15 @@ pub struct LaunchRequest {
     /// Replaces the Agent profile's model.
     #[serde(default)]
     pub model: Option<ModelId>,
-    /// Capped by the bound; absent: the starter's policy, else read-only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub reasoning_effort: Option<String>,
+    /// The effective policy: the request capped by the bound; absent: the
+    /// starter's policy, or read-only without a starter. The bound without a
+    /// starter is the host's Session defaults.
     #[serde(default)]
     pub policy: Option<PermissionPolicy>,
     /// The branch whose current policy bounds the launch; absent: the host's
@@ -117,11 +124,39 @@ pub struct LaunchRequest {
     /// its text rules and writes it as the first manual title.
     #[serde(default)]
     pub title: Option<String>,
+    /// The tools the Session declares, in this order; absent: every tool
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    /// The Skills the Session offers; absent: every Skill available to its
+    /// cwd.
+    #[serde(default)]
+    pub skills: Option<Vec<String>>,
     /// The workspace to create; requires the `sessions.launch.worktree` feature.
     /// See [managed worktrees §3](https://github.com/arcships/dim/blob/main/docs/design/worktree-management.md#3-创建).
-    #[serde(default, deserialize_with = "crate::protocol::optional_worktree")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::protocol::optional_worktree"
+    )]
     pub worktree: Option<crate::protocol::CreateWorktree>,
 }
+/// The selection inputs accepted by the read-only launch check.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchModelRequest {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelId>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "dim_agent_types::optional_non_null"
+    )]
+    pub reasoning_effort: Option<String>,
+}
+
 /// The creation origins a `sessions.launch` caller may declare: work a saved
 /// configuration runs with no person present. A closed enum, so a caller
 /// names a purpose the App Server owns rather than a free-form visibility.
@@ -219,10 +254,18 @@ struct LaunchFingerprint<'a> {
     agent: &'a Option<String>,
     cwd: &'a str,
     model: &'a Option<ModelId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: &'a Option<String>,
     policy: &'a Option<PermissionPolicy>,
     starter: &'a Option<SessionRef>,
     origin: &'a Option<LaunchOrigin>,
     title: &'a Option<String>,
+    /// A launch stored before these fields existed omits both keys; an omitted
+    /// list must keep that fingerprint, while a present one changes it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tools: &'a Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    skills: &'a Option<Vec<String>>,
     worktree: &'a Option<crate::protocol::CreateWorktree>,
 }
 
@@ -231,14 +274,64 @@ fn launch_fingerprint(request: &LaunchRequest) -> Result<String, SessionsError> 
         agent: &request.agent,
         cwd: &request.cwd,
         model: &request.model,
+        reasoning_effort: &request.reasoning_effort,
         policy: &request.policy,
         starter: &request.starter,
         origin: &request.origin,
         title: &request.title,
+        tools: &request.tools,
+        skills: &request.skills,
         worktree: &request.worktree,
     };
     serde_json::to_string(&fingerprint)
         .map_err(|error| SessionsError::rejected(format!("launchId fingerprint: {error}")))
+}
+
+/// Refuses a launch whose `field` list names one thing twice or names nothing.
+fn distinct_names(names: &Option<Vec<String>>, field: &str) -> Result<(), SessionsError> {
+    let Some(names) = names else {
+        return Ok(());
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for name in names {
+        if name.trim().is_empty() {
+            return Err(SessionsError::rejected(format!(
+                "{field} names must not be empty"
+            )));
+        }
+        if !seen.insert(name) {
+            return Err(SessionsError::rejected(format!(
+                "{field} {name} is listed twice"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The requested tools the Session declares none of: a name no tool source
+/// offers is a mistyped mount list, not a tool the Session runs without.
+/// `None` when the Session's tools cannot be read, which leaves the mount list
+/// as the Session reads it.
+fn unknown_tools(
+    session: &crate::agents::Session,
+    tools: Option<&[String]>,
+) -> Option<Vec<String>> {
+    let tools = tools?;
+    let registry = session
+        .session_service::<dim_agent_capabilities::tool_registry::ToolRegistry>()
+        .ok()?;
+    let declared: std::collections::BTreeSet<String> = registry
+        .definitions()
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect();
+    Some(
+        tools
+            .iter()
+            .filter(|name| !declared.contains(*name))
+            .cloned()
+            .collect(),
+    )
 }
 
 fn unix_millis() -> i64 {
@@ -249,7 +342,7 @@ fn unix_millis() -> i64 {
 }
 
 /// One Session named by its id: `exists` (§6.9) and `defaultBranchId`
-/// (§6.11).
+/// (§6.10).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRequest {
@@ -260,7 +353,7 @@ pub struct SessionRequest {
 pub struct ExistsReply {
     pub exists: bool,
 }
-/// The line the Session's conversation is on (§6.11).
+/// The line the Session's conversation is on (§6.10).
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DefaultBranchReply {
@@ -295,33 +388,6 @@ const HISTORY_PAGE_LIMIT: usize = 256;
 pub struct HistoryPage {
     pub through: u64,
     pub events: Vec<Arc<AgentEvent>>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct PendingRequest {
-    pub session_id: String,
-    pub branch_id: String,
-    /// The `inputId` an earlier write or lookup named.
-    pub input_id: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PendingReply {
-    pub pending: bool,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct WithdrawRequest {
-    pub session_id: String,
-    pub branch_id: String,
-    /// The `inputId` the caller received when it wrote the input.
-    pub input_id: String,
-    /// Copied into `input/withdraw` for clients to show.
-    #[serde(default)]
-    pub reason: Option<String>,
 }
 
 /// A Session service failure; generated exports throw this serde value.
@@ -436,37 +502,6 @@ impl From<AgentError> for SessionsError {
     }
 }
 
-/// Waits until `sequence` is published, so a read right after the reply sees
-/// it. A branch that closes or fails first leaves the write unconfirmed.
-async fn published(publication: &Publication, sequence: u64) -> Result<(), SessionsError> {
-    let _ = publication
-        .watch()
-        .wait_for(|&(published, closed)| published >= sequence || closed)
-        .await;
-    if publication.sequence() < sequence {
-        return Err(SessionsError::PublicationUnknown {
-            message: "committed, but publication was not confirmed; look it up after recovery"
-                .into(),
-        });
-    }
-    Ok(())
-}
-
-/// A failed wait for branch dispatch: apart from a closed
-/// Session, an unknown branch or a reloading capability, it is the branch's
-/// dispatch failure.
-fn settlement(error: AgentError) -> SessionsError {
-    match error {
-        AgentError::Closed(_)
-        | AgentError::UnknownBranch(_)
-        | AgentError::BranchEnded(_)
-        | AgentError::Reloading(_) => error.into(),
-        error => SessionsError::Failed {
-            message: error.to_string(),
-        },
-    }
-}
-
 impl AgentIndex {
     /// Ends a call with `reloading` when this index generation unloads; the
     /// `sessions` service and its callers stay (§8.3).
@@ -481,9 +516,93 @@ impl AgentIndex {
         }
     }
 
+    async fn launch_location(
+        &self,
+        agent: Option<&str>,
+        cwd: &str,
+    ) -> Result<(Arc<AgentHost>, String), SessionsError> {
+        let host = self.host(agent).ok_or_else(|| {
+            let id = agent.unwrap_or(self.default_agent_id());
+            match self.unavailable_agent(id) {
+                Some(reason) => SessionsError::Failed { message: reason },
+                None => SessionsError::AgentUnknown {
+                    message: format!("unknown agent: {id}"),
+                },
+            }
+        })?;
+        let cwd = session_cwd(cwd)
+            .await
+            .map_err(|error| SessionsError::rejected(error.message))?;
+        Ok((host, cwd))
+    }
+
+    async fn resolve_launch_model(
+        &self,
+        host: &AgentHost,
+        request: ModelSelectionRequest,
+        validating: bool,
+    ) -> Result<ModelSelection, SessionsError> {
+        let selection = self
+            .model_selection()
+            .ok_or_else(|| SessionsError::reloading("model selection"))?;
+        let typed_errors = validating || request.reasoning_effort.is_some();
+        let request = ModelSelectionRequest {
+            explicit: request.explicit.or_else(|| host.profile.model.clone()),
+            ..request
+        };
+        selection
+            .resolve(request, self.stopping.clone())
+            .await
+            .map_err(|error| match error {
+                ModelPortError::InvalidRequest { message }
+                | ModelPortError::ModelUnavailable { message }
+                    if typed_errors =>
+                {
+                    SessionsError::rejected(message)
+                }
+                ModelPortError::Cancelled { .. } | ModelPortError::OwnerClosed { .. }
+                    if typed_errors =>
+                {
+                    SessionsError::reloading("model selection")
+                }
+                error => SessionsError::Failed {
+                    message: format!("model resolution: {error}"),
+                },
+            })
+    }
+
+    async fn validate_launch_model(
+        &self,
+        request: LaunchModelRequest,
+    ) -> Result<(), SessionsError> {
+        self.until_unloaded(async {
+            if !self.selects_models {
+                return Err(SessionsError::rejected(
+                    "Launch model overrides require a model catalog",
+                ));
+            }
+            let (host, cwd) = self
+                .launch_location(request.agent.as_deref(), &request.cwd)
+                .await?;
+            self.resolve_launch_model(
+                &host,
+                ModelSelectionRequest {
+                    explicit: request.model,
+                    cwd: Some(cwd),
+                    reasoning_effort: request.reasoning_effort,
+                },
+                true,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Creates a non-interactive Session whose policy is the request capped
-    /// by the starter branch's current policy, or by the host's Session
-    /// defaults without a starter.
+    /// by the bound: the starter branch's current policy, or the host's
+    /// Session defaults without a starter. A request that names neither a
+    /// starter nor a policy is read-only.
     pub async fn launch(
         self: &Arc<Self>,
         request: LaunchRequest,
@@ -570,18 +689,11 @@ impl AgentIndex {
                 }) {
                     return Err(SessionsError::rejected("Tool names must not be empty"));
                 }
-                let host = self.host(request.agent.as_deref()).ok_or_else(|| {
-                    let id = request.agent.as_deref().unwrap_or(self.default_agent_id());
-                    match self.unavailable_agent(id) {
-                        Some(reason) => SessionsError::Failed { message: reason },
-                        None => SessionsError::AgentUnknown {
-                            message: format!("unknown agent: {id}"),
-                        },
-                    }
-                })?;
-                let cwd = session_cwd(&request.cwd)
-                    .await
-                    .map_err(|error| SessionsError::rejected(error.message))?;
+                distinct_names(&request.tools, "tool")?;
+                distinct_names(&request.skills, "Skill")?;
+                let (host, cwd) = self
+                    .launch_location(request.agent.as_deref(), &request.cwd)
+                    .await?;
                 let bound = match &request.starter {
                     Some(starter) => {
                         let lease = self.acquire(&starter.session_id).await?;
@@ -599,32 +711,41 @@ impl AgentIndex {
                     None => PermissionPolicy::default(),
                 };
                 let policy = requested.cap(&bound);
+                if let Some(name) = request
+                    .tools
+                    .iter()
+                    .flatten()
+                    .find(|name| policy.disallowed_tools.contains(name))
+                {
+                    return Err(SessionsError::rejected(format!(
+                        "tool {name} is disallowed by the Session's policy"
+                    )));
+                }
                 let mut config = super::session_config(&host.profile, &self.session_defaults);
                 config.cwd = cwd;
                 config.permission_policy = policy.clone();
                 config.interactive = false;
-                config.initial_title = request.title;
+                config.initial_title = request.title.clone();
+                if let Some(tools) = request.tools.clone() {
+                    config.tools = Some(tools);
+                }
+                config.skills = request.skills.clone();
                 if self.selects_models {
-                    let selection = self
-                        .model_selection()
-                        .ok_or_else(|| SessionsError::reloading("model selection"))?;
-                    config.model = selection
-                        .resolve(
-                            ModelSelectionRequest::at(
-                                request.model.or_else(|| host.profile.model.clone()),
-                                Some(std::path::Path::new(&config.cwd)),
-                            )
-                            .map_err(|error| {
-                                SessionsError::Failed {
-                                    message: format!("model resolution: {error}"),
-                                }
-                            })?,
-                            self.stopping.clone(),
+                    config.model = self
+                        .resolve_launch_model(
+                            &host,
+                            ModelSelectionRequest {
+                                explicit: request.model,
+                                cwd: Some(config.cwd.clone()),
+                                reasoning_effort: request.reasoning_effort,
+                            },
+                            false,
                         )
-                        .await
-                        .map_err(|error| SessionsError::Failed {
-                            message: format!("model resolution: {error}"),
-                        })?;
+                        .await?;
+                } else if request.reasoning_effort.is_some() {
+                    return Err(SessionsError::rejected(
+                        "Reasoning effort requires a model catalog",
+                    ));
                 } else if let Some(model) = request.model {
                     config.model = ModelSelection {
                         provider_id: model.provider_id,
@@ -669,6 +790,7 @@ impl AgentIndex {
                     reserved_at_ms: reserved_at.unwrap_or_default(),
                 });
         let index = self.clone();
+        let requested = request.tools.clone();
         let created = tokio::spawn(async move {
             let _flight = flight;
             let _activity = activity;
@@ -684,6 +806,10 @@ impl AgentIndex {
                 )
                 .await
             {
+                Ok(created) => index.admit_tools(created, requested).await,
+                Err(error) => Err(error),
+            };
+            let created = match created {
                 Ok(created) => created,
                 Err(error) => {
                     if let Some(launch_key) = &launch_key
@@ -729,6 +855,33 @@ impl AgentIndex {
             policy,
             worktree: worktree.as_ref().map(|created| created.reply()),
         })
+    }
+
+    /// Keeps a created Session only when every tool its caller named is one
+    /// the Session declares: a name no tool source offers is a mistyped mount
+    /// list, so the Session is discarded instead of running without it.
+    async fn admit_tools(
+        self: &Arc<Self>,
+        (session, worktree): (Session, Option<crate::worktrees::CreatedWorktree>),
+        requested: Option<Vec<String>>,
+    ) -> Result<(Session, Option<crate::worktrees::CreatedWorktree>), super::CreateSessionError>
+    {
+        let missing = unknown_tools(&session, requested.as_deref()).unwrap_or_default();
+        if missing.is_empty() {
+            return Ok((session, worktree));
+        }
+        let _ = self.delete(session.id()).await;
+        if let (Some(created), Some(managed)) = (
+            &worktree,
+            self.ctx
+                .get()
+                .and_then(|ctx| ctx.get::<crate::worktrees::ManagedWorktrees>()),
+        ) {
+            managed.discard(created, &self.stopping).await;
+        }
+        Err(super::CreateSessionError::Agent(AgentError::InvalidInput(
+            format!("unknown tool: {}", missing.join(", ")),
+        )))
     }
 
     async fn launch_from_key(
@@ -837,7 +990,7 @@ impl AgentIndex {
         .await
     }
 
-    /// The line the Session's conversation is on (§6.11): the tree's current
+    /// The line the Session's conversation is on (§6.10): the tree's current
     /// default, read from the tree owner and not from history. Like every
     /// method except `launch`, `delete` and `exists`, it acquires the Session,
     /// so an idle-unloaded one is restored for the answer.
@@ -914,76 +1067,6 @@ impl AgentIndex {
         })
         .await
     }
-
-    /// Answers whether `inputId` is still pending on the branch
-    /// (session-access §2): pending from its `input/message` until
-    /// `input/applied` followed by `input/consumed`, or `input/deleted`,
-    /// references it. Waits for dispatch through the published head captured
-    /// on entry, then reads the branch's InputQueue without reading history.
-    /// An id the branch does not hold is not pending.
-    pub async fn pending(&self, request: PendingRequest) -> Result<PendingReply, SessionsError> {
-        self.until_unloaded(async {
-            if request.input_id.is_empty() {
-                return Err(SessionsError::rejected("inputId must not be empty"));
-            }
-            let lease = self.acquire(&request.session_id).await?;
-            let line = self.line(&request.session_id, &request.branch_id)?;
-            let publication = line.publication();
-            let through = publication.sequence();
-            let mut dispatch = line.dispatch_watch();
-            let mut published = publication.watch();
-            tokio::select! {
-                result = async {
-                    dispatch.wait_for(|state| state.sequence >= through || state.failure.is_some())
-                        .await.map(|state| state.failure.clone())
-                } => {
-                    let failure = result
-                        .map_err(|_| AgentError::Closed(request.branch_id.clone()))?;
-                    if let Some(error) = failure {
-                        return Err(settlement(error));
-                    }
-                }
-                _ = published.wait_for(|&(_, closed)| closed) => {
-                    let error = dispatch.borrow().failure.clone()
-                        .or_else(|| publication.failure())
-                        .unwrap_or_else(|| AgentError::Closed(request.branch_id.clone()));
-                    return Err(settlement(error));
-                }
-            }
-            let pending = lease
-                .session
-                .service::<InputQueue>(&request.branch_id)?
-                .pending(&request.input_id);
-            Ok(PendingReply { pending })
-        })
-        .await
-    }
-
-    /// Withdraws an input the caller wrote, by its `inputId`, through the
-    /// branch's InputQueue, and returns InputQueue's decision. A deletion
-    /// replies once `input/deleted` is published.
-    pub async fn withdraw(&self, request: WithdrawRequest) -> Result<Withdrawal, SessionsError> {
-        self.until_unloaded(async {
-            let lease = self.acquire(&request.session_id).await?;
-            let publication = self
-                .line(&request.session_id, &request.branch_id)?
-                .publication();
-            let answer = lease
-                .session
-                .service::<InputQueue>(&request.branch_id)?
-                .withdraw(InputWithdrawData {
-                    input_id: request.input_id,
-                    reason: request.reason,
-                    steer: None,
-                })
-                .await?;
-            if let Withdrawal::Deleted { sequence } = answer.withdrawal {
-                published(&publication, sequence).await?;
-            }
-            Ok(answer.withdrawal)
-        })
-        .await
-    }
 }
 
 /// `sessions` by name for every language: each call decodes one request
@@ -993,8 +1076,8 @@ pub(crate) struct SessionsService(pub(crate) Ctx);
 impl HostDispatch for SessionsService {
     fn methods(&self) -> Option<serde_json::Value> {
         Some(json!({
-            "launch": "async", "exists": "async", "history": "async", "withdraw": "async",
-            "pending": "async", "delete": "async", "defaultBranchId": "async", "call": "async",
+            "launch": "async", "validateLaunchModel": "async", "exists": "async", "history": "async",
+            "delete": "async", "defaultBranchId": "async", "call": "async",
         }))
     }
     fn invoke(&self, method: &str, args: Value) -> Reply {
@@ -1148,24 +1231,30 @@ async fn call(
 ) -> Result<serde_json::Value, SessionsError> {
     match method {
         "launch" => reply(index.launch(request(args)?).await?),
+        "validateLaunchModel" => reply(index.validate_launch_model(request(args)?).await?),
         "exists" => reply(index.exists(request(args)?).await?),
         "defaultBranchId" => reply(index.default_branch_id(request(args)?).await?),
         "history" => reply(index.history(request(args)?).await?),
-        "pending" => reply(index.pending(request(args)?).await?),
-        "withdraw" => reply(match index.withdraw(request(args)?).await? {
-            Withdrawal::Deleted { sequence } => json!({"status": "deleted", "sequence": sequence}),
-            Withdrawal::NotHeld => json!({"status": "notHeld"}),
-        }),
         "delete" => {
             let SessionId { session_id } = request(args)?;
             index.delete(&session_id).await?;
             reply(json!({}))
         }
-        "call" => index
-            .call(request(args)?, row)
-            .await
-            .map_err(routed_error)
-            .map(call_reply),
+        "call" => {
+            let request: CallRequest = request(args)?;
+            // Only the operations this PR migrated to InputQueue race the
+            // index generation: an admitted `timelineContext.idle` wait and
+            // the other routed reads belong to the Session and must finish
+            // across an Agents reload.
+            let migrated = request.service == "inputQueue";
+            let operation = async { index.call(request, row).await.map_err(routed_error) };
+            let result = if migrated {
+                index.until_unloaded(operation).await
+            } else {
+                operation.await
+            };
+            result.map(call_reply)
+        }
         _ => Err(SessionsError::rejected(format!(
             "unknown sessions method {method}"
         ))),

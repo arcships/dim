@@ -192,6 +192,7 @@ impl From<RouteError> for crate::AgentError {
                 "BranchEnded" => crate::AgentError::BranchEnded(message),
                 "InputBlocked" => crate::AgentError::InputBlocked(message),
                 "PublicationUnknown" => crate::AgentError::PublicationUnknown(message),
+                "StorageBusy" => crate::AgentError::StorageBusy(message),
                 "Cancelled" => crate::AgentError::Cancelled(message),
                 "Reloading" => crate::AgentError::Reloading(message),
                 "AmbiguousSubmission" => crate::AgentError::AmbiguousSubmission(message),
@@ -314,6 +315,13 @@ const REGISTRATION_POINTS: [&str; 5] = [
 pub struct SessionScope {
     session: Weak<crate::assembly::SessionAssembly>,
     session_id: String,
+    instance: rutis::host::InstanceId,
+}
+
+impl Drop for SessionScope {
+    fn drop(&mut self) {
+        crate::scope::unregister_session_scope(self.instance);
+    }
 }
 
 /// How `line_id` resolves for `scope`'s Session, for a caller that names it:
@@ -341,10 +349,14 @@ pub fn line_selection(scope: &SessionScope, line_id: &str) -> LineSelection {
 
 impl SessionScope {
     /// The scope of the Session `session` is publishing.
-    pub(crate) fn new(session: &Arc<crate::assembly::SessionAssembly>) -> Self {
+    pub(crate) fn new(
+        session: &Arc<crate::assembly::SessionAssembly>,
+        instance: rutis::host::InstanceId,
+    ) -> Self {
         Self {
             session: Arc::downgrade(session),
             session_id: session.id.clone(),
+            instance,
         }
     }
 
@@ -785,6 +797,7 @@ fn agent_code(error: &AgentError) -> &'static str {
         AgentError::InputBlocked(_) => "InputBlocked",
         AgentError::BranchRefused { .. } => "BranchRefused",
         AgentError::Storage(_) => "Storage",
+        AgentError::StorageBusy(_) => "StorageBusy",
         AgentError::PublicationUnknown(_) => "PublicationUnknown",
         AgentError::Build(_) => "Build",
         AgentError::Cancelled(_) => "Cancelled",
