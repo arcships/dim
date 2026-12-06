@@ -1,5 +1,9 @@
 # Rust 会话存储格式
 
+## 在线导入的写入与可见性（#2454 提案）
+
+原生 daemon 的 `sqliteStorage` 持有目标 `.sqlite.lock`，SessionStore 在其上提交对象。未发布会话按 fork 的方式分块写不可达记录，释放并让出写连接，最终 `FULL` 事务同时发布会话身份、历史、上下文、文件归属及回执。存储所有者需核对直接按 ID 读取、回收、重试和普通删除的可见性。实施时若需新表/索引，须声明独立格式步并验证从当前版本升级。下面各已发布版本的 schema 不包含本提案。见[准备、发布和回收合同](../contracts/resource-owner-operations.md#unpublished-session-import-proposed)。
+
 ## #1835 v58：provider web search 的事件与字段
 
 v58 是格式决定 `(57, &[])`：不建表、不改列、不扫业务表、不迁移数据，启动时在既有的原生准入事务里只重写 `agent_store_format` 那一行。
