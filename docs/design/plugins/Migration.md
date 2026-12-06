@@ -175,11 +175,13 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 
 ### 任务受理、停止与中断
 
+本提案采用 [#2021 已定的 `processActivity.keep(work)` 契约](https://github.com/arcships/dim/issues/2021#issuecomment-7442146346)，在线实现依赖 App Server 提供该操作。Migration 自己持有并等待这次调用；`migration.start` 和 `migration.retry` 的 RPC 只等待受理结果。
+
 1. 每个目标用一处受理临界区串行比较配对和请求 ID。同一请求重放返回原任务（即使已结束）；同配对活动中新的点击也返回该 ID，记住其请求 ID；另一配对占用目标则返回忙。`retry` 指向仍在执行的同配对任务也只返回当前 ID。已终止后用户明确重试产生新 ID。请求 ID 绑定操作、配对和重试父项，复用于不同意图时报 `invalid_params`。
-2. 新任务须先取得 `processActivity.hold()`；返回空则不建任务。持目标受理锁与任务租约，原子持久化 ID、请求 ID、配对、`retryOf`、受理顺序、`running` 后才允许后台执行并回复。重复点击的请求别名也须在应答前持久化。拟定在线私有任务格式 2，读者显式支持格式 1，向旧命令投影原 `TaskState/TaskReport`。受理失败释放 hold 和租约。无状态且无结果的空目录按旧规则清理，损坏的非空账本报告错误。`list/notice` 由同一账本恢复，无需保存客户端连接 ID。
-3. 工作循环使用**每任务独有**的取消信号。返回聊天、丢失 socket、关闭最后一个窗口只结束观察；hold 持续到最后一次写入、清理和终态落盘。显式停止意图在回复前持久化，界面显示“正在停止”，停止接收下一对象；已交给所有者的事务完成或回滚，已发布对象保留，废弃暂存并写 `cancelled` 后释放 hold。任务结束与取消竞态以持久化终态为准。重试使用新的取消信号。
-4. **CLI 升级**沿用[空闲关闭合同](../../../crates/dim-app-server/README.md#process-activity)。升级只请求 `daemon.shutdown {ifIdle: true}`。Migration 的活动 hold 使 daemon 返回 `daemon_busy`，同一任务继续执行。若在短暂重试期间持续繁忙，升级以现有提示退出，用户可等任务结束后重试。
-5. **显式正常关闭 daemon**（不带 `ifIdle`）按下文提出的 App Server 协调点结算。Migration 在受理临界区停止接收新任务，活动任务停止取下一对象。已交给所有者的操作完成或回滚，Migration 清理并持久化 `interrupted`，然后 `processActivity.release(holdId)`。此前已持久化的用户停止意图结算为 `cancelled`，已结算的任务保留原终态。写盘失败时协调器报告关闭失败，重启从最后持久状态与回执恢复。卸载或重载 Migration 行时，行自身遵循同一停止受理与结算顺序。关闭开始后，传输层可在 `migration.status` 分派前返回 `-32603`（`Server is shutting down`），也可能先断线。两种情况下终端和 Web 均显示“等待重新连接”。重连后按原任务 ID 查询，等待型命令按持久化终态给出退出码。强制终止或掉电后，重启凭已消失的运行租约认定 `running` 为 `interrupted`，核对回执，要求用户再次确认旧版已关闭才开始新任务。
+2. 需要新建任务时，由 Migration 的后台任务调用 `processActivity.keep(work)`。若空闲关闭先暂停了接纳，`keep` 返回 `paused`，`work` 不执行，账本不会新增 `running` 记录；等待受理的 RPC 按上文的停止接单规则返回 `service_reloading`。获接纳后，`work` 在目标受理临界区复核请求和占用状态，取得任务租约，原子持久化任务 ID、请求 ID、配对、`retryOf`、受理顺序和 `running`，再解除受理锁，通知等待中的 RPC 返回 `{taskId}`。重复点击的请求别名也须在应答前持久化。受理写入失败时，释放已取得的租约，向等待方返回错误。拟定在线私有任务格式 2，读者显式支持格式 1，向旧命令投影原 `TaskState/TaskReport`。无状态且无结果的空目录按旧规则清理，损坏的非空账本报告错误。`list/notice` 由同一账本恢复，无需保存客户端连接 ID。
+3. 受理记录落盘后，同一个 `work` 继续执行迁移，使用**每任务独有**的取消信号。即使受理回复未送达，重放同一请求 ID 仍可找到该任务。返回聊天、丢失 socket、关闭最后一个窗口只结束观察。显式停止意图在回复前持久化，界面显示“正在停止”，任务停止取下一对象。已交给所有者的事务完成或回滚，保留已发布对象，清理暂存并写 `cancelled`。在最后一次写入、清理和终态落盘后，`work` 返回，由 `keep` 释放进程接纳。任务结束与取消竞态以持久化终态为准。重试使用新的取消信号。
+4. **CLI 升级**沿用[空闲关闭合同](../../../crates/dim-app-server/README.md#process-activity)。升级只请求 `daemon.shutdown {ifIdle: true}`。迁移的 `work` 仍在执行时，daemon 返回 `daemon_busy`，同一任务继续执行。若在短暂重试期间持续繁忙，升级以现有提示退出，用户可等任务结束后重试。
+5. **显式正常关闭 daemon**（不带 `ifIdle`）按下文提出的 App Server 协调点结算。Migration 在受理临界区停止接收新任务，活动任务停止取下一对象。已交给所有者的操作完成或回滚，Migration 在同一个 `work` 内清理并持久化 `interrupted`，再让回调返回。此前已持久化的用户停止意图结算为 `cancelled`，已结算的任务保留原终态。写盘失败时协调器报告关闭失败，重启从最后持久状态与回执恢复。卸载或重载 Migration 行时，行自身遵循同一停止受理与结算顺序。关闭开始后，传输层可在 `migration.status` 分派前返回 `-32603`（`Server is shutting down`），也可能先断线。两种情况下终端和 Web 均显示“等待重新连接”。重连后按原任务 ID 查询，等待型命令按持久化终态给出退出码。强制终止或掉电后，重启凭已消失的运行租约认定 `running` 为 `interrupted`，核对回执，要求用户再次确认旧版已关闭才开始新任务。
 
 ### 逐对象提交、发布与恢复
 
@@ -218,8 +220,8 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 - 在同一目标 home 中分别准备默认来源和自定义来源的任务。本机 socket 的 `list {}` 返回两者，Web 的 `list {}` 只返回前者；Web 按自定义任务 ID 查询状态、取报告、取消或重试均返回 `not_found`，任务保持原状。更改客户端声明的 `clientKind` 不扩大范围。
 - 对同一份静止的格式 1/2 账本比较 daemon 在线及停止时的 `list/show --json`，逐字段核对单 home 和分发行版结果。验证两种私有格式均输出 `format: 1`，覆盖自定义 `sourceHome`、非空 `current`、空值及 `retryOf` 的省略；另在活动任务翻页时推进进度，报告须保留第一页的任务头和对象视图。失去租约的 `running` 显示为 `interrupted`。对该任务执行 `cancel` 返回已有报告，仍有活动租约但无法连到所有者时报告错误。确认任务记录及取消意图无变化。用已确认关闭的旧来源执行 `inspect`，验证返回清单。daemon 停止时，四个命令均不启动 daemon 或打开目标库。
 - 从 Web 开始时在 CLI 持续流式回复、编辑草稿和新建聊天，反向也测；每次首次可见的旧 Session 可立即读完整历史、打开附件并续聊。双击、丢失受理回复、关闭两端再打开，均得到同一任务或结果；不同来源不能抢占目标。
-- 只有活动迁移 hold 阻止空闲关闭时，从 CLI 发起升级并让任务跨过升级的短暂重试窗口。验证收到 `daemon_busy`、升级以繁忙退出、daemon 继续服务，同一任务仍可查询并继续提交。
-- 在一个对象已交给所有者且尚未结算时发出显式 `daemon.shutdown`。验证停止接收新任务和下一对象，所有者完成或回滚该操作，清理与 `interrupted` 落盘先于释放 hold 及所有者停用，随后关闭成功。分别覆盖详情轮询先收到关停错误和连接先断开的情形，CLI/Web 显示等待重连；重启按同一 ID 查到终态，已提交的对象和回执仍可查。
+- 分别经 CLI 和 Web 受理新任务，收到 ID 后断开客户端。仅有该迁移活动时，从另一 CLI 发起升级，让任务跨过升级的短暂重试窗口：`ifIdle` 返回 `daemon_busy`，升级以繁忙退出，重连后按原 ID 查到同一任务继续提交。再让空闲关闭先暂停接纳，并使 `start` 或 `retry` 到达 `keep`，验证 `keep` 返回 `paused`，回调未执行，账本未新增 `running` 记录，没有对象写入。
+- 在一个对象已交给所有者且尚未结算时发出显式 `daemon.shutdown`。验证停止接收新任务和下一对象，所有者完成或回滚该操作，清理与 `interrupted` 落盘先于 `work` 返回，随后才停用业务所有者并完成关闭。分别覆盖详情轮询先收到关停错误和连接先断开的情形，CLI/Web 显示等待重连；重启按同一 ID 查到终态，已提交的对象和回执仍可查。
 - 覆盖用户取消后重试、硬杀后重试。注入失败点覆盖快照复制、附件暂存、最后发布前、发布成功而进度未落盘、文件替换前后。中断前不可见的 Session 始终不可见，已发布只出现一份，普通删除后重试仍显示已删除，活动暂存不被 sweep 回收。
 - 扫描与提交之间更改 Provider 默认模型、清除设置、删除 job、切换账号或退出。核对实际业务读回、覆盖字段及通知顺序；损坏或模糊意图必须保留目标并给出逐项原因。源数据库、WAL、JSON、附件内容和目录项在前后相同，不产生源 SHM。
 - 对比同一机器、相同前台写入负载的空闲基线和迁移：逐步放大数据库、已提交 WAL 与附件总量至两组相差 4 倍，另加一个远大于单个写块的会话。数据库/WAL/文件用固定大小缓冲复制，流式转换、落盘和分页，沿用来源 JSON 8 MiB、单个复制 blob/档案 16 MiB、单条转换记录 8 MiB 的上限；记录块大小、峰值 RSS、前台输入至持久化确认的 p95/max、最长回复停顿。建议每 100 ms 注入一次可计时的前台写，至少 200 次并覆盖最终发布；p95 较基线增加不超过 200 ms、任一写入额外延迟小于 1 s、无 busy 超时。放大总量时迁移新增峰值 RSS 相差不超过 64 MiB（同一最大单条记录）。预算超出则调整块与调度、重测，不靠放宽 SQLite busy timeout 通过。
@@ -232,7 +234,7 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 
 **App Server 调用来源。** 同名的 `migration.list {}` 在本机 socket 和 Web 上具有不同范围，现有 `connectionId` 只标识连接。提议由 App Server 按[管理方法合同](../appserver/management-methods.md#dispatch-and-lifecycle)传递连接已经认证的入口，再由 Migration 应用配对权限。该要求限于调用元数据，不改变 Timeline、调用中断或行重载语义。
 
-**App Server 正常关闭协调点（[#2454](https://github.com/arcships/dim/issues/2454)，待机制所有者确认）。** 活动 hold 可否决空闲关闭。现有 `coordinate` 在树卸载前已使 Provider 停止接单，再结算 Agent 工作和排空 RPC，行卸载时才开始结算会太晚。提议在已受理的关闭请求完成移交、协调器确认走正常关闭之后，由 App Server 协调器通知并等待已装载的进程任务所有者结算，早于 Provider 停止接单、Agent 结算、RPC 排空及树卸载。Migration 拥有任务终态与 hold，业务所有者在此阶段保持可用并结算各自的写入，协调器拥有后续拆卸和关闭回复，结算错误计入关闭结果。接入方式由 App Server 所有者定稿。该阶段限于进程正常关闭，Timeline 沿用现有序号与批次语义，分支中断和行级重载仍由各自的所有者结算。
+**App Server 正常关闭协调点（[#2454](https://github.com/arcships/dim/issues/2454)，待机制所有者确认）。** 执行中的迁移任务使空闲关闭返回 `daemon_busy`。现有 `coordinate` 在树卸载前已使 Provider 停止接单，再结算 Agent 工作和排空 RPC，行卸载时才开始结算会太晚。提议在已受理的关闭请求完成移交、协调器确认走正常关闭之后，由 App Server 协调器通知并等待已装载的进程任务所有者结算，早于 Provider 停止接单、Agent 结算、RPC 排空及树卸载。Migration 在自己的 `keep(work)` 调用内结算任务终态，业务所有者在此阶段保持可用并结算各自的写入。协调器等待结算结果，再负责后续拆卸和关闭回复；结算错误计入关闭结果。接入方式由 App Server 所有者定稿。该阶段限于进程正常关闭，Timeline 沿用现有序号与批次语义，分支中断和行级重载仍由各自的所有者结算。
 
 Provider 的普通离线可选择性合同由 [#560](https://github.com/arcships/dim/issues/560) 跟踪：
 
