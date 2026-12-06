@@ -219,7 +219,7 @@ sequenceDiagram
 
 **补写一条从未提交补偿的删除。** 重载可能发现最新的已发布 `goal:state` 块命名了折叠已不再持有的变更：该变更的触发器的删除已提交，而进程在补偿记录提交之前停止。折叠丢弃被删除的触发器及随它的记录，于是分支重新计算出的状态是变更之前的状态，而模型与客户端仍读到已撤回的那一个。因此，重建结束时，Goal 把拥有该 keyed 块的陈述——最新已提交、未被删除且带有该 key 的输入；`retire` 块表示该 key 已退役（keyed-blocks §2.3）——与折叠为其当前状态算出的陈述相比较，比较 objective、state、judge 和 retire，并按记录写入者所用的同一规范化读取。来自更早版本、无法作为记录读取的块，以及折叠持有目标却没有任何块，都算作不同。当两者不同时，重建写一条陈述折叠状态的记录，在 `after` 中命名重建的截止序号，并经过每条记录都要经过的同一高水位与去重守卫；该记录是拥有型工作，等到分支发布后才执行，因为树只在分支的构建返回后才解析该分支。补写命名的是截止序号，而不是某个决策已作答的事实，因此它绝不会替代续跑或结论。补写还会让位于任何记录：它在写入路径与折叠中都不抬高任何顺序标记，因此加载之后做出的决策仍在截止序号以下的序号陈述自己的状态；它只在本次世代做出的每条 Goal 写入都已折叠之后才从折叠组合；并且只有当没有 Goal 记录提交在重建截止序号之上时才写入，因为这样的记录是从重建后的折叠组合的，已经替换了已发布块。该记录提交后，已发布陈述与折叠一致，于是下一次加载什么也不写，发现两者一致的加载也什么也不写。在线删除路径保留它自己的补偿；补写是补偿从未提交时分支所欠的那一条。
 
-**变更要等重建完成。** `session.goal.*` 调用或 `goal_update` 到达分支 Owner，而 Owner 在其部分 apply 开始时、重建运行之前就进入变更表。调用只在重建返回、且它持有的事实都已折叠之后才组合；对于构建尚未完成的分支，还要等到树拥有该分支，因此与记录一同提交的触发器陈述的是施加于完整折叠的变更，而不是施加于尚未读取的折叠。在部分注册之前到达的调用仍像以前一样回答 `Reloading`。
+**重载窗口内的 goal 调用。** 分支部分的重建在它下一次 apply 内完成；`goalLine` 在该部件的 apply 返回、部件 Active 之前不对外提供。新建或恢复的分支在重建完成、发布之前，goal 调用看到的是“分支不在”。已发布分支在部件重载期间，`session.goal.*` 与 `goal_update` 答 `service_reloading`（工具文本 `Goal is reloading`），重载完成后照常读写。重建未完成时不组合任何记录；记录与触发器同批提交，且只从完整折叠生成。
 
 ### 4.3 其他关键行
 
@@ -334,7 +334,7 @@ ToolRegistry 即提供它（[Session 边界 A.5](../contracts/session-boundary.m
 | 结果 | `ToolResult.content`：`goal_update recorded: completed.` 或 `goal_update recorded: blocked.` 结果只确认写入；按折叠规则，该块成为当前状态（A15），[Pursuit](Pursuit.md) 的评审裁判下干活模型的 `completed` 除外，它是请求（A16）。错误只有参数错误 |
 | 风险类别 | `session`（只写分支输入）（A9） |
 | 提供范围 | 安装了 Goal 的装配中的每个 Session，所有角色（A9） |
-| 处理器 | 校验参数，经 `timelineContext.inputs` 在调用方分支（`ToolCall.branchId`）上把该变更的记录与触发器作为一个原子批次提交，等待提交后返回。它不读折叠结果。在追加之前取消则不写任何内容；一旦追加，写入保持有效 |
+| 处理器 | 校验参数，经 `timelineContext.inputs` 在调用方分支（`ToolCall.branchId`）上把该变更的记录与触发器作为一个原子批次提交，等待提交后返回；分支 owner 在写入前按同一文本约束再校验一次。它不读折叠结果。在追加之前取消则不写任何内容；一旦追加，写入保持有效 |
 
 ### A.2 Session 方法
 
@@ -348,7 +348,7 @@ ToolRegistry 即提供它（[Session 边界 A.5](../contracts/session-boundary.m
 | `session.goal.resume` | `{sessionId, branchId?}` | `{sequence}` | `resume`，Queue（A12） |
 | `session.goal.clear` | `{sessionId, branchId?}` | `{sequence}` | `clear`（退役 key），Append |
 
-`branchId` 默认为 `main`（A13）。回复中的 `sequence` 是变更触发器的序号，它在同一原子批次中紧跟在记录之后提交；客户端在分支事件的该序号处看到它的效果。写入类方法只校验自己的参数；变更起什么作用由 §2 的折叠规则决定（每个块成为其 key 的当前值），从不由方法决定。Rpc 从参数中读取 `sessionId` 并授权，经 `index.acquire` 解析 Session（若已卸载则恢复），再携带原始参数发送调用；处理器经 `timelineContext.inputs` 按 id 把该批次写入指定分支。
+`branchId` 默认为 `main`（A13）。回复中的 `sequence` 是变更触发器的序号，它在同一原子批次中紧跟在记录之后提交；客户端在分支事件的该序号处看到它的效果。写入类方法只校验自己的参数；分支 owner 在写入前按同一文本约束校验命令（非空、长度），所以共享路由的调用方也不依赖入口先校验。变更起什么作用由 §2 的折叠规则决定（每个块成为其 key 的当前值），从不由方法决定。Rpc 从参数中读取 `sessionId` 并授权，经 `index.acquire` 解析 Session（若已卸载则恢复），再携带原始参数发送调用；处理器经 `timelineContext.inputs` 按 id 把该批次写入指定分支。
 
 ### A.3 读取目标
 
@@ -543,7 +543,7 @@ Goal 消费 `branch/start`、`session/forked`、`branch/create`、`branch/create
 | `invalid_params`（`-32602`） | 缺少 `sessionId`（Rpc）；目标文本或 summary 为空或超长（A10），分支 id 格式错误 |
 | `session_closed` | Session 或分支正在关闭或已不存在 |
 | `session_invalid_input` | 未知的 `branchId`（运行时的未知分支错误经 `RpcError` 映射） |
-| `service_reloading` | Session 正在重载，或 Goal 的 Session 部分正在启动或处于新旧两代之间；调用未被接纳，什么都没写 |
+| `service_reloading` | Session 正在重载，或 Goal 的 Session 部分或分支部分正在启动或处于新旧两代之间；调用未被接纳，什么都没写 |
 | `service_unavailable` | Goal 的 Session 部分已失败或在修复前无法运行；调用未被接纳，什么都没写 |
 | `operation_interrupted` | 已接纳的调用期间 Goal 的 Session 部分或 Rpc 卸载（`interruption: report`）；写入可能已提交，可在分支事件中看到 |
 | `unknown_method` | 装配未安装 Goal（未记录 `session.goal`），或方法未声明 |
