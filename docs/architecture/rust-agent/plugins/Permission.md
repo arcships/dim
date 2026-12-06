@@ -48,6 +48,29 @@ process/network/unclassified risks, `workspace-write` allows workspace writes an
 asking for the rest, and `full-access` runs every call without asking. Tool lists refine that,
 one name at a time; they never lift an explicit deny, a file check or process isolation.
 
+A rule matches the call's exact tool name, or the legacy minted spelling derived from the MCP identity of the
+tool's registration, while one handler owns that identity: when the registration carries MCP identity metadata,
+the former opaque spelling is derived from that identity, so a rule written before the readable minting governs
+the same tool. Derivation reads the registration, never the name's shape: a lookalike that merely shares the
+digest answers only to its own rules. A saved grant in the former opaque spelling acts only on the handler the
+branch first observed with that `(mcpServerId, mcpOriginalToolName)` identity: each branch keeps its own record,
+written once from its first observation and restored at opening from the branch's own persisted configurations
+before the live sources count. A configuration written before the readable minting carries the source keys of
+that same event in `tool_sources`, so an old opaque declaration resolves to the holder and to the readable name
+it mints now; a declaration whose sources are unclear leaves the identity undetermined. While the current
+declarations hold the identity uniquely and it is that recorded holder, the
+grant selects it. Two handlers present at that first observation leave the identity undetermined and it never
+grants again; when the one that remains is not the recorded holder, the grant stays inactive rather than moving
+to it. Opening or restoring a sibling branch in either order cannot change another branch's record: each
+branch's decision follows its own history and its own first observation. An explicit deny keeps the literal
+spelling in every case: where a stored rule's origin is ambiguous,
+the compatibility path keeps an existing deny effective, in an ordinary Session and in a child Session that kept
+the rule verbatim. The two directions read the shape differently. A grant written in the former
+opaque shape never matches by name, so a contribution that merely occupies that spelling is granted only by its
+own rules or falls back to the preset. In a composition without a branch tool binding, or for a name nothing
+registered,
+only the exact spelling matches.
+
 The type ignores keys it does not name. Policies written while ADR 017's `fileAccess` and
 `toolApproval` existed still load, with those keys dropped: nothing compares or migrates them, and
 a record that ran under a stricter override admits by its preset. Session configuration and
@@ -69,6 +92,17 @@ App Server facts part decides a write by the workspace alone and keeps a read's
 file-scope fallback, and one without HostPlatform keeps the fallback for relative
 targets. Neither is an injected dependency, so their absence does not gate the
 part.
+
+For an unpinned call (`Permission::check`, `decide`, `Approval::admit`), `S:ToolRegistry` is looked up when
+the call is decided: it classifies the call's name by the ownership of its MCP identity among the current
+declared tools (above), so one handler derives the legacy minted spelling a rule may carry while two or more
+share the identity and derive no grant. Without it the exact spelling alone matches, as it does for a name
+nothing registered; a grant in the former opaque shape never matches by name, with or without a registry, while
+a deny still matches the literal name.
+The admission of a call the executor has pinned a contribution for takes the classification from the
+declarations its request bound instead — the tools it declared and the source sets it pinned that the registry
+still offers — and the initial decision, a pending approval's re-checks and the retries all use it without
+consulting the registry again.
 
 ### Tool advice
 
