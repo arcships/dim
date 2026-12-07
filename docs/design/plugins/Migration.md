@@ -173,7 +173,7 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 
 对调用者有权操作的配对或历史任务，`migration.start` 和 `migration.retry` 在取得任务租约、登记请求或调用任何写入所有者之前检查 SessionStore。使用 PostgreSQL 时返回 `unsupported_session_store` 和可显示的原因。拒绝没有任务 ID、账本、回执或逐项成功报告，也不转入只导配置的任务。`list`、`status` 和 `report` 仍按原可见范围读取已有报告。
 
-错误按 `{code,message}` 传递。缺确认 `source_not_stopped`，来源缺失/不安全 `invalid_source`，当前入口不可见的配对或任务 `not_found`，其他配对写入中 `target_busy`，所有者停止接单时 `service_reloading`（已进入 daemon 关闭流程的 RPC 见下文），参数或游标无效 `invalid_params`，运行中报告视图已释放 `cursor_expired`。`target_busy` 仅在调用方有权看见占用者时带其任务 ID。重连先取 `notice/status`，传输超时不撤销受理；业务冲突和暂缓是逐项结果。账本损坏或目标存储不可用是任务级失败，给出可核对的固定原因。
+错误按 `{code,message}` 传递。目标 Session 后端不支持在线迁移时，开始或重试返回 `unsupported_session_store`。缺确认 `source_not_stopped`，来源缺失/不安全 `invalid_source`，当前入口不可见的配对或任务 `not_found`，其他配对写入中 `target_busy`，所有者停止接单时 `service_reloading`（已进入 daemon 关闭流程的 RPC 见下文），参数或游标无效 `invalid_params`，运行中报告视图已释放 `cursor_expired`。`target_busy` 仅在调用方有权看见占用者时带其任务 ID。重连先取 `notice/status`，传输超时不撤销受理；业务冲突和暂缓是逐项结果。账本损坏或目标存储不可用是任务级失败，给出可核对的固定原因。
 
 ### 任务受理、停止与中断
 
