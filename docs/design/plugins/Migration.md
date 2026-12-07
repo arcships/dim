@@ -131,7 +131,7 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 
 ### 装配与来源
 
-原生产品宿主用已有 `AgentBuilder::optional_plugin` 在构造 daemon 时装入 Migration。行的 `apply` 注册 `managementMethods` 的 `migration` 命名空间及清理，`processActivity.activated()` 后才接单。无原生库的 profile 不提供此功能。Migration 使用 `fileStorage` 的 `fsHost` 数据面读取受限来源与私有账本，通过 `store`、`sessionFiles` 与下述配置所有者提交。可选业务所有者缺席时该类对象暂缓，其他对象继续；聊天和 Session 装配不依赖 Migration。产品装配持有 crate 依赖，App Server 不反向依赖 `dim-migration`。
+原生产品宿主用已有 `AgentBuilder::optional_plugin` 在构造 daemon 时装入 Migration。行的 `apply` 注册 `managementMethods` 的 `migration` 命名空间及清理，`processActivity.activated()` 后才接单。无原生库的 profile 不提供此功能。宿主按 daemon 实际选用的 SessionStore 后端判定在线写入是否可用。选用 PostgreSQL 时，即使本地仍有 SQLite 配置库，首版也拒绝整个在线迁移任务；已有账本的读取仍按入口范围开放。以下逐对象暂缓规则只适用于已受理的 SQLite 目标。Migration 使用 `fileStorage` 的 `fsHost` 数据面读取受限来源与私有账本，通过 `store`、`sessionFiles` 与下述配置所有者提交。可选业务所有者缺席时该类对象暂缓，其他对象继续；聊天和 Session 装配不依赖 Migration。产品装配持有 crate 依赖，App Server 不反向依赖 `dim-migration`。
 
 宿主按构建渠道和**所连接的目标 home** 解析配对，CLI 和本机 Web 首页都使用该配对。`pairId` 是稳定、不含路径的标识，由目标和来源的规范根及数据库名确定；库内容更新沿用此配对。只探测已知文件是否存在，不打开 SQLite、不扫描正文，首页可先显示。总数由确认后的快照后台统计。已有账本即使来源移走也可查看。解析显式路径时先做现有根、布局、重叠与符号链接检查，默认目标包含 `v2` 子目录是受支持的布局。所有路径由宿主提供显示值。
 
@@ -154,7 +154,7 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 
 | 方法 | 请求 → 返回及语义 |
 | --- | --- |
-| `migration.notice` | `{}` → `{pairs:[{pairId,sourceLabel,targetLabel,sourcePresent,disposition,latestTaskId?}]}`；`disposition` 为 `offer/later/task`，分别表示首次提醒、已选稍后或已有任务。无来源且无记录返回空列表。首页和重连接口只取摘要 |
+| `migration.notice` | `{}` → `{pairs:[{pairId,sourceLabel,targetLabel,sourcePresent,disposition,latestTaskId?}],unavailableReason?}`；PostgreSQL 目标返回 `unavailableReason: "postgres_session_store"`，`pairs` 只含可读的历史任务配对（`disposition: "task"`），没有历史任务时为空；首屏显示原因。SQLite 目标省略此字段。`disposition` 为 `offer/later/task`，分别表示首次提醒、已选稍后或已有任务。无来源且无记录返回空列表。首页和重连接口只取摘要 |
 | `migration.defer` | `{pairId}` → 更新后的同一配对摘要；重复调用幂等，有任务时保留任务优先级 |
 | `migration.start` | `{source,sourceStopped:true,requestId}` → `{taskId}`；受理持久化后立即返回 |
 | `migration.retry` | `{taskId,sourceStopped:true,requestId,source?}` → `{taskId}`；从终态新建并记录 `retryOf`。默认用旧来源；本机命令保留显式来源覆盖，重作配对、快照和对象核对 |
@@ -170,6 +170,8 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 在线 `show/cancel` 和等待 `run/retry` 的命令均以报告第一页的任务头和同一视图的全部对象组成 `TaskReport`，保留单 home 或分发行版 JSON。第一页同时固定任务头和已落盘结果，运行中仍可翻页；游标过期返回 `cursor_expired`，CLI 丢弃旧页从头读取。活动报告视图有生存期，连接关闭或消费完即释放；旧格式单项很多时以有界临时文件归并生成只读页，聊天页不建立索引。
 
 首次探测和提醒不插入管道、脚本、JSON 或显式命令输出。旧 daemon 缺少在线方法时提示使用支持此合同的 daemon，保留目标和旧客户端。
+
+对调用者有权操作的配对或历史任务，`migration.start` 和 `migration.retry` 在取得任务租约、登记请求或调用任何写入所有者之前检查 SessionStore。使用 PostgreSQL 时返回 `unsupported_session_store` 和可显示的原因。拒绝没有任务 ID、账本、回执或逐项成功报告，也不转入只导配置的任务。`list`、`status` 和 `report` 仍按原可见范围读取已有报告。
 
 错误按 `{code,message}` 传递。缺确认 `source_not_stopped`，来源缺失/不安全 `invalid_source`，当前入口不可见的配对或任务 `not_found`，其他配对写入中 `target_busy`，所有者停止接单时 `service_reloading`（已进入 daemon 关闭流程的 RPC 见下文），参数或游标无效 `invalid_params`，运行中报告视图已释放 `cursor_expired`。`target_busy` 仅在调用方有权看见占用者时带其任务 ID。重连先取 `notice/status`，传输超时不撤销受理；业务冲突和暂缓是逐项结果。账本损坏或目标存储不可用是任务级失败，给出可核对的固定原因。
 
@@ -217,6 +219,7 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 用一次性 v2 来源和隔离目标验证。以下是后续实现的通过条件，数值是待评审预算：
 
 - 在隔离 fixture 同时放置 CN 和 Global 旧库，分别从 CLI 和本机 Web 首次打开非 Alpha CN、非 Alpha Global、Alpha 目标，核对提醒中的来源和目标与上表一致。在一端选稍后，另一端可从迁移页重开，同一来源的另一目标仍可首次提醒。显式隔离 home 只显示自身来源；只有其他 home 有旧库时直接进入工作区。另测全新安装、已有格式 1 手工账本和再次进入，脚本字节结构和退出码与现行命令对照。
+- 在本地 SQLite 保存配置、SessionStore 实际使用 PostgreSQL 的一次性目标中，预置旧来源和一份历史报告。分别从 CLI 和本机 Web 核对首页说明不可用原因，且开始和重试入口不可用；直接调用已授权配对的 `start` 和历史任务的 `retry` 均在受理前被拒绝。比较调用前后的任务账本、两库会话、账号、配置和计划，确认没有写入、没有新增回执或成功项，两端仍能读取原报告。
 - 在同一目标 home 中分别准备默认来源和自定义来源的任务。本机 socket 的 `list {}` 返回两者，Web 的 `list {}` 只返回前者；Web 按自定义任务 ID 查询状态、取报告、取消或重试均返回 `not_found`，任务保持原状。更改客户端声明的 `clientKind` 不扩大范围。
 - 对同一份静止的格式 1/2 账本比较 daemon 在线及停止时的 `list/show --json`，逐字段核对单 home 和分发行版结果。验证两种私有格式均输出 `format: 1`，覆盖自定义 `sourceHome`、非空 `current`、空值及 `retryOf` 的省略；另在活动任务翻页时推进进度，报告须保留第一页的任务头和对象视图。失去租约的 `running` 显示为 `interrupted`。对该任务执行 `cancel` 返回已有报告，仍有活动租约但无法连到所有者时报告错误。确认任务记录及取消意图无变化。用已确认关闭的旧来源执行 `inspect`，验证返回清单。daemon 停止时，四个命令均不启动 daemon 或打开目标库。
 - 从 Web 开始时在 CLI 持续流式回复、编辑草稿和新建聊天，反向也测；每次首次可见的旧 Session 可立即读完整历史、打开附件并续聊。双击、丢失受理回复、关闭两端再打开，均得到同一任务或结果；不同来源不能抢占目标。
