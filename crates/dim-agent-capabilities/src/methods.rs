@@ -225,6 +225,7 @@ impl RpcError {
                 return Self::session_read_failed();
             }
             AgentError::InvalidInput(_) => "InvalidInput",
+            AgentError::InUse(_) => "InvalidInput",
             AgentError::UnknownBranch(_) => "UnknownBranch",
             AgentError::Closed(_) => "Closed",
             AgentError::Build(_) => "Build",
@@ -335,6 +336,8 @@ pub trait CallerConnection: Send + Sync + 'static {
     fn features(&self) -> &[String] {
         &[]
     }
+    /// Whether [`Self::closed`] has resolved: the same signal, read now.
+    fn is_closed(&self) -> bool;
     /// Writes the notification to this connection only, in order with
     /// replies and other notices.
     fn notify(
@@ -402,6 +405,11 @@ impl Caller {
             return Err(NotifyError::Undeclared);
         }
         self.0.connection.notify(method, params)
+    }
+    /// Whether the calling connection has closed or the calling load has
+    /// unloaded; the state [`Self::closed`] resolves to.
+    pub fn is_closed(&self) -> bool {
+        self.0.connection.is_closed()
     }
     /// Resolves once the caller's connection closes or the calling load
     /// unloads (methods contract A.2, `closed`).
@@ -1354,6 +1362,9 @@ mod tests {
         }
         fn closed(&self) -> BoxFuture<'static, ()> {
             Box::pin(std::future::pending())
+        }
+        fn is_closed(&self) -> bool {
+            false
         }
     }
     fn channel(
