@@ -17,13 +17,13 @@ Migration 将旧版 CLI／Desktop 数据转换成原生格式。**在线合同�
 - `list`、`show`、`cancel` 读取任务或请求停止，不依赖常驻插件或业务守护进程。
 - 结果区分导入、已导入、已删除、冲突、暂缓、不支持和失败；列出被保留的未映射字段。进度和报告不包含凭据或会话正文。
 
-旧版 CLI 和 Desktop 须由用户退出，并在整个任务期间保持关闭，数据库快照之外还要读取 JSON、附件与产物。Migration 不向旧进程发信号。现行 `run/retry` 还会请求新版 daemon 退出、自己取得目标库排他锁。在线合同下，新版始终可以聊天：原生 `sqliteStorage` 从启动到关闭持有 `.sqlite.lock`，管理所有目标库连接、事务和关闭。Migration 不调用 `Native::open`、不另开目标 SQLite 连接，也不在服务不可用时回落到离线写入。
+旧版 CLI 和 Desktop 须由用户退出，并在整个任务期间保持关闭，数据库快照之外还要读取 JSON、附件与产物。Migration 不向旧进程发信号。现行 `run/retry` 还会请求新版 daemon 退出、自己取得目标库排他锁。本提案描述使用 SQLite Session 存储的在线导入。新版可继续聊天，`sqliteStorage` 从启动到关闭持有 `.sqlite.lock` 并管理目标 SQLite 事务。使用[PostgreSQL Session 存储](../appserver/postgres-session-storage.md)时，会话发布属于 PostgreSQL 后端，其在线导入操作仍待该后端所有者定义。Migration 不调用 `Native::open`、不另开目标 SQLite 连接，也不在服务不可用时回落到离线写入。
 
 ## 来源边界
 
 来源限定旧仓库 `389f80731effbcd7694541eda934fd5dc2f39c9f` 的 CLI／Desktop 数据。源码路径不是数据 home。主要依据是旧仓库的 `packages/agent/src/types/storage.ts`、SQLite 存储、OAuth store、Provider 及内置插件持久化实现。
 
-插件复制源数据库及已提交 WAL 到私有快照，只通过 SQLite 打开快照，不创建源 SHM 或改写来源。现行 `copy_snapshot` 把整个文件读入内存。在线路径须用固定缓冲分块读取、写入并校验长度与 EOF，检查来源文件身份、大小和修改时间在整组复制前后一致，有变动则丢弃整组快照并要求重新确认。私有目录完成后才打开快照，取消或崩溃遗留由下次取得快照租约的所有者清理。JSON、附件、产物从授权来源根读取，拒绝符号链接和越界路径。快照在操作结算时删除。开发验证只使用一次性旧库与隔离目标。
+插件复制源数据库及已提交 WAL 到私有快照，只通过 SQLite 打开快照，不创建源 SHM 或改写来源。现行 `copy_snapshot` 先读取文件大小，再按 `PAGE_LIMIT` 分块读写。在线路径还须核对实际复制总量与 EOF，并在整组复制前后比较来源文件的身份、大小和修改时间。有变动则丢弃整组快照并要求重新确认。私有目录完成后才打开快照，取消或崩溃遗留由下次取得快照租约的所有者清理。JSON、附件、产物从授权来源根读取，拒绝符号链接和越界路径。快照在操作结算时删除。开发验证只使用一次性旧库与隔离目标。
 
 ## 数据映射
 
@@ -187,7 +187,7 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 
 | 目标所有者 | Migration 交付的内容与发布点 |
 | --- | --- |
-| `store` / `sessionFiles`（SessionStore），后端 `sqliteStorage` | 转换后的原生批次、有效上下文、归属与附件。按未发布的唯一目标 ID 分块写不可达内容；最后一个耐久事务同时使目录、全部历史、续聊上下文、文件归属和回执生效。提交后使用普通目录通知；第一次列出即可完整打开或 fork。未完成的 Session 不可按猜测的 ID 访问。文件准入和暂存的完整数据面见[所有者操作](../contracts/resource-owner-operations.md#unpublished-session-import-proposed) |
+| `store` / `sessionFiles`（SessionStore），后端 `sqliteStorage` | Migration 把旧格式解析为规范化 transcript，复用 [SessionImport](SessionImport.md) 的 `dim-import` 转换生成原生批次和续聊上下文。Migration 连同归属与附件一起交给下述拟议的 SessionStore 发布操作。按未发布的唯一目标 ID 分块写不可达内容；最后一个耐久事务同时使目录、全部历史、续聊上下文、文件归属和回执生效。提交后使用普通目录通知；第一次列出即可完整打开或 fork。未完成的 Session 不可按猜测的 ID 访问。文件准入和暂存的完整数据面见[所有者操作](../contracts/resource-owner-operations.md#unpublished-session-import-proposed) |
 | Settings / Provider / Scheduler | 转换后的候选字段或 job 与既有来源身份、摘要交给业务所有者。它按本身验证、权限和原始存储值选择可补项，使用版本条件把新值、覆盖字段和回执同批写入，再以正常途径更新缓存与通知；无成功写入不发通知。绑定 Session 缺失时调度暂缓，不补发历史执行。见[配置对象操作](../contracts/resource-owner-operations.md#conditional-configuration-import-proposed) |
 | 账号、MCP 授权与文件型偏好 | 由各自的写入所有者使用同一文件锁、修订与原子替换；进程内快照跟随普通账号或配置更新。新登录、刷新、退出及显式清除均优先。跨存储恢复只使用可证实的提交证据；见[文件与账号操作](../contracts/resource-owner-operations.md#file-backed-writes-proposed) |
 
