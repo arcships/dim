@@ -232,6 +232,8 @@ Elapsed 02:14     Ctrl+C: stop after accepted writes settle
 
 [#2454](https://github.com/arcships/dim/issues/2454) 请求下列所有者操作，均为提案。`reserveFile` 需要已发布的 Session，`createOwnedSession` 会提前公开目录，单次长事务阻塞前台写；SessionStore/SQLite 需提供按 ID 准备、分块和一次发布的操作，自己验证可见性、扫除及重启边界。`settings.update`、Provider 编辑、调度保存或普通文件替换后另写回执会留下可重放窗口；各配置所有者需提供校验、条件提交和同批去重，文件跨存储时由文件所有者结算持久化意图。请求/结果、竞态及恢复用例见[所有者操作](../contracts/resource-owner-operations.md#unpublished-session-import-proposed)。这些操作不改变分支序号、Dispatcher、运行中 Timeline 批次或重载语义；不向 rutis 提基础设施要求。
 
+**来源快照校验（提请 FileStorage 所有者确认）。** 现有 [`fsHost.stat`](../resource-faces.md#4-fshost) 只返回类型和大小。提议由 FileStorage 在已授权的来源根内，为整组源数据库和 WAL 提供复制前后可比较的文件身份、大小和修改时间，并保证分块读取来自已确认的文件。WAL 的出现或消失也属于变化。具体接口由 FileStorage 所有者定义。Migration 核对复制字节总量和 EOF；文件被替换、同长度改写导致版本变化，或所有者无法确认来源一致时，丢弃整组私有副本并要求重新确认。验收用一次性来源分别覆盖同长度改写、路径替换和 WAL 变化，核对来源未被修改且目标没有发布对象。
+
 **App Server 调用来源。** 同名的 `migration.list {}` 在本机 socket 和 Web 上具有不同范围，现有 `connectionId` 只标识连接。提议由 App Server 按[管理方法合同](../appserver/management-methods.md#dispatch-and-lifecycle)传递连接已经认证的入口，再由 Migration 应用配对权限。该要求限于调用元数据，不改变 Timeline、调用中断或行重载语义。
 
 **App Server 正常关闭协调点（[#2454](https://github.com/arcships/dim/issues/2454)，待机制所有者确认）。** 执行中的迁移任务使空闲关闭返回 `daemon_busy`。现有 `coordinate` 在树卸载前已使 Provider 停止接单，再结算 Agent 工作和排空 RPC，行卸载时才开始结算会太晚。提议在已受理的关闭请求完成移交、协调器确认走正常关闭之后，由 App Server 协调器通知并等待已装载的进程任务所有者结算，早于 Provider 停止接单、Agent 结算、RPC 排空及树卸载。Migration 在自己的 `keep(work)` 调用内结算任务终态，业务所有者在此阶段保持可用并结算各自的写入。协调器等待结算结果，再负责后续拆卸和关闭回复；结算错误计入关闭结果。接入方式由 App Server 所有者定稿。该阶段限于进程正常关闭，Timeline 沿用现有序号与批次语义，分支中断和行级重载仍由各自的所有者结算。
