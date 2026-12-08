@@ -16,6 +16,8 @@ mod property_queries;
 
 #[path = "storage_flow/output_coalescing.rs"]
 mod output_coalescing;
+#[path = "fixtures/timeline_identity.rs"]
+mod timeline_identity;
 
 use dim_agent_capabilities::file_storage::FileStoragePlugin;
 use dim_agent_capabilities::history::HistoryRenderer;
@@ -540,6 +542,12 @@ fn drop_v55(connection: &Connection) {
 /// earlier format call this.
 fn drop_v51(connection: &Connection) {
     connection
+        .execute_batch(
+            "CREATE INDEX IF NOT EXISTS timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE INDEX IF NOT EXISTS timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');",
+        )
+        .unwrap();
+    connection
         .execute_batch("DROP TABLE IF EXISTS session_launch_keys")
         .unwrap();
     drop_v55(connection);
@@ -631,7 +639,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V28_ADDITIONS.iter().filter(|_| version >= 28))
         .chain(V29_ADDITIONS.iter().filter(|_| version >= 29))
         .chain(V31_REPLACED.iter().filter(|_| version == 31))
-        .chain(V31_ADDITIONS.iter().filter(|_| version >= 31))
+        .chain(V31_ADDITIONS.iter().filter(|_| (31..STORE_FORMAT).contains(&version)))
         .chain(V32_ADDITIONS.iter().filter(|_| version >= 32))
         .chain(V33_ADDITIONS.iter().filter(|_| (33..45).contains(&version)))
         .chain(V33_ADDITIONS_V45.iter().filter(|_| version >= 45))
@@ -647,6 +655,9 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
+        .filter(|sql| {
+            version < STORE_FORMAT || !sql.starts_with("CREATE INDEX timeline_tool_use_starts ")
+        })
         .map(|sql| sql.replace("(version = 13)", &format!("(version = {version})")))
         .map(|sql| {
             if version >= 38 {
@@ -1008,6 +1019,86 @@ async fn documented_native_records_restore_with_legacy_snapshot_bypassed() {
 }
 
 #[tokio::test]
+async fn five_identity_queries_preserve_verified_hits_and_misses_across_stores() {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let memory = MemoryTimelineStore::default();
+    let session = "identity";
+    let events = timeline_identity::events();
+    let scope = timeline_identity::scope(session, events.len() as u64);
+    for store in [&*sqlite as &dyn TimelineStore, &memory] {
+        store
+            .create_session(session, &SessionConfig::default())
+            .await
+            .unwrap();
+    }
+    append(&sqlite, scope.key.clone(), events.clone())
+        .await
+        .unwrap();
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let sqlite = SqliteTimelineStore::new(db.clone());
+    let restored =
+        dim_agent_runtime::testing::store_records(sqlite.as_ref(), &scope.key, 1..=scope.through)
+            .await
+            .unwrap();
+    assert_eq!(restored.len(), events.len());
+    for (stored, input) in restored.iter().zip(&events) {
+        assert_eq!(stored.event, input.event);
+        assert_eq!(stored.batch_end, input.batch_end);
+    }
+    memory
+        .append(scope.key.clone(), events, Box::new(|r| r.unwrap()))
+        .unwrap();
+    for (target, expected) in [("line-wanted", 1), ("absent-line", 0)] {
+        for (name, query, page) in timeline_identity::queries(target) {
+            let mut exact = query.clone();
+            timeline_identity::without_hint(&mut exact);
+            let oracle = memory.query(&scope, &exact, Some(&page)).await.unwrap();
+            let dim_agent_runtime::QueryOutput::Rows { rows } = &oracle.result else {
+                panic!("{name} expected fields")
+            };
+            assert_eq!(rows.len(), expected, "{name} {target}");
+            if let Some(row) = rows.first() {
+                use serde_json::json;
+                let (column, value) = match name {
+                    "tree-terminal" => (1, json!(4)),
+                    "tree-block" => (0, json!("legacy-id-2")),
+                    "tree-read-cursor" => (1, json!("call-0")),
+                    "collaboration-delivery" => (1, json!("worker-0")),
+                    "goal-inherited" => (
+                        0,
+                        json!([{"type":"raw", "key":"goal:active", "text":"branch goal evidence"}]),
+                    ),
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    row.values[column],
+                    dim_agent_runtime::QueryValue::Value { value },
+                    "{name}"
+                );
+            }
+            for (store, spec) in [
+                (&memory as &dyn TimelineStore, &query),
+                (&*sqlite, &query),
+                (&*sqlite, &exact),
+            ] {
+                let actual = store.query(&scope, spec, Some(&page)).await.unwrap();
+                assert_eq!(
+                    serde_json::to_value(actual).unwrap(),
+                    serde_json::to_value(&oracle).unwrap(),
+                    "{name} {target}"
+                );
+            }
+        }
+    }
+    sqlite.close().await.unwrap();
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn committed_history_round_trips_requests_outputs_traces_and_branch_directory() {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
@@ -1220,6 +1311,7 @@ async fn committed_history_round_trips_requests_outputs_traces_and_branch_direct
         dim_agent_runtime::testing::store_records(store.as_ref(), &key("session", "main"), 1..=10)
             .await
             .unwrap();
+    assert_eq!(restored.len(), expected.len());
     for (actual, expected) in restored.iter().zip(&expected) {
         assert_eq!(actual.event, expected.event);
         assert_eq!(actual.batch_end, expected.batch_end);
@@ -2428,7 +2520,8 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
             assert!(!events.iter().any(|event| matches!(&event.kind,
                 EventKind::InputConsumed(data) if &data.input_id == id)));
             let retry = session
-                .service::<InputQueue>("main")
+                .line("main")
+                .and_then(|owner| owner.service::<InputQueue>())
                 .unwrap()
                 .withdraw(withdraw(id, Some(attached(text))))
                 .await
@@ -9588,6 +9681,140 @@ async fn output_ownership_survives_a_fork_and_a_source_delete() {
     root.shutdown().await.unwrap();
 }
 
+/// #2400 A4: one format step retires the four read indexes no query names.
+/// A store a v60 daemon wrote keeps their definitions until that step runs, the
+/// format gate still compares them, and the eleven indexes the reads use stay.
+#[tokio::test]
+async fn the_format_step_retires_the_four_dead_indexes_and_keeps_the_rest() {
+    const DEAD: [&str; 4] = [
+        "timeline_tool_use_starts",
+        "timeline_events_positions",
+        "timeline_history_anchors",
+        "timeline_policy_turns",
+    ];
+    const KEPT: [&str; 11] = [
+        "timeline_events_by_id",
+        "timeline_events_branch_interrupts",
+        "timeline_events_requests",
+        "timeline_events_inputs",
+        "timeline_events_users",
+        "timeline_input_submissions",
+        "timeline_events_turns",
+        "timeline_events_scopes",
+        "timeline_events_source_positions",
+        "timeline_events_context",
+        "timeline_events_by_kind",
+    ];
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("dead", &SessionConfig::default())
+        .await
+        .unwrap();
+    append(&store, key("dead", "main"), vec![text(1, "one")])
+        .await
+        .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let connection = Connection::open(&database.0).unwrap();
+    for name in DEAD {
+        assert!(!indexed(&connection, name), "a new store creates no {name}");
+    }
+    for name in KEPT {
+        assert!(indexed(&connection, name), "a new store keeps {name}");
+    }
+    let plan: Vec<String> = connection
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT sequence FROM timeline_events \
+             WHERE session_id='dead' AND branch_id='main' AND kind='turn/start' \
+             AND sequence<=2 ORDER BY sequence DESC LIMIT 1",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(3))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("timeline_events_by_kind")),
+        "the latest-turn read still answers from an index over its prefix: {plan:?}"
+    );
+    // The definitions and the marker a v60 daemon left behind.
+    connection
+        .execute_batch(
+            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
+             CREATE INDEX timeline_history_anchors ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'input/message');
+             CREATE INDEX timeline_policy_turns ON timeline_events(session_id, branch_id, kind, sequence, event_id) WHERE kind = 'turn/start';
+             DROP TABLE agent_store_format;
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 60));
+             INSERT INTO agent_store_format VALUES (60);",
+        )
+        .unwrap();
+    assert_eq!(marker(&connection), [60]);
+    drop(connection);
+
+    let (read, format) = SqliteStorage::open_read_only(database.0.clone()).unwrap();
+    assert_eq!(
+        format, 60,
+        "the residual derived indexes stay outside the format gate"
+    );
+    read.close().await.unwrap();
+    let mut exported = Vec::new();
+    dim_app_server::storage::export_timeline(database.0.clone(), "dead", &mut exported)
+        .await
+        .unwrap();
+    assert!(String::from_utf8(exported).unwrap().contains("one"));
+
+    // A forged definition of a moved index is compared, not trusted by name.
+    let connection = Connection::open(&database.0).unwrap();
+    connection
+        .execute_batch(
+            "DROP INDEX timeline_events_positions;
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, kind, branch_id, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');",
+        )
+        .unwrap();
+    drop(connection);
+    assert!(SqliteStorage::open(database.0.clone()).is_err());
+    assert!(SqliteStorage::open_read_only(database.0.clone()).is_err());
+    let connection = Connection::open(&database.0).unwrap();
+    connection
+        .execute_batch(
+            "DROP INDEX timeline_events_positions;
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');",
+        )
+        .unwrap();
+    drop(connection);
+
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    assert_eq!(
+        db.upgraded_from(),
+        Some(60),
+        "the step that retires the indexes is a format step"
+    );
+    db.close().await.unwrap();
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    for name in DEAD {
+        assert!(!indexed(&connection, name), "the upgrade drops {name}");
+    }
+    for name in KEPT {
+        assert!(indexed(&connection, name), "the upgrade keeps {name}");
+    }
+    drop(connection);
+
+    let backup = database.0.parent().unwrap().join("backup");
+    dim_app_server::storage::backup_store(database.0.clone(), backup.clone()).unwrap();
+    assert!(backup.join("manifest.json").exists());
+    let mut exported = Vec::new();
+    dim_app_server::storage::export_timeline(database.0.clone(), "dead", &mut exported)
+        .await
+        .unwrap();
+    assert!(String::from_utf8(exported).unwrap().contains("one"));
+}
+
 #[tokio::test]
 async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     let database = Database::new();
@@ -9595,40 +9822,18 @@ async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     assert_eq!(db.upgraded_from(), None);
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
-    assert!(indexed(&connection, "timeline_history_anchors"));
-    assert!(indexed(&connection, "timeline_policy_turns"));
-    assert!(indexed(&connection, "timeline_events_by_kind"));
-    let columns: Vec<String> = connection
-        .prepare("SELECT name FROM pragma_index_info('timeline_policy_turns')")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
-    assert_eq!(
-        columns,
-        ["session_id", "branch_id", "kind", "sequence", "event_id"],
-        "the retained policy index keeps the columns a reader would need"
-    );
-    let plan: Vec<String> = connection
-        .prepare(
-            "EXPLAIN QUERY PLAN SELECT event_id, sequence FROM timeline_events \
-             WHERE session_id=?1 AND branch_id=?2 AND kind='turn/start' \
-             AND sequence BETWEEN ?3 AND ?4 AND event_id IS NOT NULL ORDER BY sequence",
-        )
-        .unwrap()
-        .query_map(params!["session", "main", 1, 2], |row| row.get(3))
-        .unwrap()
-        .collect::<rusqlite::Result<_>>()
-        .unwrap();
     assert!(
-        plan.iter()
-            .any(|step| step.contains("COVERING INDEX timeline_policy_turns")),
-        "the policy index covers the columns it holds: {plan:?}"
+        !indexed(&connection, "timeline_history_anchors"),
+        "the retired anchor index is not created"
     );
+    assert!(
+        !indexed(&connection, "timeline_policy_turns"),
+        "the retired policy index is not created"
+    );
+    assert!(indexed(&connection, "timeline_events_by_kind"));
     assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
     connection
-        .execute_batch("DROP INDEX timeline_history_anchors; DROP INDEX timeline_policy_turns")
+        .execute_batch("DROP INDEX timeline_events_by_kind")
         .unwrap();
     drop(connection);
 
@@ -9640,14 +9845,6 @@ async fn the_derived_indexes_are_created_at_open_without_a_format_step() {
     );
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
-    assert!(
-        indexed(&connection, "timeline_history_anchors"),
-        "a later open recreates the index"
-    );
-    assert!(
-        indexed(&connection, "timeline_policy_turns"),
-        "a later open recreates the index"
-    );
     assert!(
         indexed(&connection, "timeline_events_by_kind"),
         "a later open recreates the index"
@@ -10912,7 +11109,9 @@ async fn a_format_58_store_written_before_the_title_step_upgrades_in_place() {
     let connection = Connection::open(&database.0).unwrap();
     connection
         .execute_batch(
-            "DROP TABLE agent_store_format;
+            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 58));
              INSERT INTO agent_store_format VALUES (58);",
         )
@@ -11242,7 +11441,9 @@ async fn a_v57_store_upgrades_in_place_once() {
     let connection = Connection::open(&database.0).unwrap();
     connection
         .execute_batch(
-            "DROP TABLE agent_store_format; \
+            "CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start'; \
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction'); \
+             DROP TABLE agent_store_format; \
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 57)); \
              INSERT INTO agent_store_format VALUES (57)",
         )

@@ -425,7 +425,11 @@ async fn a_session_reads_its_own_file_without_an_approval_request() {
             .await
             .unwrap();
         assert!(!stored.path.starts_with(&work));
-        let before = session.get::<PermissionState>("main").unwrap().unwrap();
+        let before = session
+            .line("main")
+            .map(|owner| owner.get::<PermissionState>())
+            .unwrap()
+            .unwrap();
         session
             .submit(
                 format!("tool:read {}", serde_json::json!({"path": stored.path})),
@@ -461,7 +465,11 @@ async fn a_session_reads_its_own_file_without_an_approval_request() {
             results[0]
         );
         assert_eq!(
-            session.get::<PermissionState>("main").unwrap().unwrap(),
+            session
+                .line("main")
+                .map(|owner| owner.get::<PermissionState>())
+                .unwrap()
+                .unwrap(),
             before
         );
         session.close().await.unwrap();
@@ -769,6 +777,8 @@ async fn native_upgrade_externalizes_retained_images_and_preserves_shared_owners
 
              DROP TABLE provider_catalog_revision;
              DROP TABLE provider_bundle;
+             CREATE INDEX timeline_tool_use_starts ON timeline_events(session_id, json_extract(body, '$.record.event.data.request_id'), json_extract(body, '$.record.event.data.call_id')) WHERE branch_id = 'main' AND kind = 'step/tool-use-start';
+             CREATE INDEX timeline_events_positions ON timeline_events(session_id, branch_id, kind, sequence) WHERE kind IN ('turn/start', 'context/compaction-start', 'context/compaction');
              DROP TABLE IF EXISTS session_launch_keys; DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 49));
              INSERT INTO agent_store_format VALUES(49)",

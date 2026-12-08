@@ -19,7 +19,7 @@ declaration splits into protocol and policy is ToolRegistry's
 | `S:ToolRegistry` | Current tools and their source-state watch (`sources_state()`). |
 | `B:Prompt` | Adopt tool configuration and await initial prompt completion. |
 | `B:Timeline` | Reconcile committed configuration/request pins. |
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `B:BranchOpening` | Register the opening receipt reconcile completes. |
 | `B:Dispatcher` | Handle branch opening. |
 
@@ -116,7 +116,7 @@ contract](Permission.md#write-targets-without-the-facts) decides whether the tar
 | --- | --- |
 | `B:Approval` | Admit each call under permission/approval policy. |
 | `B:ToolBinding` | Resolve the request's pinned tools. |
-| `B:BranchLifecycle` | This branch\'s phase, and its `session_id`/`branch_id` for Rust-only reads.
+| `B:BranchLifecycle` | This branch's phase, and its identity as one value (`identity()` carries `session_id` and `branch_id`). |
 | `B:Dispatcher` | Register recovery/live handoff, receive batches/interrupts and report faults. |
 | `B:Timeline` | Commit progress/results. |
 
@@ -177,11 +177,23 @@ none need it. State is not cached beyond settlement. Interrupt
 state comes from the latest interrupt or turn boundary at the same fixed read
 boundary. Cancellation is not rollback of a tool's completed side effect.
 
-A request prepared with no tools never runs a call: the executor's snapshot
-refusal ([tool_binding.rs](../../../../crates/dim-agent-capabilities/src/tool_binding.rs))
-means no call from that request is ever dispatched. ModelProvider states the
-stream refusal and the request's settlement
-([ModelProvider](ModelProvider.md#failures)).
+The binding's snapshot narrows to the tool list each `model/call` finally
+commits: a before hook may narrow or replace the declaration after the
+snapshot was taken. A call to a name outside it — invented, miscopied, or
+removed by a hook — is refused at admission as that call's own error tool
+result, with names close to the committed declaration suggested in the
+message, and the turn continues; a turn survives three such calls in total and
+fails at the next one ([Loop](Loop.md); the counting lives in
+[agent_loop.rs](../../../../crates/dim-agent-capabilities/src/agent_loop.rs)).
+While the count is inside the limit the batch commits whole: the unoffered
+calls settle as their error results and the valid calls of the same batch run
+and settle normally beside them. The batch that reaches the fourth unoffered
+call never commits at all: none of its calls, valid or not, dispatches, the
+calls its stream opened close with `Tool was not executed` error results, and
+the turn fails. A request prepared with no tools never runs a call: every call
+it makes is outside the empty final declaration and settles as an error
+result. ModelProvider states the stream's acceptance and the request's
+settlement ([ModelProvider](ModelProvider.md#failures)).
 
 ### Model-facing texts
 

@@ -249,12 +249,9 @@ impl Output {
     /// Unloading stops the wait: its progress goes with this generation.
     pub async fn release(&mut self, unloading: &CancellationToken) {
         let target = self.timeline.committed();
-        let mut published = self.timeline.watch();
-        while !published.borrow().1 && published.borrow().0 < target {
-            tokio::select! {
-                changed = published.changed() => if changed.is_err() { break },
-                _ = unloading.cancelled() => break,
-            }
+        tokio::select! {
+            _ = self.timeline.published(target) => {}
+            _ = unloading.cancelled() => {}
         }
         self.clear_progress();
     }
@@ -715,7 +712,6 @@ async fn parse_output(
     let mut content_seen = false;
     let mut response_output = None;
     let mut stop_seen = false;
-    let mut published = output.timeline.watch();
     loop {
         // A cancelled request ends at once; a stop lets the host end its
         // stream, so the calls it started still close.
@@ -733,6 +729,7 @@ async fn parse_output(
             continue;
         }
         let until = show_at.unwrap_or_else(Instant::now);
+        let next_handoff = output.handoffs.front().map(|(sequence, _)| *sequence);
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled(), if !stop_seen => {
@@ -748,11 +745,13 @@ async fn parse_output(
                 }
                 continue;
             }
-            changed = published.changed(), if !output.handoffs.is_empty() => {
-                if changed.is_ok() {
-                    output.show(|_| {});
-                } else {
+            result = output.timeline.published(next_handoff.unwrap_or(0)),
+                if next_handoff.is_some() =>
+            {
+                if result.is_err() {
                     output.handoffs.clear();
+                } else {
+                    output.show(|_| {});
                 }
                 continue;
             }
@@ -830,20 +829,10 @@ async fn parse_output(
             ModelChunk::ToolStart { id, name } => {
                 output.receive()?;
                 visible = true;
-                if !output
-                    .scope
-                    .request
-                    .tools
-                    .as_deref()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|tool| tool.name == name)
-                {
-                    return Err(HostError::failed(format!(
-                        "Tool was not offered in this request: {name}"
-                    )));
-                }
+                // A start naming a tool the request never offered commits like
+                // any other; the executor denies it as the call's own error
+                // result, so the model can correct the name instead of losing
+                // the turn.
                 if partial.contains_key(&id) || output.started.iter().any(|call| call.id == id) {
                     return Err(HostError::failed(
                         "Provider changed or reused a tool call identity",

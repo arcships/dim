@@ -42,8 +42,13 @@ Each one maps onto Agents' existing Session creation and admission (`AgentIndex`
   with the index (#35).
 - **Launch.** `launch` creates a non-interactive Session. Its permission policy is the request capped by the
   starter branch's current policy, which is the `PermissionState` folded from `permission/changed` facts. Without a
-  starter, the bound is the host's Session defaults and a request that names no policy is read-only. Agents applies
-  the cap before creation, through `SessionConfig.permission_policy`.
+  starter, the bound is the host's Session defaults and a request that names no policy is read-only. The cap matches
+  spellings exactly. A grant written before the readable minting still meets the tool through the legacy alias at
+  admission, in the child as in the starter, and never meets a contribution that merely occupies the spelling; a
+  legacy identity held by two handlers grants only through the handler named by the first persisted configuration in
+  the branch's own chain that declares it, and a recorded handler that is no longer the one remaining grants nothing. An explicit deny
+  keeps its literal name, so it still matches a registration that literally occupies that spelling.
+  Agents applies the cap before creation, through `SessionConfig.permission_policy`.
 - **Input.** Input is the line's own operation, `timelineContext.input`, reached through `sessions.call`
   ([#2027](https://github.com/arcships/dim/issues/2027)). It commits `input/message` and replies
   `InputWrite {event, written}` at commit, before publication; a caller that reads history next waits with
@@ -75,7 +80,7 @@ The throwaway tests and measurements were deleted; nothing from them is committe
 
 | # | Question | How it was checked | Finding | Effect on the design |
 | --- | --- | --- | --- | --- |
-| 1 | Where does the starter's current policy live? | Test: a starter created with full access, then narrowed by `Permission::update` | `Session::config().permission_policy` stays full access: it is the creation-time seed. `Session::get::<PermissionState>(branch)` reads the dispatched workspace-write policy. A Session created with a capped `SessionConfig.permission_policy` reads it back as its `PermissionState` at version 0 | The bound is read from `PermissionState`; the cap is applied at creation; no runtime change |
+| 1 | Where does the starter's current policy live? | Test: a starter created with full access, then narrowed by `Permission::update` | `Session::config().permission_policy` stays full access: it is the creation-time seed. `Session::line(branch)?.get::<PermissionState>()` reads the dispatched workspace-write policy. A Session created with a capped `SessionConfig.permission_policy` reads it back as its `PermissionState` at version 0 | The bound is read from `PermissionState`; the cap is applied at creation; no runtime change |
 | 2 | Can two policies be capped? | `PermissionPreset` has no order and nothing intersects two policies. Throwaway exhaustive check of the rule in §6.1 against Permission's own `decide`: 3 × 3 presets, 16 list memberships, 2 tool names and 7 risks, 2016 cases in all | The capped policy is never more permissive than either input. It equals the pointwise minimum in 2006 cases. In the other 10, a tool appears in `allowedTools` only on the side with the lower preset, and the cap denies it where the minimum would ask or allow | The cap rule in §6.1. It is conservative on purpose |
 | 3 | Can `idle` return before a just-written input runs? | Code: `BranchRuntime::idle` waits for Loop `Idle`, no pending publication and dispatch at the tail. InputQueue applies an input, and Loop starts a turn, while the preceding event is being dispatched. Test, 40 runs: three Queue inputs, then `idle` | No. Every input is consumed and followed by `turn/end` at or before the cutoff. `idle` on an idle branch returns the same cutoff at once. An Append input is applied but not consumed at the cutoff | `idle` is the facade call, raced only against close and reload (§6.4) |
 | 4 | What does a pending approval do to `idle`? | Test: a non-interactive workspace-write Session whose model calls `exec` | `approval/request` is written and `idle` has not returned after 500 ms. `stop` ends the turn and `idle` returns; `exec` never ran. Nothing reads `interactive` for approvals | Approvals keep `idle` open; callers bound a run with `stop` (§6.4) |
@@ -210,6 +215,26 @@ removed override keys are ignored when the policy object is read.
                 allowed     the names both sides allow unconditionally (listed in their
                             allowedTools, or that side is full-access), minus disallowed
 ```
+
+`cap` matches tool spellings exactly — there is no spelling rewrite. A rule saved before the readable minting
+still meets the same registered tool at admission through the legacy alias: the alias reads the registration's own
+identity, never the spelling's shape, so a lookalike that merely shares the digest is not an alias, a grant in the
+legacy spelling never matches by name — a contribution that merely occupies it is granted only by its own rules or
+the preset — while an explicit deny keeps its literal name as well, so an ambiguous rule stays an effective deny,
+and the rule meets the registration in any Session whose policy carries it, starter or child. Two declarations that
+carry the same `(mcpServerId, mcpOriginalToolName)` share that identity, and the legacy alias acts only on the
+handler named by the first persisted configuration in the branch's own chain that declares it: each branch derives
+its own record from that configuration, so opening or restoring a
+sibling branch in either order does not change it. A branch whose chain names no holder decides from the single
+declaration its request bound. A configuration written before the readable minting carries
+the source keys of the same event in `tool_sources`, so an old opaque declaration resolves to its holder and the
+readable name it mints now. While the current declarations hold the identity uniquely and it is that recorded
+holder, the alias grants it, and a second bound
+handler, a remaining one that is not the recorded holder, or two declarations present in that first configuration grants and
+selects neither. When one side carries the legacy
+spelling and the other the current one, neither spelling intersects; that entry is left out and the child falls
+back to the preset for the tool. Without a starter, `cap` binds the host's Session defaults and matches
+spellings exactly. The effective policy carries the spellings as written, never a translated name.
 
 The host bound today: workspace-write in the product and API-key profiles; read-only with `echo` and `wait`
 allowed on the development host ([main.rs](../../../crates/dim-app-server/src/main.rs)). The cap is never wider
@@ -748,7 +773,7 @@ contract proposal is needed.
 | §4 rule 4 (no business meaning in core) | Agents never interprets markers, `submissionId`s or `reason`; the cap is generic |
 | §4 rule 5 (batch) | Each `input` is one event; `sessions` writes no batch of its own |
 | §4 rule 6 (model context) | No new context path; only consumed inputs reach the model |
-| §4 rule 7 (public events and services) | Uses only the Session facade, including `Session::get::<PermissionState>`, Permission's public read-only state, S1's public service and, for `delete`, Agents' own `AgentIndex::delete` (S5c) |
+| §4 rule 7 (public events and services) | Uses only the Session facade, including `Session::line(branch)?.get::<PermissionState>()`, Permission's public read-only state, S1's public service and, for `delete`, Agents' own `AgentIndex::delete` (S5c) |
 | §4 rule 8 (infrastructure unchanged) | No change to the Timeline, Dispatcher, event format, rutis, assembly or the Session facade. The needs are raised to S1 (a capability) and C4 (the #4 bridge) in §14; none to rutis |
 | §4 rule 9 (only decision facts in the Timeline) | No new event. Leases, caller progress and launch provenance stay out of the Timeline. `submissionId` is a field of the required `input/message`; the branch accepts each id once, and callers recover by resubmitting it or through `lookup` (§6.2, §6.3, #32) |
 | §1 (App Server boundary) | Agents only exposes access; scheduling and workflow logic stay in their plugins |
@@ -773,7 +798,7 @@ it was raised; §17 lists what S2 adapted.
 | --- | --- |
 | Blocked by | Resolved by #2027-A: process callers use `sessions.call` to `inputQueue.withdraw`; the `sessions.withdraw` forwarder is retired |
 | Existing mechanisms considered | Writing `input/withdraw` from Agents: Agents would have to wait for and interpret InputQueue's result (§4 rules 1 and 7). `session.input.withdraw` through `sessionMethods`: a client method, not reachable from a process plugin without a connection |
-| Generic capability | A branch-scoped public service (a `PublicService` whose name is registered in the branch group) reachable from outside the branch through `Session::service`, with `withdraw(input_id, reason: Option<String>) -> Result<WithdrawOutcome, AgentError>`. It appends `input/withdraw` and resolves with InputQueue's decision for that command only: `Deleted { sequence }` once `input/deleted` is dispatched, or `NotHeld` with nothing written. It fails with `Closed`, `UnknownBranch`, `Reloading` (InputQueue reloading after the append; the successor decides from history) or `InvalidInput` (its own checks, including the `reason` limit, defined once with the event). It decides correctly on a restored Session, from the held set rebuilt from history |
+| Generic capability | A branch-scoped public service (a `PublicService` whose name is registered in the branch group) reachable from outside the branch through `Session::line(id)?.service::<T>()`, with `withdraw(input_id, reason: Option<String>) -> Result<WithdrawOutcome, AgentError>`. It appends `input/withdraw` and resolves with InputQueue's decision for that command only: `Deleted { sequence }` once `input/deleted` is dispatched, or `NotHeld` with nothing written. It fails with `Closed`, `UnknownBranch`, `Reloading` (InputQueue reloading after the append; the successor decides from history) or `InvalidInput` (its own checks, including the `reason` limit, defined once with the event). It decides correctly on a restored Session, from the held set rebuilt from history |
 | Effect on sequence, batch, interrupt, reload | None beyond A.4: one command event, decided in sequence order |
 | Owner and issue | S1, [#58](https://github.com/arcships/dim/issues/58). The `input/withdraw`/`input/deleted` format decision is S1's; S2 needs none |
 

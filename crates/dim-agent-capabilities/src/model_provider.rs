@@ -90,6 +90,7 @@ struct ModelProvider {
     state: Mutex<ModelState>,
     tasks: TaskTracker,
     errors: Mutex<Vec<AgentError>>,
+    binding: Arc<crate::tool_binding::ToolBinding>,
     context: Arc<ContextPreparation>,
     host: Arc<ModelHost>,
     resolver: Option<Arc<ProviderConnectionResolver>>,
@@ -135,8 +136,8 @@ impl ModelProvider {
                     Box::new(facts)
                 });
                 tracing::error!(
-                    session_id = %self.lifecycle.session_id(),
-                    branch_id = %self.lifecycle.branch_id(),
+                    session_id = %self.lifecycle.identity().session_id,
+                    branch_id = %self.lifecycle.identity().branch_id,
                     turn_id = %turn_id,
                     request_id = %request_id,
                     provider_id = %provider_id,
@@ -488,11 +489,19 @@ impl ModelProvider {
     ) -> dim_agent_runtime::Result<()> {
         let span = tracing::info_span!(
             "model.invoke",
-            session_id = %self.lifecycle.session_id(),
-            branch_id = %self.lifecycle.branch_id(),
+            session_id = %self.lifecycle.identity().session_id,
+            branch_id = %self.lifecycle.identity().branch_id,
             turn_id = %call.turn_id,
             request_id = %call.request_id,
             outcome = tracing::field::Empty,
+        );
+        // The committed `model/call` carries the final declaration: before
+        // hooks may have narrowed or replaced it after the snapshot was taken.
+        // Only what the model was finally offered may execute, and nothing can
+        // have committed a tool batch before this request produces output.
+        self.binding.constrain(
+            &call.request_id,
+            call.request.tools.as_deref().map(Vec::as_slice),
         );
         let mut output = Output::new(
             self.timeline.clone(),
@@ -615,6 +624,7 @@ pub struct ModelProviderPlugin {
     progress: Key<StateCell<ModelProgress>>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
+    binding: Key<crate::tool_binding::ToolBinding>,
     context: Key<ContextPreparation>,
     host: Key<ModelHost>,
     /// Each request's connection comes from the process
@@ -639,6 +649,7 @@ impl ModelProviderPlugin {
             progress: names.state_cell()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
+            binding: names.key()?,
             context: rutis::host::Key::of()
                 .instance(names.instance(dim_agent_runtime::BRANCH_GROUP)?),
             host: names.key()?,
@@ -659,6 +670,7 @@ impl DynPlugin for ModelProviderPlugin {
         let mut keys = vec![
             self.timeline.erase(),
             self.dispatcher.erase(),
+            self.binding.erase(),
             self.context.erase(),
             self.host.erase(),
             self.lifecycle.erase(),
@@ -670,6 +682,7 @@ impl DynPlugin for ModelProviderPlugin {
         Box::pin(async move {
             let timeline = ctx.require_at(&self.timeline)?;
             let dispatcher = ctx.require_at(&self.dispatcher)?;
+            let binding = ctx.require_at(&self.binding)?;
             let context = ctx.require_at(&self.context)?;
             let host = ctx.require_at(&self.host)?;
             let resolver = match &self.resolver {
@@ -682,6 +695,7 @@ impl DynPlugin for ModelProviderPlugin {
                 state: Mutex::new(ModelState::default()),
                 tasks: TaskTracker::new(),
                 errors: Mutex::new(Vec::new()),
+                binding,
                 context,
                 host,
                 resolver,
@@ -817,7 +831,7 @@ impl DynPlugin for ModelProviderPlugin {
                                         .and_then(|result| result);
                                 if let Err(error) = result {
                                     worker.errors.lock().unwrap().push(error.clone());
-                                    failures.fail(error);
+                                    failures.fail(error.into());
                                 }
                             });
                             Ok(())
