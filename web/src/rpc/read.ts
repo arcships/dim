@@ -35,9 +35,11 @@ import type {
   SessionEvent,
   SessionSummary,
   SessionTitle,
+  SubmitWarning,
   ToolMode,
   ToolModeState,
   ToolResult,
+  UpdateResult,
   UserInput,
   WithdrawResult,
 } from "./protocol"
@@ -717,6 +719,22 @@ function content(type: string, name: string, data: Json, at: string, envelopeTit
       return { kind: "permission-changed", policy: readPermissionPolicy(data.policy, `${at}.policy`) }
     case "input/deleted":
       return { kind: "input-deleted", inputId: str(data, "input_id", at) }
+    case "input/updated": {
+      const user = obj(data.user, `${at}.user`)
+      const { content: operator, text, skills, hooks } = operatorContent(user.content, `${at}.user.content`)
+      const operationId = optStr(data, "operation_id", at)
+      return {
+        kind: "input-updated",
+        inputId: str(data, "input_id", at),
+        revision: num(data, "revision", at),
+        text,
+        user: readUserInput(user, `${at}.user`),
+        content: operator,
+        skills: skills.length === 0 ? undefined : skills,
+        ...(hooks === 0 ? {} : { hooks }),
+        ...(operationId === undefined ? {} : { operationId }),
+      }
+    }
     case "branch/start":
       return { kind: "branch-start" }
     case "session/forked":
@@ -1175,9 +1193,58 @@ export function readPendingInputs(value: unknown): InputPage {
     if (row.user === null) return []
     const user = readUserInput(obj(row.user, `${rowAt}.user`), `${rowAt}.user`)
     const { content, text, skills, hooks } = operatorContent(user.content, `${rowAt}.user.content`)
-    return [{ id: str(row, "inputId", rowAt), sequence: num(row, "sequence", rowAt), text, skills, ...(hooks === 0 ? {} : { hooks }), content, user }]
+    const revision = optNum(row, "revision", rowAt)
+    const submissionId = optStr(row, "submissionId", rowAt)
+    return [{
+      id: str(row, "inputId", rowAt),
+      sequence: num(row, "sequence", rowAt),
+      text,
+      skills,
+      ...(hooks === 0 ? {} : { hooks }),
+      content,
+      user,
+      ...(revision === undefined ? {} : { revision }),
+      ...(submissionId === undefined ? {} : { submissionId }),
+    }]
   })
   return { branchId: str(source, "branchId", at), through: num(source, "through", at), inputs, next: source.next }
+}
+
+function readOptionalSubmitWarnings(source: Json, at: string): SubmitWarning[] | undefined {
+  if (source.warnings === undefined || source.warnings === null) return undefined
+  return arr(source.warnings, `${at}.warnings`).map((item, index) => {
+    const entry = `${at}.warnings[${index}]`
+    const warning = obj(item, entry)
+    return { check: str(warning, "check", entry), message: str(warning, "message", entry) }
+  })
+}
+
+export function readUpdateResult(value: unknown): UpdateResult {
+  const at = "session.input.update"
+  const source = obj(value, at)
+  const status = str(source, "status", at)
+  const inputId = str(source, "inputId", at)
+  if (status === "notHeld") return { status, inputId }
+  if (status === "conflict") {
+    return {
+      status,
+      inputId,
+      sequence: num(source, "sequence", at),
+      revision: num(source, "revision", at),
+    }
+  }
+  if (status === "updated") {
+    const warnings = readOptionalSubmitWarnings(source, at)
+    return {
+      status,
+      inputId,
+      sequence: num(source, "sequence", at),
+      updateSequence: num(source, "updateSequence", at),
+      revision: num(source, "revision", at),
+      ...(warnings === undefined ? {} : { warnings }),
+    }
+  }
+  return fail(`${at}.status`, "updated, conflict or notHeld")
 }
 
 export type QuestionPage = { branchId: string; through: number; asks: Array<{ requestId: string; callId: string; questions: AskQuestion[] }>; next: unknown }

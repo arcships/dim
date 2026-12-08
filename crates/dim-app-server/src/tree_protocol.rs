@@ -129,6 +129,7 @@ const V3_EVENT_KINDS: &[&str] = &[
     "step/source",
     "input/withdraw",
     "input/deleted",
+    "input/updated",
     "context/compact",
     "context/compaction-start",
     "context/compaction",

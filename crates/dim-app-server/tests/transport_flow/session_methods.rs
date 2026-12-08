@@ -391,6 +391,7 @@ async fn contributed_session_methods_dispatch_through_the_session_they_name() {
             {"name": "session.collaboration.history", "mutating": false},
             {"name": "session.collaboration.pending", "mutating": false},
             {"name": "session.input.pending", "mutating": false},
+            {"name": "session.input.update", "mutating": true},
             {"name": "session.input.withdraw", "mutating": true},
             {"name": "session.language.get", "mutating": false},
             {"name": "session.language.update", "mutating": true},
@@ -489,7 +490,7 @@ async fn a_reloading_or_closed_session_namespace_answers_as_specified() {
             {"name": "session.collaboration.finished", "mutating": false},
             {"name": "session.collaboration.history", "mutating": false},
             {"name": "session.collaboration.pending", "mutating": false},
-            {"name": "session.input.pending", "mutating": false}, {"name": "session.input.withdraw", "mutating": true},
+            {"name": "session.input.pending", "mutating": false}, {"name": "session.input.update", "mutating": true}, {"name": "session.input.withdraw", "mutating": true},
             {"name": "session.language.get", "mutating": false}, {"name": "session.language.update", "mutating": true},
             {"name": "session.tool.get", "mutating": false},
             {"name": "session.tool_mode.get", "mutating": false}, {"name": "session.tool_mode.update", "mutating": true},
@@ -999,6 +1000,260 @@ async fn tool_origin_reads_complete_arguments_at_a_fixed_cut_without_executing_a
     );
     drop(client);
     drop(agent);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_input_update_exposes_metadata_handles_conflicts_and_streams_updates() {
+    let (server, mut requests, release) = session_typescript::start(ServerConfig::default()).await;
+    let mut first = Client::new_version(&server, false, 3).await;
+    let mut second = Client::new_version(&server, false, 3).await;
+    assert!(
+        first
+            .features
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|feature| feature == "session.input.pending.editMetadata"),
+        "{}",
+        first.features
+    );
+
+    let mut params = create(json!(["native_slow"]));
+    params["permissionPolicy"]["allowedTools"] = json!(["native_slow"]);
+    let created = first.rpc("session.create", params).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+
+    let listed = first
+        .rpc("session.methods", json!({"sessionId": sid}))
+        .await;
+    assert_ok(&listed);
+    assert!(
+        listed["result"]["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|method| method["name"] == "session.input.update"),
+        "{listed}"
+    );
+
+    assert_ok(
+        &first
+            .rpc(
+                "session.submit",
+                json!({
+                    "sessionId": sid, "branchId": "main", "text": "tool:native_slow {}"
+                }),
+            )
+            .await,
+    );
+    requests.recv().await.unwrap();
+
+    let submission_id = uuid::Uuid::new_v4().to_string();
+    let queued = first
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "submissionId": submission_id,
+                "text": "original queued message"
+            }),
+        )
+        .await;
+    assert_ok(&queued);
+    let input_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let input_seq = queued["result"]["event"]["sequence"].as_u64().unwrap();
+
+    let legacy_pending = first
+        .rpc(
+            "session.input.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    assert_ok(&legacy_pending);
+    let legacy_item = legacy_pending["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["inputId"] == input_id)
+        .unwrap();
+    assert!(legacy_item.get("revision").is_none(), "{legacy_item}");
+    assert!(legacy_item.get("submissionId").is_none(), "{legacy_item}");
+
+    let meta_pending = first
+        .rpc(
+            "session.input.pending",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "includeEditMetadata": true
+            }),
+        )
+        .await;
+    assert_ok(&meta_pending);
+    let meta_item = meta_pending["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["inputId"] == input_id)
+        .unwrap();
+    assert_eq!(meta_item["revision"], 0);
+    assert_eq!(meta_item["submissionId"], submission_id);
+
+    assert_ok(
+        &second
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+
+    let update_req = |text: &str, op: &str| {
+        json!({
+            "sessionId": sid,
+            "branchId": "main",
+            "inputId": input_id,
+            "expectedRevision": 0,
+            "operationId": op,
+            "user": {"content": [{"type": "text", "text": text}]}
+        })
+    };
+    let (a, b) = tokio::join!(
+        first.rpc("session.input.update", update_req("candidate A", "op-a")),
+        second.rpc("session.input.update", update_req("candidate B", "op-b")),
+    );
+    assert_ok(&a);
+    assert_ok(&b);
+    let (winner, loser, winning_text) = if a["result"]["status"] == "updated" {
+        (&a, &b, "candidate A")
+    } else {
+        (&b, &a, "candidate B")
+    };
+    assert_eq!(winner["result"]["status"], "updated", "{winner}");
+    assert_eq!(winner["result"]["inputId"], input_id);
+    assert_eq!(winner["result"]["sequence"], input_seq);
+    assert_eq!(winner["result"]["revision"], 1);
+    let update_seq = winner["result"]["updateSequence"].as_u64().unwrap();
+    assert_eq!(
+        loser["result"],
+        json!({
+            "status": "conflict",
+            "inputId": input_id,
+            "sequence": input_seq,
+            "revision": 1
+        }),
+        "{loser}"
+    );
+
+    let mut saw_live = false;
+    for _ in 0..32 {
+        let notice = second.notice("session.event").await;
+        if notice["params"]["event"]["type"] == "input"
+            && notice["params"]["event"]["name"] == "updated"
+            && notice["params"]["event"]["data"]["input_id"] == input_id
+        {
+            assert_eq!(notice["params"]["event"]["sequence"], update_seq);
+            assert_eq!(notice["params"]["event"]["data"]["revision"], 1);
+            assert_eq!(
+                notice["params"]["event"]["data"]["user"]["content"][0]["text"],
+                winning_text
+            );
+            saw_live = true;
+            break;
+        }
+    }
+    assert!(
+        saw_live,
+        "subscribed client must receive live input/updated"
+    );
+
+    let legacy_after = first
+        .rpc(
+            "session.input.pending",
+            json!({"sessionId": sid, "branchId": "main"}),
+        )
+        .await;
+    let legacy_item = legacy_after["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["inputId"] == input_id)
+        .unwrap();
+    assert_eq!(legacy_item["user"]["content"][0]["text"], winning_text);
+    assert!(legacy_item.get("revision").is_none(), "{legacy_item}");
+    assert!(legacy_item.get("submissionId").is_none(), "{legacy_item}");
+
+    let meta_after = first
+        .rpc(
+            "session.input.pending",
+            json!({
+                "sessionId": sid,
+                "branchId": "main",
+                "includeEditMetadata": true
+            }),
+        )
+        .await;
+    let meta_item = meta_after["result"]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["inputId"] == input_id)
+        .unwrap();
+    assert_eq!(meta_item["user"]["content"][0]["text"], winning_text);
+    assert_eq!(meta_item["revision"], 1);
+    assert_eq!(meta_item["submissionId"], submission_id);
+
+    let history = first
+        .rpc(
+            "session.history",
+            json!({"sessionId": sid, "branchId": "main", "after": 0, "limit": 100}),
+        )
+        .await;
+    assert!(
+        history["result"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "input"
+                && event["name"] == "updated"
+                && event["data"]["input_id"] == input_id),
+        "{history}"
+    );
+    let display = first
+        .rpc(
+            "session.history.display",
+            json!({"sessionId": sid, "branchId": "main", "after": 0, "limit": 100}),
+        )
+        .await;
+    assert_ok(&display);
+    assert!(
+        display["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["type"] == "input"
+                && event["name"] == "updated"
+                && event["data"]["input_id"] == input_id),
+        "{display}"
+    );
+
+    for invalid in [
+        json!({"sessionId": sid, "branchId": "main", "inputId": "", "user": {"content": [{"type": "text", "text": "x"}]}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": input_id, "user": {"content": []}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": input_id, "operationId": "o".repeat(257), "user": {"content": [{"type": "text", "text": "x"}]}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": input_id, "expectedRevision": 9_007_199_254_740_992u64, "user": {"content": [{"type": "text", "text": "x"}]}}),
+        json!({"sessionId": sid, "branchId": "main", "inputId": input_id, "extra": true, "user": {"content": [{"type": "text", "text": "x"}]}}),
+    ] {
+        let reply = first.rpc("session.input.update", invalid).await;
+        assert!(reply.get("error").is_some(), "{reply}");
+    }
+
+    release.notify_one();
+    let session = server.agent().unwrap().get_session(&sid).unwrap();
+    session.idle("main").await.unwrap();
+    drop(first);
+    drop(second);
     server.shutdown();
     server.join().await.unwrap();
 }

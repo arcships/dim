@@ -605,6 +605,9 @@ impl Projection {
                     self.inputs.insert(event.id.clone(), user.clone());
                 }
             }
+            EventContent::InputUpdated(data) => {
+                self.inputs.insert(data.input_id.clone(), data.user.clone());
+            }
             EventContent::InputConsumed(data) => {
                 let user = self.inputs.remove(&data.input_id);
                 let silent = self.silent_inputs.remove(&data.input_id);

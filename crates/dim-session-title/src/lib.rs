@@ -485,8 +485,37 @@ impl Owner {
             let [user, blocks] = row.values.as_slice() else {
                 return Err(());
             };
-            let source = match (user, blocks) {
-                (QueryValue::Value { value: user }, _) => {
+            let updated_user = if matches!(user, QueryValue::Value { .. }) {
+                let updated_query = request(
+                    Some(through),
+                    QueryFilter::And {
+                        conditions: vec![
+                            kind("input/updated"),
+                            field("data.input_id", first_id.clone().into()),
+                        ],
+                    },
+                    QuerySelect::Fields {
+                        fields: vec!["data.user".into()],
+                    },
+                    Some(QueryPick::Last),
+                );
+                let updated = self
+                    .tree
+                    .read(ROOT_BRANCH_ID.into(), updated_query)
+                    .await
+                    .map_err(|_| ())?;
+                let QueryOutput::Rows { mut rows } = updated.result else {
+                    return Err(());
+                };
+                rows.pop().and_then(|mut row| match row.values.pop() {
+                    Some(QueryValue::Value { value }) => Some(value),
+                    _ => None,
+                })
+            } else {
+                None
+            };
+            let source = match (updated_user.as_ref(), user, blocks) {
+                (Some(user), _, _) | (None, QueryValue::Value { value: user }, _) => {
                     let input: UserInput = serde_json::from_value(user.clone()).map_err(|_| ())?;
                     input
                         .content
@@ -501,7 +530,9 @@ impl Owner {
                         .collect::<Vec<_>>()
                         .join("\n")
                 }
-                (_, QueryValue::Value { value: blocks }) => goal_objective(blocks).ok_or(())?,
+                (None, _, QueryValue::Value { value: blocks }) => {
+                    goal_objective(blocks).ok_or(())?
+                }
                 _ => return Ok("skipped"),
             };
             let configured_query = request(

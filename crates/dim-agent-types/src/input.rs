@@ -16,6 +16,18 @@ pub struct PendingInput {
         deserialize_with = "crate::optional_non_null"
     )]
     pub has_raw_blocks: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::optional_safe_integer"
+    )]
+    pub revision: Option<u64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub submission_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]

@@ -312,3 +312,128 @@ fn an_admission_call_cannot_carry_mcp_into_a_persisted_approval() {
         "an extension cannot smuggle mcp through the persisted call type"
     );
 }
+
+#[test]
+fn input_update_and_updated_events_round_trip_and_reject_malformed_payloads() {
+    let cases = [
+        (
+            EventKind::InputUpdate(InputUpdateData {
+                input_id: "input-1".into(),
+                user: UserInput {
+                    content: vec![ContentBlock::Text {
+                        text: "edited".into(),
+                    }],
+                },
+                operation_id: Some("op-1".into()),
+                expected_revision: Some(0),
+            }),
+            "input/update",
+            json!({
+                "type": "input",
+                "name": "update",
+                "data": {
+                    "input_id": "input-1",
+                    "user": {"content": [{"type": "text", "text": "edited"}]},
+                    "operation_id": "op-1",
+                    "expected_revision": 0
+                }
+            }),
+            (false, false),
+        ),
+        (
+            EventKind::InputUpdated(InputUpdatedData {
+                input_id: "input-1".into(),
+                user: UserInput {
+                    content: vec![ContentBlock::Text {
+                        text: "edited".into(),
+                    }],
+                },
+                revision: 1,
+                command_sequence: 7,
+                operation_id: Some("op-1".into()),
+            }),
+            "input/updated",
+            json!({
+                "type": "input",
+                "name": "updated",
+                "data": {
+                    "input_id": "input-1",
+                    "user": {"content": [{"type": "text", "text": "edited"}]},
+                    "revision": 1,
+                    "command_sequence": 7,
+                    "operation_id": "op-1"
+                }
+            }),
+            (false, true),
+        ),
+    ];
+    for (kind, key, payload, flags) in cases {
+        assert_eq!(kind.key(), key);
+        assert_eq!(context_flags(key), flags);
+        let draft = EventDraft::new(kind.clone());
+        assert_eq!(serde_json::to_value(&draft).unwrap(), payload);
+        assert_eq!(
+            serde_json::from_value::<EventDraft>(payload).unwrap(),
+            draft
+        );
+        let event = AgentEvent {
+            id: "evt-1".into(),
+            sequence: 8,
+            create_at: 10,
+            tags: None,
+            parent_call_id: None,
+            kind,
+        };
+        assert!(v1::EventRef::new(&event).is_none());
+    }
+    for invalid in [
+        json!({"type":"input","name":"update","data":{"input_id":"i","user":{"content":[{"type":"text","text":"x"}]},"operation_id":null}}),
+        json!({"type":"input","name":"update","data":{"input_id":"i","user":{"content":[{"type":"text","text":"x"}]},"expected_revision":null}}),
+        json!({"type":"input","name":"update","data":{"input_id":"i","user":{"content":[{"type":"text","text":"x"}]},"extra":1}}),
+        json!({"type":"input","name":"updated","data":{"input_id":"i","user":{"content":[{"type":"text","text":"x"}]},"revision":1}}),
+        json!({"type":"input","name":"updated","data":{"input_id":"i","user":{"content":[{"type":"text","text":"x"}]},"revision":1,"command_sequence":2,"operation_id":null}}),
+    ] {
+        assert!(
+            serde_json::from_value::<EventDraft>(invalid.clone()).is_err(),
+            "accepted {invalid}"
+        );
+    }
+    let legacy_pending: PendingInput = serde_json::from_value(json!({
+        "inputId": "i1",
+        "sequence": 4,
+        "mode": "queue",
+        "user": {"content": [{"type": "text", "text": "hello"}]},
+        "applied": false
+    }))
+    .unwrap();
+    assert_eq!(legacy_pending.revision, None);
+    assert_eq!(legacy_pending.submission_id, None);
+    assert!(
+        serde_json::to_value(&legacy_pending)
+            .unwrap()
+            .get("revision")
+            .is_none()
+    );
+    let with_meta: PendingInput = serde_json::from_value(json!({
+        "inputId": "i1",
+        "sequence": 4,
+        "mode": "queue",
+        "user": {"content": [{"type": "text", "text": "hello"}]},
+        "applied": false,
+        "revision": 2,
+        "submissionId": "sub-1"
+    }))
+    .unwrap();
+    assert_eq!(with_meta.revision, Some(2));
+    assert_eq!(with_meta.submission_id.as_deref(), Some("sub-1"));
+    assert!(
+        serde_json::from_value::<PendingInput>(json!({
+            "inputId": "i1",
+            "sequence": 4,
+            "mode": "queue",
+            "applied": false,
+            "revision": null
+        }))
+        .is_err()
+    );
+}

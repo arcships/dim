@@ -51,7 +51,7 @@ where
     T::deserialize(deserializer).map(Some)
 }
 
-mod optional_safe_integer {
+pub mod optional_safe_integer {
     use serde::{Deserializer, Serializer};
 
     pub fn serialize<S: Serializer>(value: &Option<u64>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -68,7 +68,7 @@ mod optional_safe_integer {
     }
 }
 
-mod safe_integer {
+pub mod safe_integer {
     use serde::{Deserializer, Serializer, de};
 
     pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {

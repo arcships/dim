@@ -267,6 +267,12 @@ impl Importer<'_> {
                     self.blocks(session, &mut user.content)?;
                 }
             }
+            EventKind::InputUpdate(input) => {
+                self.blocks(session, &mut input.user.content)?;
+            }
+            EventKind::InputUpdated(input) => {
+                self.blocks(session, &mut input.user.content)?;
+            }
             EventKind::ToolCompleted(result) => self.tool(session, &mut result.result.content)?,
             EventKind::ToolResult(result) => {
                 for result in &mut result.results {

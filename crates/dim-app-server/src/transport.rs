@@ -707,6 +707,7 @@ async fn run_connection(
                                             "session.turn.get",
                                             "session.turn.get.inputId",
                                             "session.input.pending.blockPresence",
+                                            "session.input.pending.editMetadata",
                                             "session.submit",
                                             "session.submit.webSearch",
                                             "session.stop",

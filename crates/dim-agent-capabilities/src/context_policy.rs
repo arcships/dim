@@ -7,8 +7,8 @@ use crate::{
     host::*,
 };
 use dim_agent_runtime::{
-    ContextHistory, QueryFilter, QueryOperand, QueryOutput, QueryPage, QuerySelect, QuerySpec,
-    QueryValue, Timeline, TimelineQuery, TimelineQueryScope,
+    ContextHistory, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect,
+    QuerySpec, QueryValue, Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use serde_json::json;
@@ -797,7 +797,12 @@ impl ContextPolicy {
             let mut query = rising_chain(
                 Some(turn),
                 view.through,
-                &["turn/start", "input/message", "input/consumed"],
+                &[
+                    "turn/start",
+                    "input/message",
+                    "input/updated",
+                    "input/consumed",
+                ],
                 QuerySelect::Events,
                 QueryPage {
                     limit: WINDOW_PAGE_EVENTS,
@@ -898,7 +903,7 @@ impl ContextPolicy {
                 query: QuerySpec {
                     filter: Some(QueryFilter::In {
                         value: QueryOperand::Field { path: "id".into() },
-                        values: consumed,
+                        values: consumed.clone(),
                     }),
                     select: QuerySelect::Events,
                     group_by: vec![],
@@ -913,6 +918,53 @@ impl ContextPolicy {
             unreachable!("event selection returns events")
         };
         events.extend(supplied.into_iter().map(|row| (row.position, row.event)));
+        let updated_reply = self
+            .timeline
+            .query(TimelineQuery {
+                scope: TimelineQueryScope::Chain,
+                include_publishing: false,
+                from: None,
+                through: Some(through),
+                query: QuerySpec {
+                    filter: Some(QueryFilter::And {
+                        conditions: vec![
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "kind".into(),
+                                },
+                                values: vec!["input/updated".into()],
+                            },
+                            QueryFilter::In {
+                                value: QueryOperand::Field {
+                                    path: "data.input_id".into(),
+                                },
+                                values: consumed,
+                            },
+                        ],
+                    }),
+                    select: QuerySelect::Events,
+                    group_by: vec!["data.input_id".into()],
+                    pick: Some(QueryPick::Last),
+                    order_by: vec![],
+                },
+                page: Some(QueryPage { limit, after: None }),
+            })
+            .await
+            .map_err(|error| HostError::failed(error.to_string()))?;
+        let QueryOutput::Events {
+            events: updated_events,
+        } = updated_reply.result
+        else {
+            unreachable!("event selection returns events")
+        };
+        for row in updated_events {
+            if !events
+                .iter()
+                .any(|(_, existing)| existing.id == row.event.id)
+            {
+                events.push((row.position, row.event));
+            }
+        }
         Ok(())
     }
 
@@ -2062,6 +2114,12 @@ fn pinned_inputs(
             _ => None,
         })
         .collect();
+    let mut updated_users: HashMap<&str, &UserInput> = HashMap::new();
+    for event in &events[..cut] {
+        if let EventKind::InputUpdated(data) = &event.kind {
+            updated_users.insert(data.input_id.as_str(), &data.user);
+        }
+    }
     let checkpointed = view
         .context
         .full()
@@ -2100,7 +2158,11 @@ fn pinned_inputs(
                 rendered.push(Message::text(Role::User, text));
             }
         }
-        if let Some(user) = &input.user {
+        let effective_user = updated_users
+            .get(data.input_id.as_str())
+            .copied()
+            .or(input.user.as_ref());
+        if let Some(user) = effective_user {
             rendered.push(user_message(user));
         }
         if !rendered.is_empty() {

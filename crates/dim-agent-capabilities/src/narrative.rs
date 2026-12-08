@@ -119,7 +119,7 @@ pub async fn read(
 
 enum Kind<'a> {
     Input {
-        input: &'a InputMessageData,
+        input: std::borrow::Cow<'a, InputMessageData>,
         live: Vec<bool>,
         working: bool,
     },
@@ -342,7 +342,8 @@ impl<'a> Narrative<'a> {
         let mut told = Told::default();
         let mut open_turn: Option<usize> = None;
         let mut working = false;
-        let mut inputs: HashMap<&'a str, (usize, &'a InputMessageData)> = HashMap::new();
+        let mut inputs: HashMap<&'a str, (usize, std::borrow::Cow<'a, InputMessageData>)> =
+            HashMap::new();
         let mut replies: HashMap<&'a str, usize> = HashMap::new();
         let mut calls: HashMap<(&'a str, &'a str), usize> = HashMap::new();
         let mut approvals: HashMap<&'a str, usize> = HashMap::new();
@@ -355,7 +356,12 @@ impl<'a> Narrative<'a> {
             let mut joined = false;
             match &event.kind {
                 EventKind::InputMessage(data) => {
-                    inputs.insert(id, (index, data));
+                    inputs.insert(id, (index, std::borrow::Cow::Borrowed(data)));
+                }
+                EventKind::InputUpdated(data) => {
+                    if let Some((_, input)) = inputs.get_mut(data.input_id.as_str()) {
+                        input.to_mut().user = Some(data.user.clone());
+                    }
                 }
                 EventKind::InputConsumed(data) => {
                     if let Some((origin, input)) = inputs.get(data.input_id.as_str()) {
@@ -364,8 +370,8 @@ impl<'a> Narrative<'a> {
                             origin: *origin,
                             anchor: index,
                             kind: Kind::Input {
-                                input,
                                 live: live_blocks(input, *origin, &last_block),
+                                input: input.clone(),
                                 working,
                             },
                         });
@@ -945,7 +951,7 @@ impl<'a> Narrative<'a> {
                     input,
                     live,
                     working: false,
-                } => Some((*input, live.as_slice())),
+                } => Some((input.as_ref(), live.as_slice())),
                 _ => None,
             })
             .collect();

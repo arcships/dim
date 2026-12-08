@@ -15,7 +15,7 @@ registerHooks({
   },
 })
 
-const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPermissionState, readProviderCatalog, readSummaries, readTool } = await import("./read.ts")
+const { ProtocolError, readAccountProviders, readBranchCreate, readHistory, readDisplayHistory, readMemberApproval, readModelPreview, readNotification, readPendingInputs, readPermissionState, readProviderCatalog, readSummaries, readTool, readUpdateResult } = await import("./read.ts")
 const { readBranchEntry } = await import("./read.ts")
 
 test("model preview reads the model creation would adopt, and an empty pair is no usable model", () => {
@@ -448,4 +448,101 @@ test("session summaries preserve optional branch presence and reject malformed s
     () => readSummaries([{ ...base, branches: { defaultBranchId: "main", branchCount: "1", openBranchCount: 1, hasBranches: false } }]),
     ProtocolError,
   )
+})
+
+test("held input update results, pending edit metadata, and input/updated events decode strictly", () => {
+  assert.deepEqual(
+    readUpdateResult({
+      status: "updated",
+      inputId: "in-1",
+      sequence: 4,
+      updateSequence: 7,
+      revision: 1,
+      warnings: [{ check: "hooks", message: "timed out" }],
+    }),
+    {
+      status: "updated",
+      inputId: "in-1",
+      sequence: 4,
+      updateSequence: 7,
+      revision: 1,
+      warnings: [{ check: "hooks", message: "timed out" }],
+    },
+  )
+  assert.deepEqual(
+    readUpdateResult({ status: "conflict", inputId: "in-1", sequence: 4, revision: 2 }),
+    { status: "conflict", inputId: "in-1", sequence: 4, revision: 2 },
+  )
+  assert.deepEqual(
+    readUpdateResult({ status: "notHeld", inputId: "in-1" }),
+    { status: "notHeld", inputId: "in-1" },
+  )
+  for (const bad of [
+    { status: "unknown", inputId: "in-1" },
+    { status: "updated", inputId: "in-1", sequence: 4, updateSequence: "7", revision: 1 },
+    { status: "updated", inputId: "in-1", sequence: 4, updateSequence: 7, revision: 1, warnings: [{ check: 1, message: "x" }] },
+    { status: "conflict", inputId: "in-1", sequence: 4 },
+  ]) {
+    assert.throws(() => readUpdateResult(bad), ProtocolError)
+  }
+
+  const pending = readPendingInputs({
+    branchId: "main",
+    through: 9,
+    next: null,
+    inputs: [
+      {
+        inputId: "in-1",
+        sequence: 4,
+        mode: "queue",
+        user: { content: [{ type: "text", text: "edited" }] },
+        applied: false,
+        revision: 2,
+        submissionId: "sub-1",
+      },
+      {
+        inputId: "in-2",
+        sequence: 5,
+        mode: "queue",
+        user: { content: [{ type: "text", text: "plain" }] },
+        applied: false,
+      },
+    ],
+  })
+  assert.equal(pending.inputs.length, 2)
+  assert.equal(pending.inputs[0].revision, 2)
+  assert.equal(pending.inputs[0].submissionId, "sub-1")
+  assert.equal(pending.inputs[1].revision, undefined)
+  assert.equal(pending.inputs[1].submissionId, undefined)
+
+  const updated = page(event("input", "updated", {
+    input_id: "in-1",
+    revision: 2,
+    command_sequence: 6,
+    operation_id: "op-2",
+    user: {
+      content: [
+        { type: "text", text: "edited text" },
+        { type: "text", text: '<dim-skill name="review">\nBODY\n</dim-skill>' },
+        { type: "text", text: '<dim-hooks kind="prompt-submit">\nCTX\n</dim-hooks>' },
+      ],
+    },
+  }, 7))
+  assert.deepEqual(updated.events[0].content, {
+    kind: "input-updated",
+    inputId: "in-1",
+    revision: 2,
+    text: "edited text",
+    user: {
+      content: [
+        { type: "text", text: "edited text" },
+        { type: "text", text: '<dim-skill name="review">\nBODY\n</dim-skill>' },
+        { type: "text", text: '<dim-hooks kind="prompt-submit">\nCTX\n</dim-hooks>' },
+      ],
+    },
+    content: [{ type: "text", text: "edited text" }],
+    skills: ["review"],
+    hooks: 1,
+    operationId: "op-2",
+  })
 })

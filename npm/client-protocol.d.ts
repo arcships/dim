@@ -173,7 +173,7 @@ export type ToolMode = "normal" | "codemode" | "shell"
 export type ToolModeState = { mode: ToolMode; effective: ToolMode }
 
 /** A message the server holds in the queue of a running branch: the operator's own blocks in order, one line of them, its Skills and its stored images. */
-export type QueuedInput = { id: string; sequence: number; text: string; skills?: string[]; hooks?: number; content: OperatorBlock[]; user: UserInput }
+export type QueuedInput = { id: string; sequence: number; text: string; skills?: string[]; hooks?: number; content: OperatorBlock[]; user: UserInput; revision?: number; submissionId?: string }
 
 /** Replacement for `session.input.withdraw`: provide new content or reuse the original input at its branch sequence. */
 export type WithdrawSteer = { steer: UserInput; steerSequence?: never } | { steerSequence: number; steer?: never }
@@ -185,6 +185,11 @@ export type WithdrawSteer = { steer: UserInput; steerSequence?: never } | { stee
 export type WithdrawResult =
   | { status: "deleted"; warnings?: SubmitWarning[] }
   | { status: "notHeld"; warnings?: SubmitWarning[] }
+
+export type UpdateResult =
+  | { status: "updated"; inputId: string; sequence: number; updateSequence: number; revision: number; warnings?: SubmitWarning[] }
+  | { status: "conflict"; inputId: string; sequence: number; revision: number }
+  | { status: "notHeld"; inputId: string }
 
 /** The Timeline facts the projection folds; every other kind is `other`. */
 /** A published MCP tool's entry and server-side name; v3+ projections only. */
@@ -225,6 +230,7 @@ export type EventContent =
   | { kind: "input-consumed"; inputId: string }
   | { kind: "input-applied"; inputId: string }
   | { kind: "input-deleted"; inputId: string }
+  | { kind: "input-updated"; inputId: string; revision: number; text: string; user: UserInput; content: OperatorBlock[]; skills?: string[]; hooks?: number; operationId?: string }
   | { kind: "permission-changed"; policy: PermissionPolicy }
   | { kind: "branch-start" }
   | { kind: "session-forked" }

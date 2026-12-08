@@ -529,6 +529,8 @@ impl<'a> EventRef<'a> {
             && !matches!(
                 event.kind,
                 crate::EventKind::InputConsumed(_)
+                    | crate::EventKind::InputUpdate(_)
+                    | crate::EventKind::InputUpdated(_)
                     | crate::EventKind::ToolUseStart(_)
                     | crate::EventKind::ModelContent(_)
                     | crate::EventKind::PromptChanged(_)

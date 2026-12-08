@@ -97,6 +97,7 @@ pub enum EventContent {
     Input(InputMessageData),
     InputApplied(InputAppliedData),
     InputDeleted(InputDeletedData),
+    InputUpdated(InputUpdatedData),
     TurnEnd(TurnEndData),
     ExecStarted(ExecStartedData),
     ExecEnded(ExecEndedData),
@@ -184,6 +185,9 @@ impl<'de> Deserialize<'de> for Event {
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
             ("input", "deleted") => EventContent::InputDeleted(
+                serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
+            ),
+            ("input", "updated") => EventContent::InputUpdated(
                 serde_json::from_value(wire.data).map_err(serde::de::Error::custom)?,
             ),
             ("turn", "end") => EventContent::TurnEnd(

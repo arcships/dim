@@ -202,8 +202,10 @@ impl ReferencedAttachments {
         let EventKind::Extension(ext) = &event.kind else {
             return Ok(None);
         };
-        if !matches!(input.kind, EventKind::InputMessage(_))
-            || input.sequence.checked_sub(1) != Some(event.sequence)
+        if !matches!(
+            input.kind,
+            EventKind::InputMessage(_) | EventKind::InputUpdated(_)
+        ) || input.sequence.checked_sub(1) != Some(event.sequence)
             || ext.key() != "attachments/referenced"
         {
             return Ok(None);
@@ -220,57 +222,78 @@ pub struct SteerCandidateAttachments {
     pub attachments: Vec<InputAttachmentRef>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateCandidateAttachments {
+    pub update_id: String,
+    pub attachments: Vec<InputAttachmentRef>,
+}
+
+fn take_user_attachment_refs(user: &mut UserInput) -> Option<Vec<InputAttachmentRef>> {
+    let mut refs = Vec::new();
+    for (block_index, block) in user.content.iter_mut().enumerate() {
+        if let ContentBlock::Attachment {
+            text,
+            file_id,
+            name,
+            media_type,
+            bytes,
+        } = block
+        {
+            refs.push(InputAttachmentRef {
+                block_index,
+                file_id: std::mem::take(file_id),
+                name: std::mem::take(name),
+                media_type: media_type.take(),
+                bytes: *bytes,
+            });
+            *block = ContentBlock::Text {
+                text: std::mem::take(text),
+            };
+        }
+    }
+    (!refs.is_empty()).then_some(refs)
+}
+
+pub fn restore_user_attachment_refs(
+    user: &mut UserInput,
+    refs: Vec<InputAttachmentRef>,
+) -> Result<(), &'static str> {
+    for reference in refs {
+        let Some(block) = user.content.get_mut(reference.block_index) else {
+            return Err("attachment index is outside the user input");
+        };
+        let ContentBlock::Text { text } = block else {
+            return Err("attachment index must address a text block");
+        };
+        *block = ContentBlock::Attachment {
+            text: std::mem::take(text),
+            file_id: reference.file_id,
+            name: reference.name,
+            media_type: reference.media_type,
+            bytes: reference.bytes,
+        };
+    }
+    Ok(())
+}
+
 impl InputMessageData {
     fn take_attachment_refs(&mut self) -> Option<Vec<InputAttachmentRef>> {
-        let mut refs = Vec::new();
-        for (block_index, block) in self.user.as_mut()?.content.iter_mut().enumerate() {
-            if let ContentBlock::Attachment {
-                text,
-                file_id,
-                name,
-                media_type,
-                bytes,
-            } = block
-            {
-                refs.push(InputAttachmentRef {
-                    block_index,
-                    file_id: std::mem::take(file_id),
-                    name: std::mem::take(name),
-                    media_type: media_type.take(),
-                    bytes: *bytes,
-                });
-                *block = ContentBlock::Text {
-                    text: std::mem::take(text),
-                };
-            }
-        }
-        (!refs.is_empty()).then_some(refs)
+        take_user_attachment_refs(self.user.as_mut()?)
     }
 
     pub fn restore_attachment_refs(
         &mut self,
         refs: Vec<InputAttachmentRef>,
     ) -> Result<(), &'static str> {
-        for reference in refs {
-            let Some(block) = self
-                .user
-                .as_mut()
-                .and_then(|user| user.content.get_mut(reference.block_index))
-            else {
-                return Err("attachment index is outside the withdrawal candidate");
+        let Some(user) = self.user.as_mut() else {
+            return if refs.is_empty() {
+                Ok(())
+            } else {
+                Err("attachment index is outside the withdrawal candidate")
             };
-            let ContentBlock::Text { text } = block else {
-                return Err("attachment index must address a text block");
-            };
-            *block = ContentBlock::Attachment {
-                text: std::mem::take(text),
-                file_id: reference.file_id,
-                name: reference.name,
-                media_type: reference.media_type,
-                bytes: reference.bytes,
-            };
-        }
-        Ok(())
+        };
+        restore_user_attachment_refs(user, refs)
     }
 
     pub fn text(text: impl Into<String>, mode: Option<InputMode>) -> Self {
@@ -351,6 +374,70 @@ impl InputWithdrawData {
 #[serde(deny_unknown_fields)]
 pub struct InputDeletedData {
     pub input_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputUpdateData {
+    pub input_id: String,
+    pub user: UserInput,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub operation_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub expected_revision: Option<u64>,
+}
+
+impl InputUpdateData {
+    pub const MAX_OPERATION_ID_BYTES: usize = 256;
+
+    pub fn validate_external(&self) -> Result<(), &'static str> {
+        if self.input_id.is_empty() {
+            return Err("input_id must not be empty");
+        }
+        if !self.user.has_operator_content() {
+            return Err("user input content must not be empty");
+        }
+        if let Some(operation_id) = &self.operation_id {
+            if operation_id.is_empty() {
+                return Err("operation_id must not be empty");
+            }
+            if operation_id.len() > Self::MAX_OPERATION_ID_BYTES {
+                return Err("operation_id exceeds 256 bytes");
+            }
+        }
+        if self
+            .expected_revision
+            .is_some_and(|revision| revision > crate::JS_MAX_SAFE_INTEGER)
+        {
+            return Err("expected_revision exceeds JavaScript's safe range");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputUpdatedData {
+    pub input_id: String,
+    pub user: UserInput,
+    #[serde(with = "crate::safe_integer")]
+    pub revision: u64,
+    #[serde(with = "crate::safe_integer")]
+    pub command_sequence: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub operation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1412,6 +1499,8 @@ pub enum EventKind {
     InputConsumed(InputConsumedData),
     InputWithdraw(InputWithdrawData),
     InputDeleted(InputDeletedData),
+    InputUpdate(InputUpdateData),
+    InputUpdated(InputUpdatedData),
     StopInterrupt(StopInterruptData),
     ApprovalRequest(ApprovalRequestData),
     ApprovalRespond(ApprovalRespondData),
@@ -1525,6 +1614,26 @@ impl EventKind {
                     }),
                 )
             }
+            Self::InputUpdate(update) => {
+                let attachments = take_user_attachment_refs(&mut update.user)?;
+                (
+                    "update-candidate",
+                    serde_json::to_value(UpdateCandidateAttachments {
+                        update_id: event_id.into(),
+                        attachments,
+                    }),
+                )
+            }
+            Self::InputUpdated(updated) => {
+                let attachments = take_user_attachment_refs(&mut updated.user)?;
+                (
+                    "referenced",
+                    serde_json::to_value(ReferencedAttachments {
+                        input_id: event_id.into(),
+                        attachments,
+                    }),
+                )
+            }
             _ => return None,
         };
         Some(Self::Extension(
@@ -1624,6 +1733,7 @@ pub const CONTEXT_RENDER_KEYS: &[&str] = &[
 
 pub const CONTEXT_STATE_KEYS: &[&str] = &[
     "input/message",
+    "input/updated",
     "input/consumed",
     "context/configured",
     "context/compaction",
@@ -1663,6 +1773,8 @@ impl EventKind {
             Self::InputApplied(_) => "input/applied",
             Self::InputWithdraw(_) => "input/withdraw",
             Self::InputDeleted(_) => "input/deleted",
+            Self::InputUpdate(_) => "input/update",
+            Self::InputUpdated(_) => "input/updated",
             Self::InputConsumed(_) => "input/consumed",
             Self::StopInterrupt(_) => "stop/interrupt",
             Self::ApprovalRequest(_) => "approval/request",
@@ -1789,6 +1901,10 @@ pub enum InputEvent {
     InputWithdraw(InputWithdrawData),
     #[serde(rename = "deleted")]
     InputDeleted(InputDeletedData),
+    #[serde(rename = "update")]
+    InputUpdate(InputUpdateData),
+    #[serde(rename = "updated")]
+    InputUpdated(InputUpdatedData),
 }
 
 #[derive(Deserialize)]
@@ -2041,6 +2157,8 @@ impl From<TaggedEvent> for EventKind {
             TaggedEvent::Input(InputEvent::InputApplied(data)) => Self::InputApplied(data),
             TaggedEvent::Input(InputEvent::InputWithdraw(data)) => Self::InputWithdraw(data),
             TaggedEvent::Input(InputEvent::InputDeleted(data)) => Self::InputDeleted(data),
+            TaggedEvent::Input(InputEvent::InputUpdate(data)) => Self::InputUpdate(data),
+            TaggedEvent::Input(InputEvent::InputUpdated(data)) => Self::InputUpdated(data),
             TaggedEvent::Input(InputEvent::InputConsumed(data)) => Self::InputConsumed(data),
             TaggedEvent::Stop(StopEvent::Interrupt(data)) => Self::StopInterrupt(data),
             TaggedEvent::Approval(ApprovalEvent::Request(data)) => Self::ApprovalRequest(data),
@@ -2142,6 +2260,16 @@ impl Serialize for EventKind {
             Self::InputDeleted(data) => {
                 state.serialize_field("type", "input")?;
                 state.serialize_field("name", "deleted")?;
+                state.serialize_field("data", data)?;
+            }
+            Self::InputUpdate(data) => {
+                state.serialize_field("type", "input")?;
+                state.serialize_field("name", "update")?;
+                state.serialize_field("data", data)?;
+            }
+            Self::InputUpdated(data) => {
+                state.serialize_field("type", "input")?;
+                state.serialize_field("name", "updated")?;
                 state.serialize_field("data", data)?;
             }
             Self::StopInterrupt(data) => {

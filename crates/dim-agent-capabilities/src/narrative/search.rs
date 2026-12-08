@@ -484,6 +484,10 @@ impl Search<'_> {
                 one_of("id", ids),
                 and(vec![kinds(&["input/message"]), one_of("id", property(3))]),
                 and(vec![
+                    kinds(&["input/updated"]),
+                    one_of("data.input_id", property(3)),
+                ]),
+                and(vec![
                     kinds(&["step/text", "step/model-content", "step/model-output-end"]),
                     one_of("data.request_id", requests),
                 ]),
@@ -616,11 +620,18 @@ fn text_candidates(words: &[String]) -> Option<QueryFilter> {
     Some(or(vec![
         and(vec![
             kinds(&["input/consumed"]),
-            exists(and(vec![
-                kinds(&["input/message"]),
-                joined("id", "data.input_id"),
-                text("data", &[]),
-            ])),
+            or(vec![
+                exists(and(vec![
+                    kinds(&["input/message"]),
+                    joined("id", "data.input_id"),
+                    text("data", &[]),
+                ])),
+                exists(and(vec![
+                    kinds(&["input/updated"]),
+                    joined("data.input_id", "data.input_id"),
+                    text("data", &[]),
+                ])),
+            ]),
         ]),
         and(vec![
             kinds(&["step/model-start"]),
@@ -1040,8 +1051,29 @@ impl Search<'_> {
         let Some(row) = rows.first() else {
             return Ok(None);
         };
-        let input: InputMessageData = serde_json::from_value(value(row, 0).clone())
+        let mut input: InputMessageData = serde_json::from_value(value(row, 0).clone())
             .map_err(|error| HostError::failed(error.to_string()))?;
+        let mut updated_query = self.request(
+            and(vec![
+                kinds(&["input/updated"]),
+                one_of("data.input_id", [json!(id)]),
+            ]),
+            QuerySelect::Fields {
+                fields: vec!["data.user".into()],
+            },
+        );
+        updated_query.query.pick = Some(QueryPick::Last);
+        updated_query.page.as_mut().unwrap().limit = NonZeroU64::MIN;
+        let updated_reply = self.branch.query(updated_query).await?;
+        let QueryOutput::Rows { rows: updated_rows } = updated_reply.result else {
+            unreachable!("updated input properties")
+        };
+        if let Some(updated_row) = updated_rows.first() {
+            input.user = Some(
+                serde_json::from_value(value(updated_row, 0).clone())
+                    .map_err(|error| HostError::failed(error.to_string()))?,
+            );
+        }
         let current = self
             .current_keys(
                 input

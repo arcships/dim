@@ -2414,3 +2414,48 @@ test("a replayed empty snapshot keeps the counts a truncated window seeds", asyn
   assert.deepEqual(rows.filter(row => row.kind === "tool").map(row => row.callId), ["call"], JSON.stringify(rows))
   assert.deepEqual(rows.filter(row => row.kind === "assistant").map(row => [row.text, row.streaming]), [[" and run it", true]], JSON.stringify(rows))
 })
+
+test("input-updated replaces held queue and timeline row text live and across prepend", async () => {
+  const { Projection } = await import("../src/projection.ts")
+  const live = new Projection()
+  const original = {
+    id: "in-1",
+    sequence: 1,
+    createAt: 1,
+    content: {
+      kind: "input",
+      text: "original draft",
+      user: { content: [{ type: "text", text: "original draft" }] },
+      content: [{ type: "text", text: "original draft" }],
+      blocks: [],
+    },
+  }
+  const updated = {
+    id: "upd-1",
+    sequence: 5,
+    createAt: 5,
+    content: {
+      kind: "input-updated",
+      inputId: "in-1",
+      revision: 1,
+      text: "edited draft",
+      user: { content: [{ type: "text", text: "edited draft" }] },
+      content: [{ type: "text", text: "edited draft" }],
+    },
+  }
+  live.apply(original)
+  assert.equal(live.queued()[0].text, "original draft")
+  assert.equal(live.rows[0].text, "original draft")
+  live.apply(updated)
+  assert.equal(live.queued()[0].text, "edited draft")
+  assert.equal(live.queued()[0].revision, 1)
+  assert.equal(live.rows[0].text, "edited draft")
+
+  const earlier = new Projection()
+  earlier.apply(original)
+  const windowed = new Projection()
+  windowed.apply(updated)
+  windowed.prepend(earlier)
+  assert.equal(windowed.rows[0].kind, "user")
+  assert.equal(windowed.rows[0].text, "edited draft")
+})

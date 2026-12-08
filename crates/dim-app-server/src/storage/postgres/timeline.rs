@@ -259,6 +259,8 @@ impl EventHeaders {
             EventKind::InputConsumed(d) => h.input_id = bytes(&d.input_id),
             EventKind::InputWithdraw(d) => h.input_id = bytes(&d.input_id),
             EventKind::InputDeleted(d) => h.input_id = bytes(&d.input_id),
+            EventKind::InputUpdate(d) => h.input_id = bytes(&d.input_id),
+            EventKind::InputUpdated(d) => h.input_id = bytes(&d.input_id),
             EventKind::ApprovalRequest(d) => {
                 h.approval_id = bytes(&d.approval_id);
                 fill_source(&mut h, &d.source);
@@ -474,7 +476,9 @@ async fn insert_events(
         let event = &r.event;
         let (uuid, id) = encode_id(&event.id);
         let source: i16 = match event.kind {
-            EventKind::InputMessage(_) => 1,
+            EventKind::InputMessage(_) | EventKind::InputUpdate(_) | EventKind::InputUpdated(_) => {
+                1
+            }
             EventKind::Thinking(_)
             | EventKind::Text(_)
             | EventKind::ModelContent(_)
@@ -934,8 +938,9 @@ impl TimelineStore for PostgresTimelineStore {
 mod tests {
     use super::*;
     use dim_agent_types::{
-        BranchCreateData, DeltaData, ExtensionEvent, InputMessageData, ProviderToolData,
-        ProviderToolOutput, SourceData, SourceReference, ToolCall, ToolUseData,
+        BranchCreateData, ContentBlock, DeltaData, ExtensionEvent, InputMessageData,
+        InputUpdateData, InputUpdatedData, ProviderToolData, ProviderToolOutput, SourceData,
+        SourceReference, ToolCall, ToolUseData, UserInput,
     };
     use serde_json::json;
 
@@ -981,6 +986,27 @@ mod tests {
         input.submission_id = Some("sub-1".into());
         let kinds = vec![
             EventKind::InputMessage(input),
+            EventKind::InputUpdate(InputUpdateData {
+                input_id: "inp-1".into(),
+                user: UserInput {
+                    content: vec![ContentBlock::Text {
+                        text: "edited".into(),
+                    }],
+                },
+                operation_id: Some("op-1".into()),
+                expected_revision: Some(0),
+            }),
+            EventKind::InputUpdated(InputUpdatedData {
+                input_id: "inp-1".into(),
+                user: UserInput {
+                    content: vec![ContentBlock::Text {
+                        text: "edited".into(),
+                    }],
+                },
+                revision: 1,
+                command_sequence: 1,
+                operation_id: Some("op-1".into()),
+            }),
             EventKind::Text(DeltaData {
                 turn_id: "turn-1".into(),
                 request_id: "req-1".into(),

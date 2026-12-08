@@ -213,6 +213,7 @@ impl Snapshot {
                     "step/tool-start",
                     "step/tool-completed",
                     "input/message",
+                    "input/updated",
                     "input/consumed",
                     "step/text",
                     "step/model-content",

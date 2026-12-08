@@ -5729,7 +5729,11 @@ fn message_block(from: &str, to: &str, content: &str, final_message: bool) -> In
     }
 }
 enum LineRead {
-    Input(InputMessageData),
+    Input {
+        id: String,
+        data: InputMessageData,
+    },
+    InputUpdated(InputUpdatedData),
     Text(TextData),
     Start(ToolUseStartData),
     End(TurnEndData),
@@ -5754,11 +5758,12 @@ async fn line_read_items(
         (
             &[
                 "input/message",
+                "input/updated",
                 "step/text",
                 "step/tool-use-start",
                 "turn/end",
             ],
-            &["position.sequence", "kind", "data"],
+            &["position.sequence", "kind", "id", "data"],
         ),
         (
             &["step/tool-call"],
@@ -5829,12 +5834,19 @@ async fn line_read_items(
                         QueryValue::Value {
                             value: serde_json::Value::String(kind),
                         },
+                        QueryValue::Value {
+                            value: serde_json::Value::String(id),
+                        },
                         QueryValue::Value { value: data },
                     ],
                 ) => match kind.as_str() {
-                    "input/message" => {
-                        LineRead::Input(serde_json::from_value(data.clone()).expect("input fields"))
-                    }
+                    "input/message" => LineRead::Input {
+                        id: id.clone(),
+                        data: serde_json::from_value(data.clone()).expect("input fields"),
+                    },
+                    "input/updated" => LineRead::InputUpdated(
+                        serde_json::from_value(data.clone()).expect("input updated fields"),
+                    ),
                     "step/text" => {
                         LineRead::Text(serde_json::from_value(data.clone()).expect("text fields"))
                     }
@@ -5955,6 +5967,12 @@ async fn line_read_items(
         }
     }
     facts.sort_by_key(|(sequence, _)| *sequence);
+    let mut updated_users: BTreeMap<String, UserInput> = BTreeMap::new();
+    for (_, fact) in &facts {
+        if let LineRead::InputUpdated(data) = fact {
+            updated_users.insert(data.input_id.clone(), data.user.clone());
+        }
+    }
     let mut items: Vec<serde_json::Value> = Vec::new();
     let mut text_request: Option<String> = None;
     let mut previous = after;
@@ -5962,31 +5980,64 @@ async fn line_read_items(
     for (sequence, fact) in facts {
         let mut merged = None;
         match fact {
-            LineRead::Input(data) => items.push(serde_json::json!({"sequence":sequence,"type":"input","mode":data.effective_mode(),"user":data.user,"blocks":data.blocks})),
+            LineRead::Input { id, mut data } => {
+                if let Some(user) = updated_users.get(&id) {
+                    data.user = Some(user.clone());
+                }
+                items.push(serde_json::json!({"sequence":sequence,"type":"input","mode":data.effective_mode(),"user":data.user,"blocks":data.blocks}));
+            }
+            LineRead::InputUpdated(_) => {}
             LineRead::Text(data) => {
-                if text_request.as_deref()==Some(data.request_id.as_str()) && sequence==previous+1
-                    && let Some(text)=items.last_mut().and_then(|item|item.get_mut("text")) {
-                    *text=serde_json::json!(format!("{}{}",text.as_str().unwrap(),data.delta));
-                } else { items.push(serde_json::json!({"sequence":sequence,"type":"text","text":data.delta})); }
-                merged=Some(data.request_id);
-            },
-            LineRead::Start(data)=>{ names.insert((data.request_id,data.call_id),data.name); },
-            LineRead::Calls { request,calls }=>for (id,name) in calls { names.insert((request.clone(),id.clone()),name.clone()); items.push(serde_json::json!({"sequence":sequence,"type":"tool_call","callId":id,"name":name})); },
-            LineRead::Results { request,results }=>for (id,error,effects) in results {
-                let mut item=serde_json::json!({"sequence":sequence,"type":"tool_result","callId":id,"status":if error {"error"} else {"ok"}});
-                if let Some(name)=names.get(&(request.clone(),id)) { item["name"]=serde_json::json!(name); }
-                if let Some(effects)=effects { item["effects"]=serde_json::json!(effects); }
-                items.push(item);
-            },
-            LineRead::End(data)=>{
-                let mut item=serde_json::json!({"sequence":sequence,"type":"turn_end"});
+                if text_request.as_deref() == Some(data.request_id.as_str())
+                    && sequence == previous + 1
+                    && let Some(text) = items.last_mut().and_then(|item| item.get_mut("text"))
+                {
+                    *text = serde_json::json!(format!("{}{}", text.as_str().unwrap(), data.delta));
+                } else {
+                    items.push(
+                        serde_json::json!({"sequence":sequence,"type":"text","text":data.delta}),
+                    );
+                }
+                merged = Some(data.request_id);
+            }
+            LineRead::Start(data) => {
+                names.insert((data.request_id, data.call_id), data.name);
+            }
+            LineRead::Calls { request, calls } => {
+                for (id, name) in calls {
+                    names.insert((request.clone(), id.clone()), name.clone());
+                    items.push(serde_json::json!({"sequence":sequence,"type":"tool_call","callId":id,"name":name}));
+                }
+            }
+            LineRead::Results { request, results } => {
+                for (id, error, effects) in results {
+                    let mut item = serde_json::json!({"sequence":sequence,"type":"tool_result","callId":id,"status":if error {"error"} else {"ok"}});
+                    if let Some(name) = names.get(&(request.clone(), id)) {
+                        item["name"] = serde_json::json!(name);
+                    }
+                    if let Some(effects) = effects {
+                        item["effects"] = serde_json::json!(effects);
+                    }
+                    items.push(item);
+                }
+            }
+            LineRead::End(data) => {
+                let mut item = serde_json::json!({"sequence":sequence,"type":"turn_end"});
                 match data.outcome {
-                    TurnOutcome::Completed {..}=>item["status"]=serde_json::json!("completed"),
-                    TurnOutcome::Failed { error }=>{item["status"]=serde_json::json!("failed");item["reason"]=serde_json::json!(error);},
-                    TurnOutcome::Cancelled { reason }=>{item["status"]=serde_json::json!("cancelled");item["reason"]=serde_json::json!(reason);},
+                    TurnOutcome::Completed { .. } => {
+                        item["status"] = serde_json::json!("completed")
+                    }
+                    TurnOutcome::Failed { error } => {
+                        item["status"] = serde_json::json!("failed");
+                        item["reason"] = serde_json::json!(error);
+                    }
+                    TurnOutcome::Cancelled { reason } => {
+                        item["status"] = serde_json::json!("cancelled");
+                        item["reason"] = serde_json::json!(reason);
+                    }
                 }
                 items.push(item);
-            },
+            }
         }
         previous = sequence;
         text_request = merged;

@@ -82,6 +82,21 @@ fn number(facts: &mut Facts, value: &str, kind: &str) -> Option<()> {
     Some(())
 }
 
+fn user_text(user: &dim_agent_types::UserInput) -> Option<String> {
+    let mut text = Some(String::new());
+    for (index, block) in user.content.iter().enumerate() {
+        if let ContentBlock::Text { text: value } = block
+            && !runtime_context(index, value)
+        {
+            if text.as_ref().is_some_and(|s| !s.is_empty()) {
+                append(&mut text, "\n");
+            }
+            append(&mut text, value);
+        }
+    }
+    text
+}
+
 pub(super) fn select(events: &[QueryEvent], session: &str, home: &str) -> Conversation {
     let mut facts = Facts {
         homes: vec![home.to_owned()],
@@ -99,27 +114,20 @@ pub(super) fn select(events: &[QueryEvent], session: &str, home: &str) -> Conver
         }
         let selected = match &event.kind {
             EventKind::InputMessage(input) => {
-                if let Some(user) = &input.user {
-                    let mut text = Some(String::new());
-                    for (index, block) in user.content.iter().enumerate() {
-                        if let ContentBlock::Text { text: value } = block
-                            && !runtime_context(index, value)
-                        {
-                            if text.as_ref().is_some_and(|s| !s.is_empty()) {
-                                append(&mut text, "\n");
-                            }
-                            append(&mut text, value);
-                        }
-                    }
-                    if let Some(text) = text {
-                        pending.insert(&event.id, text);
-                    }
+                if let Some(text) = input.user.as_ref().and_then(user_text) {
+                    pending.insert(event.id.as_str(), text);
                 }
                 None
             }
-            EventKind::InputConsumed(data) => {
-                pending.remove(&data.input_id).map(|text| ("user", text))
+            EventKind::InputUpdated(input) => {
+                if let Some(text) = user_text(&input.user) {
+                    pending.insert(input.input_id.as_str(), text);
+                }
+                None
             }
+            EventKind::InputConsumed(data) => pending
+                .remove(data.input_id.as_str())
+                .map(|text| ("user", text)),
             EventKind::ToolStart(data) => {
                 ids_complete &= number(&mut facts, &data.call_id, "call").is_some();
                 None

@@ -816,9 +816,43 @@ impl ContextUsage {
         match kind {
             "input/consumed" => {
                 let mut fields = self.fields(id, through, &["data.input_id"]).await?;
-                let input: String = decode(fields.remove(0))?;
-                let mut fields = self.fields(&input, through, &["data"]).await?;
-                let input: InputMessageData = decode(fields.remove(0))?;
+                let input_id: String = decode(fields.remove(0))?;
+                let mut fields = self.fields(&input_id, through, &["data"]).await?;
+                let mut input: InputMessageData = decode(fields.remove(0))?;
+                let mut update_query = request(
+                    TimelineQueryScope::Chain,
+                    through,
+                    &["input/updated"],
+                    &["data.user"],
+                );
+                update_query.query.filter = Some(QueryFilter::And {
+                    conditions: vec![
+                        update_query.query.filter.take().unwrap(),
+                        QueryFilter::In {
+                            value: QueryOperand::Field {
+                                path: "data.input_id".into(),
+                            },
+                            values: vec![input_id.into()],
+                        },
+                    ],
+                });
+                update_query.query.pick = Some(QueryPick::Last);
+                update_query.page = Some(QueryPage {
+                    limit: NonZeroU64::MIN,
+                    after: None,
+                });
+                let QueryOutput::Rows { mut rows } = self
+                    .timeline
+                    .query(update_query)
+                    .await
+                    .map_err(|e| fault(e.to_string()))?
+                    .result
+                else {
+                    unreachable!("updated input fields")
+                };
+                if let Some(mut row) = rows.pop() {
+                    input.user = Some(decode(row.values.remove(0))?);
+                }
                 for projection in render_input(id, &input) {
                     message(&mut entry, counter, machine.empty, &projection.message)?;
                     entry.last_entry = Some(LastEntry {

@@ -368,6 +368,8 @@ impl Projection {
                         user: Some(user.clone()),
                         applied: false,
                         has_raw_blocks: Some(!data.blocks.is_empty()),
+                        revision: Some(0),
+                        submission_id: data.submission_id.clone(),
                     });
                 } else if let Some(text) = data.blocks.iter().find_map(|block| {
                     let dim_agent_types::InputBlock::Raw { text, .. } = block;
@@ -404,6 +406,16 @@ impl Projection {
             }
             EventContent::InputDeleted(data) => {
                 self.inputs.retain(|input| input.input_id != data.input_id);
+            }
+            EventContent::InputUpdated(data) => {
+                if let Some(input) = self
+                    .inputs
+                    .iter_mut()
+                    .find(|input| input.input_id == data.input_id)
+                {
+                    input.user = Some(data.user.clone());
+                    input.revision = Some(data.revision);
+                }
             }
             EventContent::BranchCreate(data) => {
                 let id = data.branch.get(..8).unwrap_or(&data.branch);
@@ -7405,5 +7417,69 @@ mod tests {
         let expected = shapes(&live);
         let merged = project_split(&events, &[2]);
         assert_eq!(shapes(&merged), expected);
+    }
+
+    #[test]
+    fn input_updated_replaces_held_queue_text_and_applies_edited_message() {
+        let mut projection = Projection::default();
+        projection.apply(
+            "main",
+            &Event {
+                id: "in-1".into(),
+                sequence: 1,
+                create_at: 1,
+                parent_call_id: None,
+                content: EventContent::Input(dim_agent_types::InputMessageData {
+                    submission_id: Some("sub-1".into()),
+                    ..dim_agent_types::InputMessageData::text("draft one", Some(InputMode::Queue))
+                }),
+            },
+        );
+        assert_eq!(projection.snapshot().queued[0].text, "draft one");
+
+        projection.apply(
+            "main",
+            &Event {
+                id: "upd-1".into(),
+                sequence: 2,
+                create_at: 2,
+                parent_call_id: None,
+                content: EventContent::InputUpdated(dim_agent_types::InputUpdatedData {
+                    input_id: "in-1".into(),
+                    user: UserInput {
+                        content: vec![ContentBlock::Text {
+                            text: "edited draft".into(),
+                        }],
+                    },
+                    revision: 1,
+                    command_sequence: 2,
+                    operation_id: Some("op-1".into()),
+                }),
+            },
+        );
+        assert_eq!(projection.snapshot().queued[0].text, "edited draft");
+
+        projection.apply(
+            "main",
+            &Event {
+                id: "app-1".into(),
+                sequence: 3,
+                create_at: 3,
+                parent_call_id: None,
+                content: EventContent::InputApplied(dim_agent_types::InputAppliedData {
+                    input_id: "in-1".into(),
+                    mode: Some(InputMode::Queue),
+                }),
+            },
+        );
+        let snapshot = projection.snapshot();
+        assert!(
+            snapshot
+                .rows
+                .iter()
+                .any(|row| row.kind == RowKind::UserMessage && row.text == "edited draft")
+        );
+        assert!(!snapshot.queued[0].held);
+        assert_eq!(snapshot.queued[0].text, "edited draft");
     }
 }

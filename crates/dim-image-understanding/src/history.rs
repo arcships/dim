@@ -5,8 +5,8 @@ use dim_agent_runtime::{
     TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::{
-    AgentEvent, ContentBlock, EventKind, ImageSource, ImageSourceType, TimelinePosition,
-    ToolContent, ToolContentBlock,
+    AgentEvent, ContentBlock, EventKind, ImageSource, ImageSourceType, InputMessageData,
+    InputUpdatedData, TimelinePosition, ToolContent, ToolContentBlock,
 };
 use std::num::NonZeroU64;
 
@@ -90,6 +90,7 @@ impl Index {
                 },
                 values: vec![
                     json!("input/message"),
+                    json!("input/updated"),
                     json!("step/tool-call"),
                     json!("step/tool-result"),
                 ],
@@ -113,22 +114,23 @@ impl Index {
             };
             for item in events {
                 match &item.event.kind {
-                    EventKind::InputMessage(data) => {
-                        if let Some(user) = &data.user {
-                            for (block, content) in user.content.iter().enumerate() {
-                                if let ContentBlock::Image { source: image } = content
-                                    && let Some(reference) =
-                                        image_reference(&source(owner, image, cancel).await?)
-                                {
-                                    self.images.insert(
-                                        reference,
-                                        ImageLocation {
-                                            event: item.event.id.clone(),
-                                            result: None,
-                                            block,
-                                        },
-                                    );
-                                }
+                    EventKind::InputMessage(InputMessageData {
+                        user: Some(user), ..
+                    })
+                    | EventKind::InputUpdated(InputUpdatedData { user, .. }) => {
+                        for (block, content) in user.content.iter().enumerate() {
+                            if let ContentBlock::Image { source: image } = content
+                                && let Some(reference) =
+                                    image_reference(&source(owner, image, cancel).await?)
+                            {
+                                self.images.insert(
+                                    reference,
+                                    ImageLocation {
+                                        event: item.event.id.clone(),
+                                        result: None,
+                                        block,
+                                    },
+                                );
                             }
                         }
                     }
@@ -263,6 +265,12 @@ pub(super) async fn image(
             let ContentBlock::Image { source } =
                 &data.user.as_ref().expect("indexed user image").content[location.block]
             else {
+                unreachable!("indexed image block")
+            };
+            source
+        }
+        EventKind::InputUpdated(data) => {
+            let ContentBlock::Image { source } = &data.user.content[location.block] else {
                 unreachable!("indexed image block")
             };
             source

@@ -1423,3 +1423,223 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_input_update_validates_uploads_steers_edited_attachments_and_replays_across_restart()
+{
+    let home = Home::new();
+    let model = Arc::new(HeldModel {
+        entered: Default::default(),
+        release: CancellationToken::new(),
+    });
+    let server = launch_with_model(&home, true, model.clone(), None).await;
+    let mut client = Client::version(&server, 4).await;
+    let session = client.create(&home.0.join("work")).await;
+    let other = client.create(&home.0.join("work")).await;
+    let base = json!({"sessionId": session, "branchId": "main"});
+
+    let put1 = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session, "text": "first file"}),
+        )
+        .await;
+    let file1 = put1["result"]["attachmentId"].as_str().unwrap().to_owned();
+    let put2 = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": session, "text": "second edited file"}),
+        )
+        .await;
+    let file2 = put2["result"]["attachmentId"].as_str().unwrap().to_owned();
+    let foreign = client
+        .rpc(
+            "attachment.put",
+            json!({"sessionId": other, "text": "foreign"}),
+        )
+        .await;
+    let foreign_id = foreign["result"]["attachmentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let upload1 = json!({"type": "attachment", "fileId": file1, "name": "one.txt", "bytes": 10, "text": "[one]"});
+    let upload2 = json!({"type": "attachment", "fileId": file2, "name": "two.txt", "bytes": 18, "text": "[two]"});
+    let foreign_upload = json!({"type": "attachment", "fileId": foreign_id, "name": "foreign.txt", "bytes": 7, "text": "[foreign]"});
+
+    let started = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session, "text": "hold turn"}),
+        )
+        .await;
+    assert!(started.get("error").is_none(), "{started}");
+    tokio::time::timeout(Duration::from_secs(10), model.entered.notified())
+        .await
+        .unwrap();
+
+    let submission_id = uuid::Uuid::new_v4().to_string();
+    let queued = client
+        .rpc(
+            "session.submit",
+            json!({
+                "sessionId": session,
+                "submissionId": submission_id,
+                "user": {"content": [{"type": "text", "text": "original text"}, upload1]}
+            }),
+        )
+        .await;
+    assert!(queued.get("error").is_none(), "{queued}");
+    let input_id = queued["result"]["event"]["id"].as_str().unwrap().to_owned();
+    let input_seq = queued["result"]["event"]["sequence"].as_u64().unwrap();
+
+    let rejected = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": input_id,
+                "expectedRevision": 0,
+                "operationId": "op-foreign",
+                "user": {"content": [foreign_upload]}
+            }),
+        )
+        .await;
+    assert!(rejected.get("error").is_some(), "{rejected}");
+
+    let updated = client
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": input_id,
+                "expectedRevision": 0,
+                "operationId": "op-att-1",
+                "user": {"content": [{"type": "text", "text": "edited text"}, upload2]}
+            }),
+        )
+        .await;
+    assert_eq!(updated["result"]["status"], "updated", "{updated}");
+    assert_eq!(updated["result"]["sequence"], input_seq);
+    assert_eq!(updated["result"]["revision"], 1);
+    let update_seq = updated["result"]["updateSequence"].as_u64().unwrap();
+
+    let sources = client.rpc("session.sources", base.clone()).await;
+    assert!(
+        sources["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["fileId"] == file2 && item["sequence"] == update_seq),
+        "{sources}"
+    );
+    let display = client
+        .rpc(
+            "session.history.display",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "tail": true,
+                "transcript": true,
+                "entries": 16,
+                "limit": 100
+            }),
+        )
+        .await;
+    assert!(display.get("error").is_none(), "{display}");
+    assert!(
+        display["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "input"
+                && item["name"] == "updated"
+                && item["data"]["input_id"] == input_id),
+        "{display}"
+    );
+
+    let steered = client
+        .rpc(
+            "session.input.withdraw",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": input_id,
+                "steerSequence": input_seq
+            }),
+        )
+        .await;
+    assert_eq!(steered["result"]["status"], "deleted", "{steered}");
+    let steer_id = steered["result"]["steer"]["inputId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sources_after_steer = client.rpc("session.sources", base.clone()).await;
+    assert!(
+        sources_after_steer["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["eventId"] == steer_id && item["fileId"] == file2),
+        "{sources_after_steer}"
+    );
+
+    let active = server.agent().unwrap().get_session(&session).unwrap();
+    let steer_event = chain_events(&active, "main", ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|event| event.id == steer_id)
+        .expect("replacement steer event");
+    let EventKind::InputMessage(steer_data) = &steer_event.kind else {
+        panic!("expected InputMessage, got {steer_event:?}");
+    };
+    assert_eq!(
+        steer_data.user.as_ref().unwrap().content[0],
+        dim_agent_types::ContentBlock::Text {
+            text: "edited text".into()
+        }
+    );
+
+    model.release.cancel();
+    active.idle("main").await.unwrap();
+    drop(active);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let restarted = launch(&home, true).await;
+    let mut client2 = Client::version(&restarted, 4).await;
+    let attached = client2
+        .rpc("session.attach", json!({"sessionId": session}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    let replayed = client2
+        .rpc(
+            "session.input.update",
+            json!({
+                "sessionId": session,
+                "branchId": "main",
+                "inputId": input_id,
+                "operationId": "op-att-1",
+                "user": {"content": [{"type": "text", "text": "retry after restart"}]}
+            }),
+        )
+        .await;
+    assert_eq!(
+        replayed["result"],
+        json!({
+            "status": "updated",
+            "inputId": input_id,
+            "sequence": input_seq,
+            "updateSequence": update_seq,
+            "revision": 1
+        }),
+        "{replayed}"
+    );
+    drop(client2);
+    restarted.shutdown();
+    restarted.join().await.unwrap();
+}

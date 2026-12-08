@@ -7,6 +7,14 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::num::NonZeroU64;
 
+struct PendingUpdateCommand {
+    sequence: u64,
+    command_id: String,
+    input_id: String,
+    expected_revision: Option<u64>,
+    operation_id: Option<String>,
+}
+
 fn field(path: &str, values: Vec<Value>) -> QueryFilter {
     QueryFilter::In {
         value: QueryOperand::Field { path: path.into() },
@@ -125,6 +133,102 @@ impl InputQueue {
         Ok(())
     }
 
+    pub(super) async fn restore_update_candidate(
+        &self,
+        command: &str,
+        sequence: u64,
+        user: &mut UserInput,
+    ) -> Result<()> {
+        if sequence <= 1 {
+            return Ok(());
+        }
+        let previous = sequence - 1;
+        if self.timeline.batch_end_at(previous).await? == previous {
+            return Ok(());
+        }
+        let mut request = query(previous, &["attachments/update-candidate"], &["data"]);
+        request.from = Some(TimelinePosition {
+            branch_id: self.timeline.branch_id(),
+            sequence: previous,
+        });
+        if let Some(row) = self.last(request).await? {
+            let [value] = <[_; 1]>::try_from(row).expect("update candidate reference payload");
+            let fact: UpdateCandidateAttachments = decode(value)?;
+            if fact.update_id == command {
+                restore_user_attachment_refs(user, fact.attachments)
+                    .map_err(|reason| AgentError::fault("InputQueue", reason))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn find_settled_operation(
+        &self,
+        input_id: &str,
+        operation_id: &str,
+        through: u64,
+    ) -> Result<Option<InputUpdateStatus>> {
+        let mut request = query(
+            through,
+            &["input/updated"],
+            &["position.sequence", "data.revision", "data.operation_id"],
+        );
+        request.query.filter = Some(QueryFilter::And {
+            conditions: vec![
+                request.query.filter.take().expect("updated kind filter"),
+                field("data.input_id", vec![json!(input_id)]),
+            ],
+        });
+        let mut matched: Option<UpdateReceipt> = None;
+        loop {
+            let reply = self.timeline.query(request.clone()).await?;
+            let QueryOutput::Rows { rows } = reply.result else {
+                unreachable!("updated operation rows")
+            };
+            for row in rows {
+                let [update_sequence, revision, op] =
+                    <[_; 3]>::try_from(row.values).expect("updated operation fields");
+                if op == QueryValue::Missing {
+                    continue;
+                }
+                if decode::<String>(op)? == operation_id {
+                    matched = Some(UpdateReceipt {
+                        update_sequence: decode(update_sequence)?,
+                        revision: decode(revision)?,
+                    });
+                    break;
+                }
+            }
+            if matched.is_some() {
+                break;
+            }
+            let Some(next) = reply.next else {
+                break;
+            };
+            request.page.as_mut().unwrap().after = Some(next);
+        }
+        let Some(receipt) = matched else {
+            return Ok(None);
+        };
+        let mut origin = query(through, &["input/message"], &["position.sequence"]);
+        origin.query.filter = Some(QueryFilter::And {
+            conditions: vec![
+                origin.query.filter.take().expect("origin kind filter"),
+                field("id", vec![json!(input_id)]),
+            ],
+        });
+        let Some(row) = self.last(origin).await? else {
+            return Ok(None);
+        };
+        let [sequence] = <[_; 1]>::try_from(row).expect("origin input sequence");
+        Ok(Some(InputUpdateStatus::Updated {
+            input_id: input_id.to_owned(),
+            sequence: decode(sequence)?,
+            update_sequence: receipt.update_sequence,
+            revision: receipt.revision,
+        }))
+    }
+
     async fn last(&self, mut request: TimelineQuery) -> Result<Option<Vec<QueryValue>>> {
         request.query.pick = Some(QueryPick::Last);
         request.page.as_mut().unwrap().limit = NonZeroU64::MIN;
@@ -170,6 +274,7 @@ impl InputQueue {
         }
         let mut entries = Vec::new();
         let mut decisions = Vec::new();
+        let mut pending_updates: Vec<PendingUpdateCommand> = Vec::new();
         let mut latest_driver = 0;
         for handover in [false, true] {
             let mut request = query(
@@ -236,6 +341,10 @@ impl InputQueue {
                     .collect::<Result<Vec<_>>>()?;
                 let mut applied = std::collections::HashMap::new();
                 let mut withdrawn = std::collections::HashMap::new();
+                let mut updated_state: HashMap<String, (u64, u64, HashMap<String, UpdateReceipt>)> =
+                    HashMap::new();
+                let mut update_commands: HashMap<String, Vec<PendingUpdateCommand>> =
+                    HashMap::new();
                 if !ids.is_empty() {
                     let mut controls = query(
                         through,
@@ -255,7 +364,7 @@ impl InputQueue {
                     controls.query.filter = Some(QueryFilter::And {
                         conditions: vec![
                             controls.query.filter.take().expect("input controls"),
-                            field("data.input_id", ids),
+                            field("data.input_id", ids.clone()),
                         ],
                     });
                     controls.query.group_by = vec!["kind".into(), "data.input_id".into()];
@@ -287,43 +396,130 @@ impl InputQueue {
                             _ => unreachable!("selected input controls"),
                         }
                     }
-                }
-                let mut user_inputs = std::collections::HashSet::new();
-                if !handover {
-                    let missing: Vec<_> = rows
-                        .iter()
-                        .filter_map(|row| {
-                            let QueryValue::Value { value } = &row.values[0] else {
-                                unreachable!("current input identity")
-                            };
-                            let id = value.as_str().expect("current input id");
-                            (row.values[2] == QueryValue::Missing
-                                && !applied.contains_key(id)
-                                && !withdrawn.contains_key(id))
-                            .then(|| value.clone())
-                        })
-                        .collect();
-                    if !missing.is_empty() {
-                        let mut user = query(through, &["input/message"], &["id"]);
-                        user.query.filter = Some(QueryFilter::And {
+                    if !handover {
+                        let mut updates_q = query(
+                            through,
+                            &["input/updated"],
+                            &[
+                                "data.input_id",
+                                "position.sequence",
+                                "data.command_sequence",
+                                "data.revision",
+                                "data.operation_id",
+                            ],
+                        );
+                        updates_q.query.filter = Some(QueryFilter::And {
                             conditions: vec![
-                                field("id", missing),
-                                QueryFilter::Present {
-                                    value: QueryOperand::Field {
-                                        path: "data.user".into(),
-                                    },
-                                },
+                                updates_q.query.filter.take().expect("updated filter"),
+                                field("data.input_id", ids.clone()),
                             ],
                         });
-                        let QueryOutput::Rows { rows } = self.timeline.query(user).await?.result
-                        else {
-                            unreachable!("user identities")
-                        };
-                        for row in rows {
-                            user_inputs.insert(decode::<String>(
-                                row.values.into_iter().next().expect("input id"),
-                            )?);
+                        loop {
+                            let reply = self.timeline.query(updates_q.clone()).await?;
+                            let QueryOutput::Rows { rows } = reply.result else {
+                                unreachable!("updated rows")
+                            };
+                            for row in rows {
+                                let [id, at, command_seq, revision, op] =
+                                    <[_; 5]>::try_from(row.values).expect("updated fields");
+                                let id: String = decode(id)?;
+                                let at: u64 = decode(at)?;
+                                let command_seq: u64 = decode(command_seq)?;
+                                let revision: u64 = decode(revision)?;
+                                let entry = updated_state.entry(id).or_default();
+                                entry.0 = entry.0.max(command_seq);
+                                entry.1 = entry.1.max(revision);
+                                if op != QueryValue::Missing {
+                                    entry.2.insert(
+                                        decode::<String>(op)?,
+                                        UpdateReceipt {
+                                            update_sequence: at,
+                                            revision,
+                                        },
+                                    );
+                                }
+                            }
+                            let Some(next) = reply.next else { break };
+                            updates_q.page.as_mut().unwrap().after = Some(next);
                         }
+
+                        let mut commands_q = query(
+                            through,
+                            &["input/update"],
+                            &[
+                                "id",
+                                "data.input_id",
+                                "position.sequence",
+                                "data.expected_revision",
+                                "data.operation_id",
+                            ],
+                        );
+                        commands_q.query.filter = Some(QueryFilter::And {
+                            conditions: vec![
+                                commands_q
+                                    .query
+                                    .filter
+                                    .take()
+                                    .expect("update command filter"),
+                                field("data.input_id", ids.clone()),
+                            ],
+                        });
+                        loop {
+                            let reply = self.timeline.query(commands_q.clone()).await?;
+                            let QueryOutput::Rows { rows } = reply.result else {
+                                unreachable!("update command rows")
+                            };
+                            for row in rows {
+                                let [cmd_id, input_id, at, expected_rev, op] =
+                                    <[_; 5]>::try_from(row.values).expect("update command fields");
+                                let cmd_id: String = decode(cmd_id)?;
+                                let input_id: String = decode(input_id)?;
+                                let at: u64 = decode(at)?;
+                                let expected_rev = if expected_rev == QueryValue::Missing {
+                                    None
+                                } else {
+                                    Some(decode::<u64>(expected_rev)?)
+                                };
+                                let op = if op == QueryValue::Missing {
+                                    None
+                                } else {
+                                    Some(decode::<String>(op)?)
+                                };
+                                update_commands.entry(input_id.clone()).or_default().push(
+                                    PendingUpdateCommand {
+                                        sequence: at,
+                                        command_id: cmd_id,
+                                        input_id,
+                                        expected_revision: expected_rev,
+                                        operation_id: op,
+                                    },
+                                );
+                            }
+                            let Some(next) = reply.next else { break };
+                            commands_q.page.as_mut().unwrap().after = Some(next);
+                        }
+                    }
+                }
+                let mut user_inputs = std::collections::HashSet::new();
+                if !handover && !ids.is_empty() {
+                    let mut user = query(through, &["input/message"], &["id"]);
+                    user.query.filter = Some(QueryFilter::And {
+                        conditions: vec![
+                            field("id", ids),
+                            QueryFilter::Present {
+                                value: QueryOperand::Field {
+                                    path: "data.user".into(),
+                                },
+                            },
+                        ],
+                    });
+                    let QueryOutput::Rows { rows } = self.timeline.query(user).await?.result else {
+                        unreachable!("user identities")
+                    };
+                    for row in rows {
+                        user_inputs.insert(decode::<String>(
+                            row.values.into_iter().next().expect("input id"),
+                        )?);
                     }
                 }
                 for row in rows {
@@ -395,9 +591,10 @@ impl InputQueue {
                     } else {
                         (false, 0, mode)
                     };
+                    let is_user = user_inputs.contains(&id);
                     let mode = match mode {
                         QueryValue::Missing => {
-                            if user_inputs.contains(&id) {
+                            if is_user {
                                 InputMode::Queue
                             } else {
                                 InputMode::Append
@@ -408,12 +605,31 @@ impl InputQueue {
                     if released && mode != InputMode::Append {
                         latest_driver = latest_driver.max(applied_at);
                     }
+                    let (settled_command_seq, revision, seen_operations) =
+                        updated_state.remove(&id).unwrap_or_default();
+                    if !released
+                        && is_user
+                        && let Some(commands) = update_commands.remove(&id)
+                    {
+                        for command in commands {
+                            if command.sequence > settled_command_seq {
+                                pending_updates.push(command);
+                            }
+                        }
+                    }
                     state.queued += 1;
                     entries.push((
                         sequence,
                         Entry {
                             id,
-                            kind: EntryKind::Input { mode, released },
+                            kind: EntryKind::Input {
+                                sequence,
+                                mode,
+                                is_user,
+                                released,
+                                revision,
+                                seen_operations,
+                            },
                         },
                     ));
                 }
@@ -438,6 +654,64 @@ impl InputQueue {
         }
         entries.sort_by_key(|(sequence, _)| *sequence);
         state.entries = entries.into_iter().map(|(_, entry)| entry).collect();
+        let mut published = through;
+        pending_updates.sort_by_key(|command| command.sequence);
+        for PendingUpdateCommand {
+            sequence: at,
+            command_id: cmd_id,
+            input_id,
+            expected_revision,
+            operation_id,
+        } in pending_updates
+        {
+            let mut candidate = query(through, &["input/update"], &["data.user"]);
+            candidate.query.filter = Some(field("id", vec![json!(cmd_id)]));
+            let Some(row) = self.last(candidate).await? else {
+                continue;
+            };
+            let [value] = <[_; 1]>::try_from(row).expect("update command user payload");
+            let mut user: UserInput = decode(value)?;
+            self.restore_update_candidate(&cmd_id, at, &mut user)
+                .await?;
+            let command = InputUpdateData {
+                input_id,
+                user,
+                operation_id,
+                expected_revision,
+            };
+            if let UpdateEvaluation::Commit {
+                input_id,
+                user,
+                revision,
+                operation_id,
+                ..
+            } = state.evaluate_update(&command)
+            {
+                let events = self.timeline.append_batch_registered(
+                    vec![
+                        EventKind::InputUpdated(InputUpdatedData {
+                            input_id: input_id.clone(),
+                            user,
+                            revision,
+                            command_sequence: at,
+                            operation_id: operation_id.clone(),
+                        })
+                        .into(),
+                    ],
+                    |_| Ok(()),
+                )?;
+                let update_sequence = events[0].sequence;
+                published = published.max(update_sequence);
+                state.record_update(
+                    &input_id,
+                    UpdateReceipt {
+                        update_sequence,
+                        revision,
+                    },
+                    operation_id,
+                );
+            }
+        }
         let mut held = false;
         let release: Vec<_> = state
             .entries
@@ -446,6 +720,7 @@ impl InputQueue {
                 let EntryKind::Input {
                     mode,
                     released: false,
+                    ..
                 } = entry.kind
                 else {
                     return None;
@@ -460,7 +735,6 @@ impl InputQueue {
             })
             .collect();
         decisions.sort_by_key(|(at, _)| *at);
-        let mut published = through;
         for (_, decision) in decisions {
             (published, _) = self.write(vec![decision], published)?;
         }

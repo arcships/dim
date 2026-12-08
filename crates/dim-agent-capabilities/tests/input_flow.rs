@@ -1059,3 +1059,877 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
         "a host whose faulted Session already closed shuts down cleanly"
     );
 }
+
+struct RecordingHeldModel {
+    entered: Arc<tokio::sync::Notify>,
+    released: Arc<AtomicBool>,
+    release: Arc<tokio::sync::Notify>,
+    requests: Arc<Mutex<Vec<Arc<dim_agent_types::ModelRequest>>>>,
+}
+
+impl dim_agent_capabilities::host::ModelDriver for RecordingHeldModel {
+    fn invoke(
+        &self,
+        request: Arc<dim_agent_types::ModelRequest>,
+        connection: dim_agent_capabilities::host::ModelConnection,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> dim_agent_capabilities::host::HostFuture<'_, dim_agent_capabilities::host::ModelStream>
+    {
+        let entered = self.entered.clone();
+        let released = self.released.clone();
+        let release = self.release.clone();
+        self.requests.lock().unwrap().push(request.clone());
+        Box::pin(async move {
+            if !released.load(Ordering::SeqCst) {
+                entered.notify_one();
+                let notified = release.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !released.load(Ordering::SeqCst) {
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = cancel.cancelled() => {
+                            return Err(dim_agent_capabilities::host::HostError::Cancelled(
+                                "held model cancelled".into(),
+                            ));
+                        }
+                    }
+                }
+            }
+            dim_agent_capabilities::adapters::EchoModel
+                .invoke(request, connection, cancel)
+                .await
+        })
+    }
+}
+
+fn user_text_input(text: &str) -> dim_agent_types::UserInput {
+    dim_agent_types::UserInput {
+        content: vec![ContentBlock::Text { text: text.into() }],
+    }
+}
+
+fn request_user_texts(request: &dim_agent_types::ModelRequest) -> Vec<String> {
+    request
+        .messages
+        .iter()
+        .filter(|message| message.role == dim_agent_types::Role::User)
+        .map(|message| match &message.content {
+            dim_agent_types::MessageContent::Text(text) => text.clone(),
+            dim_agent_types::MessageContent::Parts(parts) => parts
+                .iter()
+                .filter_map(|part| match part {
+                    dim_agent_types::MessagePart::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_input_update_replaces_content_enforces_revision_and_replays_operation_id() {
+    use dim_agent_capabilities::input_queue::{InputQueue, InputUpdateStatus, Withdrawal};
+    use dim_agent_types::{InputBlock, InputHandover, InputUpdateData, InputWithdrawData};
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(RecordingHeldModel {
+        entered: entered.clone(),
+        released: released.clone(),
+        release: release.clone(),
+        requests: requests.clone(),
+    });
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(memory()));
+    defaults::mock_hosts_with_model(
+        &mut builder,
+        dim_agent_capabilities::history::HistoryRenderer::default(),
+        model,
+    );
+    defaults::install(&mut builder);
+    dim_agent_capabilities::recall::install(&mut builder);
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .create_session(
+            SessionConfig {
+                tools: None,
+                permission_policy: dim_agent_runtime::PermissionPolicy {
+                    preset: dim_agent_runtime::PermissionPreset::FullAccess,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+
+    let driving = session
+        .input(input("test:driving", "drive first turn"), "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("first turn reaches held model");
+
+    let open_turn_id = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnStart(data) => Some(data.turn_id.clone()),
+            _ => None,
+        })
+        .expect("open turn id");
+
+    let first = session
+        .input(input("test:first", "original-secret-alpha"), "main")
+        .await
+        .unwrap();
+    let second = session
+        .input(input("test:second", "second queued"), "main")
+        .await
+        .unwrap();
+    let third = session
+        .input(input("test:third", "third queued"), "main")
+        .await
+        .unwrap();
+    let non_user = session
+        .input(
+            InputMessageData {
+                blocks: vec![InputBlock::Raw {
+                    text: "<dim-note>automation</dim-note>".into(),
+                    key: None,
+                    retire: false,
+                }],
+                mode: Some(InputMode::Queue),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    let handover = session
+        .input(
+            InputMessageData {
+                user: Some(user_text_input("handover payload")),
+                mode: Some(InputMode::Queue),
+                handover: Some(InputHandover {
+                    turn_id: open_turn_id,
+                    request_id: "req-1".into(),
+                }),
+                ..Default::default()
+            },
+            "main",
+        )
+        .await
+        .unwrap();
+    let steer = session
+        .input(
+            InputMessageData::text("applied steer", Some(InputMode::Steer)),
+            "main",
+        )
+        .await
+        .unwrap();
+
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+
+    let edit1 = queue
+        .update(InputUpdateData {
+            input_id: first.id.clone(),
+            user: user_text_input("revised-beta-1"),
+            operation_id: Some("op-1".into()),
+            expected_revision: Some(0),
+        })
+        .await
+        .unwrap();
+    let InputUpdateStatus::Updated {
+        input_id: edit1_id,
+        sequence: edit1_seq,
+        update_sequence: edit1_update_seq,
+        revision: edit1_rev,
+    } = edit1.update
+    else {
+        panic!("expected Updated, got {edit1:?}");
+    };
+    assert_eq!(edit1_id, first.id);
+    assert_eq!(edit1_seq, first.sequence);
+    assert_eq!(edit1_rev, 1);
+    assert!(edit1_update_seq > first.sequence);
+
+    let replay_held = queue
+        .update(InputUpdateData {
+            input_id: first.id.clone(),
+            user: user_text_input("ignored on replay"),
+            operation_id: Some("op-1".into()),
+            expected_revision: Some(0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_held.update,
+        InputUpdateStatus::Updated {
+            input_id: first.id.clone(),
+            sequence: first.sequence,
+            update_sequence: edit1_update_seq,
+            revision: 1,
+        }
+    );
+
+    let conflict = queue
+        .update(InputUpdateData {
+            input_id: first.id.clone(),
+            user: user_text_input("stale overwrite"),
+            operation_id: Some("op-stale".into()),
+            expected_revision: Some(0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        conflict.update,
+        InputUpdateStatus::Conflict {
+            input_id: first.id.clone(),
+            sequence: first.sequence,
+            revision: 1,
+        }
+    );
+
+    let edit2 = queue
+        .update(InputUpdateData {
+            input_id: first.id.clone(),
+            user: user_text_input("revised-gamma-final"),
+            operation_id: Some("op-2".into()),
+            expected_revision: Some(1),
+        })
+        .await
+        .unwrap();
+    let InputUpdateStatus::Updated {
+        update_sequence: edit2_update_seq,
+        revision: edit2_rev,
+        ..
+    } = edit2.update
+    else {
+        panic!("expected second Updated, got {edit2:?}");
+    };
+    assert_eq!(edit2_rev, 2);
+
+    let withdrawn = queue
+        .withdraw(InputWithdrawData {
+            input_id: second.id.clone(),
+            reason: None,
+            steer: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(withdrawn.withdrawal, Withdrawal::Deleted { .. }));
+
+    for rejected_id in [
+        driving.id.as_str(),
+        steer.id.as_str(),
+        non_user.id.as_str(),
+        handover.id.as_str(),
+        second.id.as_str(),
+        "unknown-input-id",
+    ] {
+        let reply = queue
+            .update(InputUpdateData {
+                input_id: rejected_id.into(),
+                user: user_text_input("should not apply"),
+                operation_id: None,
+                expected_revision: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.update,
+            InputUpdateStatus::NotHeld {
+                input_id: rejected_id.into(),
+            },
+            "input {rejected_id} must not be editable"
+        );
+    }
+
+    released.store(true, Ordering::SeqCst);
+    release.notify_waiters();
+    session.idle("main").await.unwrap();
+
+    let recorded = requests.lock().unwrap().clone();
+    let final_texts = request_user_texts(recorded.last().expect("final model request"));
+    assert!(
+        final_texts.iter().any(|text| text == "revised-gamma-final"),
+        "model must receive revision-2 text: {final_texts:?}"
+    );
+    assert!(
+        !final_texts
+            .iter()
+            .any(|text| text == "original-secret-alpha" || text == "revised-beta-1"),
+        "superseded text must not reach model context: {final_texts:?}"
+    );
+    let pos_first = final_texts
+        .iter()
+        .position(|text| text == "revised-gamma-final")
+        .expect("edited first input position");
+    let pos_third = final_texts
+        .iter()
+        .position(|text| text == "third queued")
+        .expect("third input position");
+    assert!(
+        pos_first < pos_third,
+        "editing held input preserves original queue position: {final_texts:?}"
+    );
+
+    let after_consume = queue
+        .update(InputUpdateData {
+            input_id: first.id.clone(),
+            user: user_text_input("too late"),
+            operation_id: Some("op-late".into()),
+            expected_revision: Some(2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        after_consume.update,
+        InputUpdateStatus::NotHeld {
+            input_id: first.id.clone(),
+        }
+    );
+
+    let replay_after_consume = queue
+        .update(InputUpdateData {
+            input_id: first.id.clone(),
+            user: user_text_input("replayed after consume"),
+            operation_id: Some("op-2".into()),
+            expected_revision: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_after_consume.update,
+        InputUpdateStatus::Updated {
+            input_id: first.id.clone(),
+            sequence: first.sequence,
+            update_sequence: edit2_update_seq,
+            revision: 2,
+        }
+    );
+
+    let events = branch_events(&session, "main", ..).await.unwrap();
+    let updated_count = events
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::InputUpdated(data) if data.input_id == first.id)
+        })
+        .count();
+    assert_eq!(updated_count, 2);
+
+    let recall_hit = session
+        .input(
+            input(
+                "test:recall-hit",
+                r#"tool:recall {"about":"revised-gamma-final"}"#,
+            ),
+            "main",
+        )
+        .await
+        .unwrap();
+    assert!(recall_hit.sequence > third.sequence);
+    session.idle("main").await.unwrap();
+    let recall_events = branch_events(&session, "main", ..).await.unwrap();
+    let recall_output = recall_events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => data.results.first().map(|r| match &r.result.content {
+                dim_agent_types::ToolContent::Text(text) => text.clone(),
+                dim_agent_types::ToolContent::Blocks(_) => String::new(),
+            }),
+            _ => None,
+        })
+        .expect("recall tool result");
+    assert!(
+        recall_output.contains("revised-gamma-final"),
+        "recall must find edited text: {recall_output}"
+    );
+    assert!(
+        !recall_output.contains("original-secret-alpha"),
+        "recall must replace superseded text: {recall_output}"
+    );
+
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_input_update_recovers_revisions_replays_and_unsettled_commands_across_restart() {
+    use dim_agent_capabilities::{
+        input_queue::{InputMethodsPlugin, InputQueue, InputQueuePlugin, InputUpdateStatus},
+        methods::SessionMethodsPlugin,
+        prompt_guide::PromptGuidePlugin,
+        timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
+    };
+    use dim_agent_types::{InputUpdateData, TurnStartData};
+    use rutis::host::{CtxHost, DynPlugin, Effect, Key, TypeKey};
+
+    struct QuietLoopState(tokio::sync::watch::Sender<LoopSnapshot>);
+    impl LoopState for QuietLoopState {
+        fn state(&self) -> LoopSnapshot {
+            LoopSnapshot::default()
+        }
+        fn watch(&self) -> tokio::sync::watch::Receiver<LoopSnapshot> {
+            self.0.subscribe()
+        }
+    }
+    struct QuietLoop(Key<dyn LoopState>);
+    impl DynPlugin for QuietLoop {
+        fn name(&self) -> &str {
+            "QuietLoop"
+        }
+        fn injects(&self) -> Vec<TypeKey> {
+            Vec::new()
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<Effect>> {
+            Box::pin(async move {
+                ctx.provide_at(
+                    self.0.clone(),
+                    Arc::new(QuietLoopState(
+                        tokio::sync::watch::channel(LoopSnapshot::default()).0,
+                    )) as Arc<dyn LoopState>,
+                )?;
+                Ok(Effect::Done)
+            })
+        }
+    }
+
+    let store = Arc::new(MemoryTimelineStore::default());
+    let mut quiet_builder = AgentBuilder::new(AgentConfig::default());
+    dim_agent_capabilities::register_names(&mut quiet_builder);
+    quiet_builder.require_feature(
+        Feature::new("TimelineTree")
+            .session("TimelineTree", |names| {
+                Ok(Box::new(TimelineTreePlugin::new(names)?))
+            })
+            .branch("TreeTimeline", |names| {
+                Ok(Box::new(TreeTimelinePlugin::new(names)?))
+            }),
+    );
+    quiet_builder.require_feature(Feature::new("Prompt").session("PromptGuide", |names| {
+        Ok(Box::new(PromptGuidePlugin::new(names)?))
+    }));
+    quiet_builder.require_feature(
+        Feature::new("SessionMethods").session("SessionMethods", SessionMethodsPlugin::part),
+    );
+    quiet_builder.require_feature(
+        Feature::new("InputQueue")
+            .session("InputMethods", |names| {
+                Ok(Box::new(InputMethodsPlugin::new(names)?))
+            })
+            .branch("InputQueue", |names| {
+                Ok(Box::new(InputQueuePlugin::new(names)?))
+            }),
+    );
+    quiet_builder.require_feature(
+        Feature::new("QuietLoop")
+            .branch("QuietLoop", |names| Ok(Box::new(QuietLoop(names.key()?)))),
+    );
+    quiet_builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+
+    let host1 = MinimalHost::start(&quiet_builder).await.unwrap();
+    let session1 = host1
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+    let session_id = session1.id().to_owned();
+    let timeline1 = session1.line_of("main").unwrap().timeline().clone();
+    let started = timeline1
+        .append(
+            EventKind::TurnStart(TurnStartData {
+                turn_id: "turn-before-crash".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    timeline1.published(started.sequence).await.unwrap();
+
+    let held = session1
+        .input(input("test:restart-held", "before restart"), "main")
+        .await
+        .unwrap();
+    let queue1 = session1
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    let first_edit = queue1
+        .update(InputUpdateData {
+            input_id: held.id.clone(),
+            user: user_text_input("v1 before restart"),
+            operation_id: Some("op-restart-1".into()),
+            expected_revision: Some(0),
+        })
+        .await
+        .unwrap();
+    let InputUpdateStatus::Updated {
+        update_sequence: rev1_seq,
+        revision: 1,
+        ..
+    } = first_edit.update
+    else {
+        panic!("expected rev 1 edit, got {first_edit:?}");
+    };
+
+    host1.close().await.unwrap();
+
+    let key = TimelineKey {
+        session_id: session_id.clone(),
+        branch_id: "main".into(),
+    };
+    let before_reopen = store.head(&key).await.unwrap();
+    let unsettled_seq = before_reopen + 1;
+    let stale_seq = before_reopen + 2;
+    let inject = vec![
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "cmd-unsettled".into(),
+                sequence: unsettled_seq,
+                create_at: 100,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::InputUpdate(InputUpdateData {
+                    input_id: held.id.clone(),
+                    user: user_text_input("v2 recovered on restart"),
+                    operation_id: Some("op-restart-2".into()),
+                    expected_revision: Some(1),
+                }),
+            }),
+            batch_end: unsettled_seq,
+            trace: None,
+        },
+        StoredEvent {
+            event: Arc::new(AgentEvent {
+                id: "cmd-stale".into(),
+                sequence: stale_seq,
+                create_at: 101,
+                tags: None,
+                parent_call_id: None,
+                kind: EventKind::InputUpdate(InputUpdateData {
+                    input_id: held.id.clone(),
+                    user: user_text_input("must be rejected as stale"),
+                    operation_id: Some("op-restart-stale".into()),
+                    expected_revision: Some(0),
+                }),
+            }),
+            batch_end: stale_seq,
+            trace: None,
+        },
+    ];
+    let (done_tx, done_rx) = oneshot::channel();
+    store
+        .append(
+            key,
+            inject,
+            Box::new(move |result| {
+                let _ = done_tx.send(result);
+            }),
+        )
+        .unwrap();
+    done_rx.await.unwrap().unwrap();
+
+    let requests2 = Arc::new(Mutex::new(Vec::new()));
+    let model2 = Arc::new(RecordingHeldModel {
+        entered: Arc::new(tokio::sync::Notify::new()),
+        released: Arc::new(AtomicBool::new(true)),
+        release: Arc::new(tokio::sync::Notify::new()),
+        requests: requests2.clone(),
+    });
+    let mut full_builder = AgentBuilder::new(AgentConfig::default());
+    full_builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(store.clone()));
+    defaults::mock_hosts_with_model(
+        &mut full_builder,
+        dim_agent_capabilities::history::HistoryRenderer::default(),
+        model2,
+    );
+    defaults::install(&mut full_builder);
+    let host2 = MinimalHost::start(&full_builder).await.unwrap();
+    let session2 = host2
+        .restore_session(session_id.clone(), Default::default())
+        .await
+        .unwrap();
+    session2.idle("main").await.unwrap();
+
+    let recorded2 = requests2.lock().unwrap().clone();
+    assert!(
+        recorded2.iter().any(|req| request_user_texts(req)
+            .iter()
+            .any(|t| t == "v2 recovered on restart")),
+        "unsettled update must settle before queue release on restart"
+    );
+    assert!(
+        !recorded2.iter().any(|req| {
+            request_user_texts(req)
+                .iter()
+                .any(|t| t == "must be rejected as stale")
+        }),
+        "stale uncommitted update must not apply on restart"
+    );
+
+    let queue2 = session2
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    let replay1 = queue2
+        .update(InputUpdateData {
+            input_id: held.id.clone(),
+            user: user_text_input("replay op-1 after restart"),
+            operation_id: Some("op-restart-1".into()),
+            expected_revision: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        replay1.update,
+        InputUpdateStatus::Updated {
+            input_id: held.id.clone(),
+            sequence: held.sequence,
+            update_sequence: rev1_seq,
+            revision: 1,
+        }
+    );
+    let replay2 = queue2
+        .update(InputUpdateData {
+            input_id: held.id.clone(),
+            user: user_text_input("replay op-2 after restart"),
+            operation_id: Some("op-restart-2".into()),
+            expected_revision: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        replay2.update,
+        InputUpdateStatus::Updated {
+            revision: 2,
+            sequence,
+            ..
+        } if sequence == held.sequence
+    ));
+    host2.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_input_update_runs_submit_checks_and_gates_warnings_to_fresh_commits() {
+    use dim_agent_capabilities::input_queue::{
+        CheckSubmission, InputQueue, InputUpdateStatus, SubmitCheckReply, SubmitCheckRequest,
+        SubmitChecks, SubmitEntry,
+    };
+    use dim_agent_types::{InputUpdateData, SubmitWarning};
+
+    struct ToggleCheck {
+        entries: Arc<Mutex<Vec<SubmitEntry>>>,
+        block: Arc<AtomicBool>,
+    }
+
+    impl CheckSubmission for ToggleCheck {
+        fn check(
+            &self,
+            request: SubmitCheckRequest,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> dim_agent_capabilities::host::HostFuture<'_, SubmitCheckReply> {
+            self.entries.lock().unwrap().push(request.entry);
+            let blocked = self.block.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if request.entry == SubmitEntry::Update && blocked {
+                    return Ok(SubmitCheckReply::Block {
+                        message: "edit blocked by policy".into(),
+                    });
+                }
+                if request.entry == SubmitEntry::Update {
+                    return Ok(SubmitCheckReply::Proceed {
+                        blocks: vec![
+                            "<dim-hooks kind=\"prompt-submit\">checked update</dim-hooks>".into(),
+                        ],
+                        warnings: vec!["update warning".into()],
+                    });
+                }
+                Ok(SubmitCheckReply::Proceed {
+                    blocks: Vec::new(),
+                    warnings: Vec::new(),
+                })
+            })
+        }
+    }
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let released = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let model = Arc::new(RecordingHeldModel {
+        entered: entered.clone(),
+        released: released.clone(),
+        release: release.clone(),
+        requests,
+    });
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(memory()));
+    defaults::mock_hosts_with_model(
+        &mut builder,
+        dim_agent_capabilities::history::HistoryRenderer::default(),
+        model,
+    );
+    defaults::install(&mut builder);
+    let host = MinimalHost::start(&builder).await.unwrap();
+    let session = host
+        .create_session(SessionConfig::default(), Default::default())
+        .await
+        .unwrap();
+
+    let entries = Arc::new(Mutex::new(Vec::new()));
+    let block = Arc::new(AtomicBool::new(true));
+    let checks = session.session_service::<SubmitChecks>().unwrap();
+    checks
+        .register(
+            host.root(),
+            "policy",
+            Arc::new(ToggleCheck {
+                entries: entries.clone(),
+                block: block.clone(),
+            }),
+        )
+        .unwrap();
+
+    session
+        .input(input("test:chk-drive", "drive turn"), "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("turn reaches model");
+    let held = session
+        .input(input("test:chk-held", "queued"), "main")
+        .await
+        .unwrap();
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+
+    let blocked = queue
+        .update(InputUpdateData {
+            input_id: held.id.clone(),
+            user: user_text_input("blocked edit"),
+            operation_id: Some("op-blocked".into()),
+            expected_revision: Some(0),
+        })
+        .await;
+    assert!(
+        matches!(blocked, Err(AgentError::InputBlocked(ref msg)) if msg == "edit blocked by policy"),
+        "expected InputBlocked, got {blocked:?}"
+    );
+    assert!(
+        !branch_events(&session, "main", ..)
+            .await
+            .unwrap()
+            .iter()
+            .any(|event| matches!(
+                event.kind,
+                EventKind::InputUpdate(_) | EventKind::InputUpdated(_)
+            ))
+    );
+
+    block.store(false, Ordering::SeqCst);
+    let fresh = queue
+        .update(InputUpdateData {
+            input_id: held.id.clone(),
+            user: user_text_input("allowed edit"),
+            operation_id: Some("op-allowed".into()),
+            expected_revision: Some(0),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        fresh.update,
+        InputUpdateStatus::Updated { revision: 1, .. }
+    ));
+    assert_eq!(
+        fresh.warnings,
+        vec![SubmitWarning {
+            check: "policy".into(),
+            message: "update warning".into(),
+        }]
+    );
+
+    let replayed = queue
+        .update(InputUpdateData {
+            input_id: held.id.clone(),
+            user: user_text_input("allowed edit"),
+            operation_id: Some("op-allowed".into()),
+            expected_revision: Some(0),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        replayed.update,
+        InputUpdateStatus::Updated { revision: 1, .. }
+    ));
+    assert!(replayed.warnings.is_empty());
+
+    let conflict = queue
+        .update(InputUpdateData {
+            input_id: held.id.clone(),
+            user: user_text_input("stale edit"),
+            operation_id: Some("op-stale".into()),
+            expected_revision: Some(0),
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        conflict.update,
+        InputUpdateStatus::Conflict { .. }
+    ));
+    assert!(conflict.warnings.is_empty());
+
+    let not_held = queue
+        .update(InputUpdateData {
+            input_id: "missing".into(),
+            user: user_text_input("missing edit"),
+            operation_id: None,
+            expected_revision: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(not_held.update, InputUpdateStatus::NotHeld { .. }));
+    assert!(not_held.warnings.is_empty());
+
+    let updated_event = branch_events(&session, "main", ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match &event.kind {
+            EventKind::InputUpdated(data) => Some(data.clone()),
+            _ => None,
+        })
+        .expect("input/updated event");
+    assert_eq!(updated_event.user.content.len(), 2);
+    assert!(matches!(
+        &updated_event.user.content[1],
+        ContentBlock::Text { text } if text.contains("checked update")
+    ));
+    assert!(
+        entries
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|entry| *entry == SubmitEntry::Update)
+    );
+
+    released.store(true, Ordering::SeqCst);
+    release.notify_waiters();
+    session.idle("main").await.unwrap();
+    host.close().await.unwrap();
+}

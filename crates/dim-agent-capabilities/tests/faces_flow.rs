@@ -364,6 +364,43 @@ async fn input_queue_withdraws_as_the_typed_service_does() {
 }
 
 #[tokio::test]
+async fn input_queue_updates_as_the_typed_service_does() {
+    let Fixture {
+        host,
+        session,
+        branch_ctx,
+        branch_instance,
+        ..
+    } = fixture(Arc::new(MockTools)).await;
+    let queue = session
+        .line("main")
+        .and_then(|owner| owner.service::<InputQueue>())
+        .unwrap();
+    let command = InputUpdateData {
+        input_id: "not-held".into(),
+        user: UserInput {
+            content: vec![ContentBlock::Text {
+                text: "edited".into(),
+            }],
+        },
+        operation_id: Some("op-missing".into()),
+        expected_revision: Some(0),
+    };
+    let typed = queue.update(command.clone()).await.unwrap();
+    let wire = call(
+        &branch_ctx,
+        branch_instance,
+        "inputQueue",
+        "update",
+        vec![json!(&command).into()],
+    )
+    .await;
+    assert_eq!(serde_json::to_value(typed).unwrap(), wire);
+    assert_eq!(wire, json!({"status": "notHeld", "inputId": "not-held"}));
+    host.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn input_queue_pending_answers_as_the_typed_service_does() {
     let Fixture {
         host,

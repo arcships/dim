@@ -1077,6 +1077,11 @@ fn replay(
             EventKind::InputMessage(data) => {
                 inputs.insert(event.id.clone(), data.clone());
             }
+            EventKind::InputUpdated(data) => {
+                if let Some(input) = inputs.get_mut(&data.input_id) {
+                    input.user = Some(data.user.clone());
+                }
+            }
             EventKind::InputConsumed(data) => {
                 let input = inputs.remove(data.input_id.as_str()).ok_or_else(|| {
                     format!(

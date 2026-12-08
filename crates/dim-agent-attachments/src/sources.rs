@@ -109,39 +109,43 @@ fn image<'a>(source: &'a ImageSource, call_id: Option<&'a str>) -> Option<FileBl
     })
 }
 
+fn user_blocks<'a>(
+    blocks: &'a [ContentBlock],
+    refs: Option<&'a ReferencedAttachments>,
+) -> Box<dyn Iterator<Item = (usize, FileBlock<'a>)> + Send + 'a> {
+    let mut refs = refs
+        .into_iter()
+        .flat_map(|refs| &refs.attachments)
+        .peekable();
+    Box::new(blocks.iter().enumerate().filter_map(move |(index, block)| {
+        let file = if let Some(reference) = refs.next_if(|r| r.block_index == index) {
+            FileBlock {
+                file_id: &reference.file_id,
+                name: Some(&reference.name),
+                media_type: reference.media_type.as_deref(),
+                call_id: None,
+            }
+        } else if let ContentBlock::Image { source } = block {
+            image(source, None)?
+        } else {
+            return None;
+        };
+        Some((index, file))
+    }))
+}
+
 fn source_blocks<'a>(
     event: &'a AgentEvent,
     refs: Option<&'a ReferencedAttachments>,
 ) -> Box<dyn Iterator<Item = (usize, FileBlock<'a>)> + Send + 'a> {
     match &event.kind {
-        EventKind::InputMessage(data) => {
-            let mut refs = refs
-                .into_iter()
-                .flat_map(|refs| &refs.attachments)
-                .peekable();
-            Box::new(
-                data.user
-                    .iter()
-                    .flat_map(|user| &user.content)
-                    .enumerate()
-                    .filter_map(move |(index, block)| {
-                        let file = if let Some(reference) = refs.next_if(|r| r.block_index == index)
-                        {
-                            FileBlock {
-                                file_id: &reference.file_id,
-                                name: Some(&reference.name),
-                                media_type: reference.media_type.as_deref(),
-                                call_id: None,
-                            }
-                        } else if let ContentBlock::Image { source } = block {
-                            image(source, None)?
-                        } else {
-                            return None;
-                        };
-                        Some((index, file))
-                    }),
-            )
-        }
+        EventKind::InputMessage(data) => user_blocks(
+            data.user
+                .as_ref()
+                .map_or(&[][..], |user| user.content.as_slice()),
+            refs,
+        ),
+        EventKind::InputUpdated(data) => user_blocks(&data.user.content, refs),
         EventKind::ToolResult(data) => Box::new(
             data.results
                 .iter()
@@ -236,6 +240,7 @@ pub(super) async fn list(
                     },
                     values: vec![
                         "input/message".into(),
+                        "input/updated".into(),
                         "step/tool-result".into(),
                         "attachments/referenced".into(),
                     ],

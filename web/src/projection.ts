@@ -13,7 +13,7 @@
  */
 import { failureLine } from "./failures"
 import type { Goal } from "./goal"
-import type { AskQuestion, McpToolIdentity, ModelFailure, ModelId, ModelProgress, ProviderPresentation, QueuedInput, SessionEvent, ToolResult } from "./rpc/protocol"
+import type { AskQuestion, EventContent, McpToolIdentity, ModelFailure, ModelId, ModelProgress, ProviderPresentation, QueuedInput, SessionEvent, ToolResult } from "./rpc/protocol"
 
 export type TimelineFailure = { operation: "branch_create" | "model_generation"; sequence: number; at: number }
 
@@ -85,6 +85,7 @@ export class Projection {
   private inputs = new Map<string, InputProgress>()
   /** Messages the server holds in the queue: written, not yet adopted, not withdrawn. */
   private held = new Map<string, QueuedInput>()
+  private editedInputs = new Map<string, Extract<EventContent, { kind: "input-updated" }>>()
   goal: Goal | undefined
   private controlCursor = 0
   /** The output `session.turn.get` reported running, the request the page must not treat as ended. */
@@ -142,6 +143,21 @@ export class Projection {
         break
       case "input-consumed":
       case "input-deleted": this.held.delete(content.inputId); break
+      case "input-updated": {
+        const existing = this.held.get(content.inputId)
+        if (existing !== undefined && (existing.revision === undefined || content.revision >= existing.revision)) {
+          this.held.set(content.inputId, {
+            ...existing,
+            text: content.text,
+            skills: content.skills,
+            hooks: content.hooks,
+            content: content.content,
+            user: content.user,
+            revision: content.revision,
+          })
+        }
+        break
+      }
       case "tool-call":
         for (const ask of content.asks) this.asks.push({ requestId: content.requestId, callId: ask.callId, questions: ask.questions })
         break
@@ -199,6 +215,23 @@ export class Projection {
         this.inputs.set(content.inputId, { kind: "settled" })
         this.settleRows()
         break
+      case "input-updated": {
+        const prior = this.editedInputs.get(content.inputId)
+        if (prior === undefined || content.revision >= prior.revision) {
+          this.editedInputs.set(content.inputId, content)
+          const index = this.rows.findIndex((row) => row.kind === "user" && row.inputId === content.inputId)
+          if (index !== -1) {
+            const images = content.content.filter((block) => block.type === "image")
+            this.update(index, {
+              text: content.text,
+              images: images.length === 0 ? undefined : images,
+              skills: content.skills,
+              hooks: content.hooks,
+            })
+          }
+        }
+        break
+      }
       case "input-consumed":
         if (this.inputs.get(content.inputId)?.kind !== "settled") this.inputs.set(content.inputId, { kind: "consumed", at: event.sequence })
         break
@@ -455,11 +488,28 @@ export class Projection {
       const ended = progress.kind === "consumed" && this.lastTurnEnd !== undefined && this.lastTurnEnd > progress.at
       this.inputs.set(id, ended ? { kind: "settled" } : progress)
     }
+    for (const [id, edit] of earlier.editedInputs) {
+      const existing = this.editedInputs.get(id)
+      if (existing === undefined || edit.revision > existing.revision) this.editedInputs.set(id, edit)
+    }
     const count = rows.length
     for (const stream of [...this.answers.values(), ...this.thoughts.values()]) stream.index += count
     for (const [key, index] of this.tools) this.tools.set(key, index + count)
     for (const [key, index] of this.lines) this.lines.set(key, index + count)
-    this.rows = rows.map(row => ({ ...row, key: `${prefix}:${row.key}`, ...((row.kind === "assistant" || row.kind === "thinking") ? { streaming: false } : {}) })).concat(this.rows)
+    this.rows = rows.map(row => {
+      const base = { ...row, key: `${prefix}:${row.key}`, ...((row.kind === "assistant" || row.kind === "thinking") ? { streaming: false } : {}) }
+      if (base.kind !== "user") return base
+      const edit = this.editedInputs.get(base.inputId)
+      if (edit === undefined) return base
+      const images = edit.content.filter((block) => block.type === "image")
+      return {
+        ...base,
+        text: edit.text,
+        images: images.length === 0 ? undefined : images,
+        skills: edit.skills,
+        hooks: edit.hooks,
+      }
+    }).concat(this.rows)
     this.settleRows()
   }
 

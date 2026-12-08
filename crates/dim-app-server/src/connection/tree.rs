@@ -1017,10 +1017,11 @@ impl Connection {
 
 const HISTORY_PAGE_LIMIT: usize = 256;
 const HISTORY_ENTRY_LIMIT: u32 = 64;
-const DISPLAY_ANCHOR_KINDS: [&str; 13] = [
+const DISPLAY_ANCHOR_KINDS: [&str; 14] = [
     "input/message",
     "input/withdraw",
     "input/deleted",
+    "input/updated",
     "step/model-output-end",
     "step/tool-result",
     "turn/end",
@@ -1602,6 +1603,7 @@ async fn display_transcript(
                 "input/consumed",
                 "input/withdraw",
                 "input/deleted",
+                "input/updated",
                 "step/text",
                 "step/thinking",
                 "step/tool-use",
