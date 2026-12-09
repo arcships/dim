@@ -303,8 +303,11 @@ impl Connection {
         let Some(event) = line.context().lookup(params.submission_id).await? else {
             return Ok(Reply::InputLookup(InputLookupResult::Unknown));
         };
-        let (execution_authorized, execution_rejection) = if matches!(&event.kind, EventKind::InputMessage(input) if input.ios_execution_policy.is_some())
-        {
+        let protected = matches!(
+            &event.kind,
+            EventKind::InputMessage(input) if input.ios_execution_policy.is_some()
+        );
+        let (execution_authorized, execution_rejection) = if protected {
             let receipt = line
                 .query(TimelineQuery {
                     scope: dim_agent_runtime::TimelineQueryScope::Branch,

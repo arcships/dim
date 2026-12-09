@@ -321,12 +321,17 @@ pub async fn start() -> Fixture {
                 async move {
                     let policy = uri.query().and_then(|query| query.strip_prefix("client_policy="));
                     let token = bearer(&headers);
-                    let allowed_model = if s.ios_disallowed_bearer.lock().unwrap().as_ref() == Some(&token) {
+                    let disallowed =
+                        s.ios_disallowed_bearer.lock().unwrap().as_ref() == Some(&token);
+                    let allowed_model = if disallowed {
                         "fixture-claude"
                     } else {
                         "fixture-model"
                     };
-                    s.ios_eligibility_requests.lock().unwrap().push((policy.map(str::to_owned), token));
+                    s.ios_eligibility_requests
+                        .lock()
+                        .unwrap()
+                        .push((policy.map(str::to_owned), token));
                     if s.ios_wait.swap(false, Ordering::SeqCst) {
                         s.ios_started.notify_one();
                         s.ios_release.notified().await;

@@ -172,9 +172,14 @@ async fn a_protected_input_without_execution_authorization_stays_out_of_context(
         .expect("the ordinary input runs");
     assert!(model.contains("ordinary after rejection"));
     assert!(!model.contains("unexecuted"), "{model}");
-    assert_eq!(events.iter().filter(|event| matches!(&event.kind,
-        EventKind::InputDeleted(deleted) if deleted.input_id == accepted.id || deleted.input_id == persisted.id
-    )).count(), 2);
+    let rejection_count = events
+        .iter()
+        .filter(|event| {
+            matches!(&event.kind, EventKind::InputDeleted(deleted)
+                if deleted.input_id == accepted.id || deleted.input_id == persisted.id)
+        })
+        .count();
+    assert_eq!(rejection_count, 2);
     server.shutdown();
     server.join().await.unwrap();
 }

@@ -1311,8 +1311,17 @@ impl AgentLoop {
                     streamed.prompt.clone(),
                 );
                 let pinned = match &ios_execution {
-                    Some(authorization) => Some(read_configuration(&owner.timeline, through, Some(&authorization.configuration))
-                        .await?.ok_or_else(|| AgentError::fault("Loop", "missing authorized iOS configuration"))?),
+                    Some(authorization) => {
+                        let configuration = read_configuration(
+                            &owner.timeline,
+                            through,
+                            Some(&authorization.configuration),
+                        )
+                        .await?;
+                        Some(configuration.ok_or_else(|| {
+                            AgentError::fault("Loop", "missing authorized iOS configuration")
+                        })?)
+                    }
                     None => None,
                 };
                 let configuration = pinned.as_ref().or(streamed.configuration.as_ref());
