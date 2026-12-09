@@ -259,6 +259,42 @@ async fn managed_launch_maps_root_and_subtree_and_restores_after_host_restart() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_launch_waits_for_the_managed_root_before_agents_captures_it() {
+    let store = Store::new();
+    let repo = repository(&store);
+    let probe = Arc::new(dim_app_server::AssemblyProbe::default());
+    let configured = store.database().exists();
+    let task = tokio::spawn(serve_with(Setup {
+        database: Some(store.database()),
+        home: Some(store.0.clone()),
+        assembly_probe: Some(probe.clone()),
+        ..Default::default()
+    }));
+    probe.provider_reached().await;
+    let captured = tokio::time::timeout(Duration::from_secs(2), probe.agents_captured())
+        .await
+        .is_ok();
+    probe.release_provider();
+    let mut served = task.await.unwrap();
+    if !configured {
+        super::super::process_typescript::select_model(&mut served.client).await;
+    }
+    client_session(&mut served.client, &served.agent, host_policy()).await;
+    assert!(
+        !captured,
+        "Agents captured the managed root before the provider published it"
+    );
+    assert!(!probe.captured_before_publish());
+    let reply = served
+        .sessions
+        .ok("launch", json!({"cwd":repo,"worktree":{"base":"HEAD"}}))
+        .await;
+    assert!(reply["worktree"].is_object(), "{reply}");
+    served.server.shutdown();
+    served.server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_launch_refuses_conflicts_and_rolls_back_failed_association() {
     let store = Store::new();
     let repo = repository(&store);

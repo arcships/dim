@@ -2676,10 +2676,13 @@ pub(crate) struct AgentsPlugin {
     root: Ctx,
     stored: Option<StoredKeys>,
     settings: Option<Key<Settings>>,
+    managed: Option<Key<ManagedWorktrees>>,
     loader: Key<Loader>,
     directory: Key<AgentDirectory>,
     activity: Key<ProcessActivity>,
     parts: Key<dim_agent_runtime::PartRegistry>,
+    #[cfg(feature = "testing")]
+    probe: Option<Arc<crate::AssemblyProbe>>,
 }
 impl AgentsPlugin {
     pub fn new(
@@ -2698,11 +2701,16 @@ impl AgentsPlugin {
                 .local_execution()
                 .then(|| names.key::<Settings>())
                 .transpose()?,
+            managed: (config.product_home.is_some() && config.database_path.is_some())
+                .then(|| names.key::<ManagedWorktrees>())
+                .transpose()?,
             loader: names.key()?,
             directory: Key::of(),
             activity: names.key()?,
             parts: names.key()?,
             builder,
+            #[cfg(feature = "testing")]
+            probe: config.assembly_probe.clone(),
             config,
             root,
         })
@@ -2719,6 +2727,9 @@ impl DynPlugin for AgentsPlugin {
         }
         if let Some(settings) = &self.settings {
             injects.push(settings.erase());
+        }
+        if let Some(managed) = &self.managed {
+            injects.push(managed.erase());
         }
         injects.push(self.loader.erase());
         injects.push(self.directory.erase());
@@ -2797,6 +2808,14 @@ impl DynPlugin for AgentsPlugin {
             }
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let _ = directory.default_agent_id.set(default_id);
+            let managed = match &self.managed {
+                Some(managed) => Some(ctx.require_at(managed)?),
+                None => None,
+            };
+            #[cfg(feature = "testing")]
+            if let Some(probe) = &self.probe {
+                probe.note_agents_captured();
+            }
             let index = AgentIndex {
                 directory,
                 activity: ctx.require_at(&self.activity)?,
@@ -2804,7 +2823,7 @@ impl DynPlugin for AgentsPlugin {
                 session_defaults: self.config.session_defaults.clone(),
                 ctx: OnceLock::from(ctx.clone()),
                 loader: OnceLock::from(((*loader).clone(), self.root.clone())),
-                managed: ctx.get::<ManagedWorktrees>(),
+                managed,
                 startup_timeout: self.config.startup_timeout,
                 records,
                 session_store,
