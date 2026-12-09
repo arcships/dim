@@ -1,14 +1,16 @@
+mod ios_execution;
+pub(crate) use ios_execution::read_configuration;
 mod pending;
 mod recovery;
 
 use crate::{
-    host::{CancelledFn, HostError, SessionFiles, cancelled_on},
+    host::{CancelledFn, HostError, ProviderConnectionResolver, SessionFiles, cancelled_on},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentError, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result, SessionScope,
-    StateCell, Timeline,
+    AgentError, BranchLifecycle, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result,
+    SessionScope, StateCell, Timeline,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -18,12 +20,14 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 #[derive(Debug, Clone)]
 enum Decision {
-    Apply(String, InputMode),
+    Apply(InputAppliedData),
     Delete(String, Option<InputMessageData>),
+    Authorize(String, IosExecutionPolicy, CancellationToken),
+    RejectExecution(String, InputDeletionReason),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -77,8 +81,14 @@ struct Entry {
     kind: EntryKind,
 }
 enum EntryKind {
-    Input { mode: InputMode, released: bool },
-    Handover { turn_id: String },
+    Input {
+        mode: InputMode,
+        released: bool,
+        ios_policy: Option<IosExecutionPolicy>,
+    },
+    Handover {
+        turn_id: String,
+    },
 }
 #[derive(Default)]
 enum TurnSlot {
@@ -103,6 +113,7 @@ struct QueueState {
     entries: Vec<Entry>,
     queued: usize,
     turn: TurnSlot,
+    authorizing: Option<(String, CancellationToken)>,
 }
 impl QueueState {
     fn step(&mut self, event: &AgentEvent) -> Vec<Decision> {
@@ -114,12 +125,15 @@ impl QueueState {
                 data.handover
                     .as_ref()
                     .map(|handover| handover.turn_id.as_str()),
+                data.ios_execution_policy.clone(),
             ),
             EventKind::TurnStart(data) => {
+                self.cancel_authorization();
                 self.turn = TurnSlot::Open(data.turn_id.clone());
                 Vec::new()
             }
             EventKind::StopInterrupt(_) => {
+                self.cancel_authorization();
                 if matches!(self.turn, TurnSlot::Starting) {
                     self.turn = TurnSlot::Idle;
                 }
@@ -147,6 +161,7 @@ impl QueueState {
         sequence: u64,
         mode: InputMode,
         handover: Option<&str>,
+        ios_policy: Option<IosExecutionPolicy>,
     ) -> Vec<Decision> {
         if let Some(turn_id) = handover {
             if !self.turn.is_open_id(turn_id) {
@@ -168,19 +183,11 @@ impl QueueState {
             kind: EntryKind::Input {
                 mode,
                 released: false,
+                ios_policy,
             },
         });
-        let held_queue = self.entries.iter().any(|entry| {
-            matches!(
-                entry.kind,
-                EntryKind::Input {
-                    mode: InputMode::Queue,
-                    released: false
-                }
-            ) && entry.id != id
-        });
         match mode {
-            InputMode::Queue if !self.turn.is_idle() || held_queue => Vec::new(),
+            InputMode::Queue => self.release_next(),
             _ => self.release(id),
         }
     }
@@ -194,19 +201,32 @@ impl QueueState {
             }
             !ended
         });
+        decisions.extend(self.release_next());
+        decisions
+    }
+    fn cancel_authorization(&mut self) {
+        if let Some((_, cancel)) = self.authorizing.take() {
+            cancel.cancel();
+        }
+    }
+    fn release_next(&mut self) -> Vec<Decision> {
+        if !self.turn.is_idle() || self.authorizing.is_some() {
+            return Vec::new();
+        }
         if let Some(next) = self.entries.iter().find(|entry| {
             matches!(
                 entry.kind,
                 EntryKind::Input {
                     mode: InputMode::Queue,
-                    released: false
+                    released: false,
+                    ..
                 }
             )
         }) {
             let next = next.id.clone();
-            decisions.extend(self.release(&next));
+            return self.release(&next);
         }
-        decisions
+        Vec::new()
     }
     fn withdraw(&mut self, id: &str, steer: Option<InputMessageData>) -> Vec<Decision> {
         match self.entries.iter().position(|entry| {
@@ -215,7 +235,19 @@ impl QueueState {
             Some(index) => {
                 let entry = self.entries.remove(index);
                 self.queued -= usize::from(matches!(entry.kind, EntryKind::Input { .. }));
-                vec![Decision::Delete(id.to_owned(), steer)]
+                let authorizing = self
+                    .authorizing
+                    .as_ref()
+                    .is_some_and(|(pending, _)| pending == id);
+                let replacement = steer.is_some();
+                let mut decisions = vec![Decision::Delete(id.to_owned(), steer)];
+                if authorizing {
+                    self.cancel_authorization();
+                    if !replacement {
+                        decisions.extend(self.release_next());
+                    }
+                }
+                decisions
             }
             None => Vec::new(),
         }
@@ -224,42 +256,66 @@ impl QueueState {
         let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) else {
             return Vec::new();
         };
-        let EntryKind::Input { mode, released } = &mut entry.kind else {
+        let EntryKind::Input {
+            mode,
+            released,
+            ios_policy,
+        } = &mut entry.kind
+        else {
             return Vec::new();
         };
+        if let Some(policy) = ios_policy {
+            let cancel = CancellationToken::new();
+            self.authorizing = Some((entry.id.clone(), cancel.clone()));
+            return vec![Decision::Authorize(
+                entry.id.clone(),
+                policy.clone(),
+                cancel,
+            )];
+        }
         *released = true;
         let mode = *mode;
         if self.turn.is_idle() && mode != InputMode::Append {
             self.turn = TurnSlot::Starting;
         }
-        vec![Decision::Apply(entry.id.clone(), mode)]
+        vec![Decision::Apply(InputAppliedData {
+            input_id: entry.id.clone(),
+            mode: Some(mode),
+            ios_execution: None,
+        })]
     }
-    fn held_queue_suffix(&self, id: &str) -> Option<Vec<(String, u64)>> {
-        let index = self.entries.iter().position(|entry| {
+    fn held_queue_suffix(&self, id: &str) -> Result<Option<Vec<(String, u64)>>> {
+        let Some(index) = self.entries.iter().position(|entry| {
             entry.id == id
                 && matches!(
                     entry.kind,
                     EntryKind::Input {
                         mode: InputMode::Queue,
                         released: false,
+                        ..
                     }
                 )
-        })?;
-        Some(
-            self.entries[index..]
-                .iter()
-                .filter(|entry| {
-                    matches!(
-                        entry.kind,
-                        EntryKind::Input {
-                            mode: InputMode::Queue,
-                            released: false,
-                        }
-                    )
-                })
-                .map(|entry| (entry.id.clone(), entry.sequence))
-                .collect(),
-        )
+        }) else {
+            return Ok(None);
+        };
+        let mut suffix = Vec::new();
+        for entry in &self.entries[index..] {
+            if let EntryKind::Input {
+                mode: InputMode::Queue,
+                released: false,
+                ios_policy,
+            } = &entry.kind
+            {
+                if ios_policy.is_some() {
+                    return Err(AgentError::InputBlocked(
+                        "This edit would replace a queued iOS input and invalidate its receipt."
+                            .into(),
+                    ));
+                }
+                suffix.push((entry.id.clone(), entry.sequence));
+            }
+        }
+        Ok(Some(suffix))
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -286,6 +342,9 @@ pub struct InputQueue {
     answered: tokio::sync::Notify,
     update_gate: tokio::sync::Mutex<()>,
     lifecycle: CancellationToken,
+    branch: Arc<BranchLifecycle>,
+    tasks: TaskTracker,
+    resolver: Option<Arc<ProviderConnectionResolver>>,
     checks: Arc<SubmitChecks>,
 }
 
@@ -327,7 +386,7 @@ impl InputQueue {
             }
         }
     }
-    async fn on_event(&self, event: Arc<AgentEvent>) -> Result<()> {
+    async fn on_event(self: &Arc<Self>, event: Arc<AgentEvent>) -> Result<()> {
         if matches!(
             event.kind,
             EventKind::InputApplied(_) | EventKind::InputDeleted(_)
@@ -457,7 +516,7 @@ impl InputQueue {
         self.wait_dispatched(self.timeline.sequence()).await?;
         let target_sequence = {
             let state = self.state.lock().unwrap();
-            let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
+            let Some(suffix) = state.held_queue_suffix(&request.input_id)? else {
                 return Ok(InputUpdateOutcome {
                     update: InputUpdate::NotHeld,
                     warnings: Vec::new(),
@@ -483,11 +542,12 @@ impl InputQueue {
             .run_submit_checks(SubmitEntry::Submit, InputMode::Queue, &mut updated_user)
             .await?;
 
+        let mut cutoff = self.timeline.sequence();
         let (new_id, new_sequence, last_sequence) = loop {
-            self.wait_dispatched(self.timeline.sequence()).await?;
+            self.wait_dispatched(cutoff).await?;
             let missing: Vec<(String, u64)> = {
                 let state = self.state.lock().unwrap();
-                let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
+                let Some(suffix) = state.held_queue_suffix(&request.input_id)? else {
                     return Ok(InputUpdateOutcome {
                         update: InputUpdate::NotHeld,
                         warnings: Vec::new(),
@@ -504,7 +564,7 @@ impl InputQueue {
             }
 
             let mut state = self.state.lock().unwrap();
-            let Some(suffix) = state.held_queue_suffix(&request.input_id) else {
+            let Some(suffix) = state.held_queue_suffix(&request.input_id)? else {
                 return Ok(InputUpdateOutcome {
                     update: InputUpdate::NotHeld,
                     warnings: Vec::new(),
@@ -527,6 +587,7 @@ impl InputQueue {
                             blocks: original.blocks.clone(),
                             mode: Some(InputMode::Queue),
                             web_search: original.web_search,
+                            ios_execution_policy: None,
                             handover: None,
                         })
                         .into(),
@@ -544,6 +605,7 @@ impl InputQueue {
                             blocks: original.blocks.clone(),
                             mode: Some(InputMode::Queue),
                             web_search: original.web_search,
+                            ios_execution_policy: None,
                             handover: None,
                         })
                         .into(),
@@ -554,11 +616,18 @@ impl InputQueue {
                 drafts.push(
                     EventKind::InputDeleted(InputDeletedData {
                         input_id: input_id.clone(),
+                        reason: None,
                     })
                     .into(),
                 );
             }
-            let events = self.timeline.append_batch_registered(drafts, |_| Ok(()))?;
+            let Some(events) = self
+                .timeline
+                .append_batch_if_inputs_unchanged_since(drafts, cutoff)?
+            else {
+                cutoff = self.timeline.committed();
+                continue;
+            };
             let removed: std::collections::HashSet<&str> =
                 deleted_ids.iter().map(String::as_str).collect();
             state
@@ -693,6 +762,8 @@ pub struct InputQueuePlugin {
     queue: Key<InputQueue>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
+    branch: Key<BranchLifecycle>,
+    resolver: Key<ProviderConnectionResolver>,
     checks: Key<SubmitChecks>,
 }
 impl InputQueuePlugin {
@@ -702,6 +773,8 @@ impl InputQueuePlugin {
             queue: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
+            branch: names.key()?,
+            resolver: names.key()?,
             checks: names.key()?,
         })
     }
@@ -714,6 +787,7 @@ impl DynPlugin for InputQueuePlugin {
         vec![
             self.timeline.erase(),
             self.dispatcher.erase(),
+            self.branch.erase(),
             self.checks.erase(),
         ]
     }
@@ -733,7 +807,17 @@ impl DynPlugin for InputQueuePlugin {
                 answered: tokio::sync::Notify::new(),
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
+                branch: ctx.require_at(&self.branch)?,
+                tasks: TaskTracker::new(),
+                resolver: ctx.get_at(&self.resolver),
             });
+            let closing = queue.clone();
+            ctx.effect(move || async move {
+                closing.lifecycle.cancel();
+                closing.tasks.close();
+                closing.tasks.wait().await;
+                Ok(())
+            })?;
             let owner = queue.clone();
             let read = queue.clone();
             let context = ctx.clone();

@@ -6138,6 +6138,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 mode: Some(InputMode::Queue),
                 web_search: Some(true),
                 submission_id: None,
+                ios_execution_policy: None,
                 handover: None,
             })
             .into(),
@@ -6262,6 +6263,7 @@ async fn incremental_fold_matches_full_stream_across_child_branches_compaction_a
                 mode: Some(InputMode::Queue),
                 web_search: None,
                 submission_id: None,
+                ios_execution_policy: None,
                 handover: None,
             })
             .into(),
