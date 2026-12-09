@@ -11709,7 +11709,10 @@ async fn an_edited_merged_limit_stays_edited() {
         .collect();
     assert_eq!(
         suppliers,
-        [("contextWindow", "aihubmix"), ("maxOutputTokens", "siliconflow-com")],
+        [
+            ("contextWindow", "aihubmix"),
+            ("maxOutputTokens", "siliconflow-com")
+        ],
         "{ID}: the merge names the seller of each limit"
     );
 
