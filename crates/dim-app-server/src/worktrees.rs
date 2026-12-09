@@ -2223,10 +2223,6 @@ impl DynPlugin for ManagedWorktreesPlugin {
                 probe.hold_provider().await;
             }
             ctx.provide_as::<ManagedWorktrees>(managed.clone())?;
-            #[cfg(feature = "testing")]
-            if let Some(probe) = &self.probe {
-                probe.mark_published();
-            }
             ctx.provide_at(
                 host_key("managedWorktrees"),
                 Arc::new(WorktreeFace(managed.clone())) as Arc<dyn HostDispatch>,

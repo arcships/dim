@@ -548,7 +548,6 @@ pub struct AgentIndex {
     selects_models: bool,
     ctx: OnceLock<Ctx>,
     loader: OnceLock<(Loader, Ctx)>,
-    pub(crate) managed: Option<Arc<ManagedWorktrees>>,
     startup_timeout: Duration,
     records: Option<Arc<SessionStore>>,
     session_store: Option<Arc<SessionStore>>,
@@ -1378,8 +1377,9 @@ impl AgentIndex {
                 }
             }
         }
+        let managed = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>());
         if !page.sessions.is_empty()
-            && let Some(managed) = &self.managed
+            && let Some(managed) = &managed
         {
             let sessions: Vec<String> = page
                 .sessions
@@ -1834,7 +1834,7 @@ impl AgentIndex {
                 .await?;
             return Ok(PendingSession::Session(started));
         };
-        let Some(managed) = self.managed.clone() else {
+        let Some(managed) = self.ctx.get().and_then(|ctx| ctx.get::<ManagedWorktrees>()) else {
             return Err(CreateSessionError::Worktree(WorktreeError::Unavailable(
                 "This daemon has no managed worktree root".into(),
             )));
@@ -2676,7 +2676,6 @@ pub(crate) struct AgentsPlugin {
     root: Ctx,
     stored: Option<StoredKeys>,
     settings: Option<Key<Settings>>,
-    managed: Option<Key<ManagedWorktrees>>,
     loader: Key<Loader>,
     directory: Key<AgentDirectory>,
     activity: Key<ProcessActivity>,
@@ -2701,9 +2700,6 @@ impl AgentsPlugin {
                 .local_execution()
                 .then(|| names.key::<Settings>())
                 .transpose()?,
-            managed: (config.product_home.is_some() && config.database_path.is_some())
-                .then(|| names.key::<ManagedWorktrees>())
-                .transpose()?,
             loader: names.key()?,
             directory: Key::of(),
             activity: names.key()?,
@@ -2727,9 +2723,6 @@ impl DynPlugin for AgentsPlugin {
         }
         if let Some(settings) = &self.settings {
             injects.push(settings.erase());
-        }
-        if let Some(managed) = &self.managed {
-            injects.push(managed.erase());
         }
         injects.push(self.loader.erase());
         injects.push(self.directory.erase());
@@ -2808,14 +2801,6 @@ impl DynPlugin for AgentsPlugin {
             }
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
             let _ = directory.default_agent_id.set(default_id);
-            let managed = match &self.managed {
-                Some(managed) => Some(ctx.require_at(managed)?),
-                None => None,
-            };
-            #[cfg(feature = "testing")]
-            if let Some(probe) = &self.probe {
-                probe.note_agents_captured();
-            }
             let index = AgentIndex {
                 directory,
                 activity: ctx.require_at(&self.activity)?,
@@ -2823,7 +2808,6 @@ impl DynPlugin for AgentsPlugin {
                 session_defaults: self.config.session_defaults.clone(),
                 ctx: OnceLock::from(ctx.clone()),
                 loader: OnceLock::from(((*loader).clone(), self.root.clone())),
-                managed,
                 startup_timeout: self.config.startup_timeout,
                 records,
                 session_store,
@@ -2848,6 +2832,10 @@ impl DynPlugin for AgentsPlugin {
                 })?;
             }
             ctx.provide_as::<AgentIndex>(index.clone())?;
+            #[cfg(feature = "testing")]
+            if let Some(probe) = &self.probe {
+                probe.note_agents_applied();
+            }
             if index.session_store.is_some() {
                 let grace = self.config.idle_unload_after;
                 ctx.effect(move || {

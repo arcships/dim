@@ -241,24 +241,13 @@ impl PublicationHold {
 pub struct AssemblyProbe {
     provider_reached: tokio::sync::Notify,
     provider_release: tokio::sync::Notify,
-    agents_captured: tokio::sync::Notify,
-    provider_published: AtomicBool,
-    captured_before_publish: AtomicBool,
+    agents_applied: tokio::sync::Notify,
 }
 
 #[cfg(feature = "testing")]
 impl std::fmt::Debug for AssemblyProbe {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("AssemblyProbe")
-            .field(
-                "provider_published",
-                &self.provider_published.load(Ordering::SeqCst),
-            )
-            .field(
-                "captured_before_publish",
-                &self.captured_before_publish.load(Ordering::SeqCst),
-            )
-            .finish()
+        f.debug_struct("AssemblyProbe").finish()
     }
 }
 
@@ -272,12 +261,8 @@ impl AssemblyProbe {
         self.provider_release.notify_one();
     }
 
-    pub async fn agents_captured(&self) {
-        self.agents_captured.notified().await;
-    }
-
-    pub fn captured_before_publish(&self) -> bool {
-        self.captured_before_publish.load(Ordering::SeqCst)
+    pub async fn agents_applied(&self) {
+        self.agents_applied.notified().await;
     }
 
     pub(crate) async fn hold_provider(&self) {
@@ -285,14 +270,7 @@ impl AssemblyProbe {
         self.provider_release.notified().await;
     }
 
-    pub(crate) fn mark_published(&self) {
-        self.provider_published.store(true, Ordering::SeqCst);
-    }
-
-    pub(crate) fn note_agents_captured(&self) {
-        self.agents_captured.notify_one();
-        if !self.provider_published.load(Ordering::SeqCst) {
-            self.captured_before_publish.store(true, Ordering::SeqCst);
-        }
+    pub(crate) fn note_agents_applied(&self) {
+        self.agents_applied.notify_one();
     }
 }
