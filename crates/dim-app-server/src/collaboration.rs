@@ -47,6 +47,8 @@ use tokio_util::{
 };
 
 const AGENT_TOOL: &str = "agent";
+const CODEMODE_TOOL: &str = "codemode";
+const SKILL_TOOL: &str = "skill";
 const INTERRUPTED: &str = "interrupted by leader";
 const CANCELLED: &str = "cancelled by leader";
 const CANCELLED_BY_CLIENT: &str = "cancelled by the client";
@@ -540,15 +542,22 @@ impl Collaboration {
                 }
             };
         }
-        if let Some(tools) = &mut config.tools
-            && !tools.iter().any(|tool| tool == AGENT_TOOL)
-        {
-            tools.push(AGENT_TOOL.into());
-        }
         let version = self
             .index
             .version_of(leader_id)
             .ok_or_else(|| member_create_failed("leader protocol version is absent".into()))?;
+        if let Some(tools) = &mut config.tools {
+            if !tools.iter().any(|tool| tool == AGENT_TOOL) {
+                tools.push(AGENT_TOOL.into());
+            }
+            if config.tool_mode == ToolMode::Codemode && version >= 4 {
+                for required in [CODEMODE_TOOL, SKILL_TOOL] {
+                    if !tools.iter().any(|tool| tool == required) {
+                        tools.push(required.into());
+                    }
+                }
+            }
+        }
         let session = match self
             .index
             .create_session(

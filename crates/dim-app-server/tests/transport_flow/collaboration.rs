@@ -1151,6 +1151,76 @@ async fn plugin_tools_off_removes_the_plugin_tool_from_every_session() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn codemode_member_profile_keeps_mode_entry_tools() {
+    let (server, agent) = launch_team().await;
+    let mut client = Client::new_version(&server, false, 4).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": std::env::temp_dir(),
+                "tools": ["echo", "wait", "agent", "codemode"],
+                "permissionPolicy": allowed()
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let lead = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let lead_session = agent.get_session(&lead).unwrap();
+    assert_ok(
+        &client
+            .rpc(
+                "session.tool_mode.update",
+                json!({"sessionId": lead, "mode": "codemode"}),
+            )
+            .await,
+    );
+    let default_agent = client.rpc("agent.list", json!({})).await["result"][0]["agentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    say(
+        &mut client,
+        &lead,
+        tool(json!({
+            "action": "request",
+            "agentId": default_agent,
+            "profile": {
+                "name": "codemode-worker",
+                "description": "fixture",
+                "systemPrompt": "work",
+                "tools": ["agent", "echo"]
+            },
+            "prompt": "hello"
+        })),
+        "queue",
+    )
+    .await;
+    returned(&mut client, &lead, &lead_session, 1).await;
+    let member = next_member(&lead_session, 0).await;
+    let member_mode = client
+        .rpc("session.tool_mode.get", json!({"sessionId": member}))
+        .await;
+    assert_eq!(member_mode["result"]["mode"], "codemode");
+    assert_eq!(member_mode["result"]["effective"], "codemode");
+    let member_session = agent.get_session(&member).unwrap();
+    let member_tools = events(member_session)
+        .await
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelCall(data) => data.request.tools.clone(),
+            _ => None,
+        })
+        .unwrap();
+    assert!(member_tools.iter().any(|tool| tool.name == "codemode"));
+    assert!(member_tools.iter().any(|tool| tool.name == "skill"));
+    assert!(!member_tools.iter().any(|tool| tool.name == "echo"));
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
 async fn leader(client: &mut Client, policy: Value) -> String {
     let created = client
         .rpc(
