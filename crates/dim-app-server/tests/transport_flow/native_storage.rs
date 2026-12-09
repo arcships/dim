@@ -36,14 +36,14 @@ async fn a_protected_input_without_execution_authorization_stays_out_of_context(
     previous
         .execute_batch(
             "DROP TABLE agent_store_format;
-        CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 62));
-        INSERT INTO agent_store_format VALUES (62);",
+        CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 63));
+        INSERT INTO agent_store_format VALUES (63);",
         )
         .unwrap();
     drop(previous);
     let migrated = migrate_store(database.clone()).unwrap();
-    assert_eq!((migrated.from, migrated.to), (62, 63));
-    assert!(migrated.backup.is_some_and(|backup| backup.is_file()));
+    assert_eq!((migrated.from, migrated.to), (63, 64));
+    assert!(migrated.backup.is_none());
     let storage = SqliteStorage::open(database).unwrap();
     let timeline = SqliteTimelineStore::new(storage.clone());
     let key = TimelineKey {
