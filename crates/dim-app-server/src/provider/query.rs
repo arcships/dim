@@ -135,7 +135,8 @@ impl ProviderService {
                                     persistence::read(&tx, &id, persistence::Models::Header);
                                 if matches!(
                                     &header,
-                                    Ok(Some(PersistedProviderRecord::Static(record))) if !record.enabled
+                                    Ok(Some(PersistedProviderRecord::Static(record)))
+                                        if !record.enabled
                                 ) {
                                     continue;
                                 }
