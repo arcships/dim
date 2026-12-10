@@ -15,7 +15,7 @@ assert(receipt && ['source', 'snapshot', 'promote', 'npm', 'mirror'].includes(mo
 assert(flag !== '--apply' || ['promote', 'mirror'].includes(mode), 'Only promotion and mirror sync write remote state');
 const state = JSON.parse(readFileSync(receipt));
 const wrapper = 'dimcode-alpha';
-/** The dist-tag a CI alpha holds until every package is verified; see the promote mode. */
+/** The dist-tag a CI alpha holds until every package is verified; `promote` drops it and a repair reads it. */
 const stagingTag = 'alpha-staging';
 const names = state.npmPackages?.map(({ name }) => name)
   ?? [...Object.keys(JSON.parse(readFileSync(new URL('../npm/package.json', import.meta.url))).optionalDependencies), wrapper];
@@ -233,7 +233,7 @@ if (mode === 'snapshot' || mode === 'source') {
   await snapshot();
   if (mode === 'source') {
     assert(/^[a-f0-9]{40}$/.test(state.sourceCommit), 'Invalid source commit');
-    const candidates = [...new Set(['latest', 'alpha'].map(tag => state.wrapperTags[tag]).filter(Boolean))].sort(compare).reverse();
+    const candidates = [...new Set(['latest', 'alpha', stagingTag].map(tag => state.wrapperTags[tag]).filter(Boolean))].sort(compare).reverse();
     state.version = null;
     for (const version of candidates) {
       const { outcome, name } = await settle(version, state.sourceCommit, [UNSERVED, UNKNOWN]);

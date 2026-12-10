@@ -508,6 +508,20 @@ test('moves a staged wrapper onto alpha and latest only once every package is ve
   for (const mode of ['npm', 'mirror']) assert.equal(registry.run(mode).status, 0);
 });
 
+test('a repair reuses a staged complete publication and can promote it afterwards', (t) => {
+  const registry = nightlyRegistry(t, platforms, { staged: true });
+  writeFileSync(registry.receipt, JSON.stringify({ sourceCommit }));
+  const source = registry.run('source', '--dry-run');
+  assert.equal(source.status, 0, source.stderr);
+  assert.equal(JSON.parse(readFileSync(registry.receipt)).version, '1.2.3-alpha.10',
+    'a publication whose verification failed is still reusable from its staging tag');
+  const promoted = registry.run('promote', '--apply');
+  assert.equal(promoted.status, 0, promoted.stderr);
+  const { 'alpha-staging': staging, ...wrapper } = registry.initialTags['dimcode-alpha'];
+  assert.equal(staging, '1.2.3-alpha.10');
+  assert.deepEqual(registry.read().tags['dimcode-alpha'], { ...wrapper, alpha: '1.2.3-alpha.10', latest: '1.2.3-alpha.10' });
+});
+
 test('fails a wrapper whose staging tag names another version than the receipt', (t) => {
   const registry = nightlyRegistry(t, platforms, { staged: true });
   assert.equal(registry.run('snapshot').status, 0);
