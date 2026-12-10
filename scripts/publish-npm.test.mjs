@@ -76,6 +76,16 @@ if [ "$1" = view ]; then
   if [ "$2" = dimcode ] && [ "$3" = versions ]; then printf '%s' "$REGISTRY_VERSIONS"; exit 0; fi
   if [ "$REGISTRY_MODE" = newer ] && [ "$2" = dimcode-web@alpha ]; then printf '"1.2.3-alpha.10"'; exit 0; fi
   if [ "$REGISTRY_MODE" = newer-latest ] && [ "$2" = dimcode-alpha@latest ]; then printf '"1.2.3-alpha.10"'; exit 0; fi
+  if [ "$REGISTRY_MODE" = legacy-beta ]; then
+    case "$2" in
+      dimcode@beta|dimcode-darwin-arm64@beta) printf '"0.5.37-beta.0"'; exit 0 ;;
+      dimcode@latest) printf '"0.5.38"'; exit 0 ;;
+      dimcode@alpha) printf '"0.1.0-alpha.7"'; exit 0 ;;
+    esac
+  fi
+  if [ "$REGISTRY_MODE" = newer-beta ] && [ "$2" = dimcode@beta ]; then printf '"0.6.0-beta.2"'; exit 0; fi
+  if [ "$REGISTRY_MODE" = newer-beta-staging ] && [ "$2" = dimcode@beta-staging ]; then printf '"0.6.0-beta.2"'; exit 0; fi
+  if [ "$REGISTRY_MODE" = bad-beta ] && [ "$2" = dimcode-web@beta ]; then printf '"0.5.38"'; exit 0; fi
   if [ "$REGISTRY_MODE" = fail ]; then printf '{"error":{"code":"E401"}}'; exit 1; fi
   if [ "$REGISTRY_MODE" = mismatch ]; then printf '{"integrity":"sha512-wrong"}'; exit 0; fi
   if [ "$REGISTRY_MODE" = existing ] && [ "$2" = dimcode-darwin-arm64@1.2.3 ]; then
@@ -209,7 +219,7 @@ test('an alpha wrapper installs only dima, so it never replaces dim', (t) => {
   assert.notEqual(release.run().status, 0);
 });
 
-test('each channel publishes to its own dist-tag, holding the alpha wrapper until promotion', (t) => {
+test('each channel publishes to its own dist-tag, holding prerelease wrappers until promotion', (t) => {
   for (const [version, tag] of [['1.2.3-beta.1', 'beta'], ['1.2.3-alpha.1', 'alpha']]) {
     const release = fixture(t, version);
     const published = release.run({ publish: true });
@@ -217,9 +227,9 @@ test('each channel publishes to its own dist-tag, holding the alpha wrapper unti
     const calls = readFileSync(release.log, 'utf8').trim().split('\n');
     assert.equal(calls.length, 8);
     for (const [index, call] of calls.entries()) {
-      const held = tag === 'alpha' && index === calls.length - 1;
-      assert(call.endsWith(`--tag ${held ? 'alpha-staging' : tag} --ignore-scripts --registry https://registry.npmjs.org`),
-        held ? 'the wrapper publishes under a staging tag, so a partial registry state cannot raise alpha' : call);
+      const held = index === calls.length - 1;
+      assert(call.endsWith(`--tag ${held ? `${tag}-staging` : tag} --ignore-scripts --registry https://registry.npmjs.org`),
+        held ? 'the wrapper publishes under a staging tag, so a partial registry state cannot raise the channel tag' : call);
     }
   }
   assert.notEqual(fixture(t, '1.2.3-rc.1').run().status, 0);
@@ -704,4 +714,189 @@ test('retries a response whose body transfer fails after its headers arrived', (
   const promoted = promote.run('promote', '--apply', '', { bodyResets: 1 });
   assert.equal(promoted.status, 0, promoted.stderr);
   assert.equal(promote.read().tags['dimcode-alpha'].latest, '1.2.3-alpha.10');
+});
+
+test('validates beta CI Release account provenance and monotonic beta dist-tags while ignoring dimcode latest and alpha', (t) => {
+  assert.notEqual(fixture(t, '0.5.38-beta.0').run().status, 0);
+  const { manifest, log, run } = fixture(t, '0.6.0-beta.0');
+  assert.equal(run({ checkRelease: true, registry: 'legacy-beta' }).status, 0);
+  assert.notEqual(run({ publish: true, registry: 'newer-beta' }).status, 0);
+  assert.notEqual(run({ publish: true, registry: 'newer-beta-staging' }).status, 0);
+  assert.notEqual(run({ publish: true, registry: 'bad-beta' }).status, 0);
+  manifest.account = false;
+  assert.notEqual(run({ checkRelease: true, registry: 'legacy-beta' }).status, 0);
+  assert.equal(readFileSync(log, 'utf8'), '');
+});
+
+function betaRegistry(t, { staged = false } = {}) {
+  const { root, manifest, names } = fixture(t, '0.6.0-beta.0');
+  const receipt = path.join(root, 'npm-publication.json');
+  writeFileSync(receipt, JSON.stringify(manifest));
+  const remote = path.join(root, 'beta-registry.json');
+  const initialTags = Object.fromEntries(['dimcode-alpha', ...names].map((name) => {
+    if (name === 'dimcode-alpha') return [name, { latest: '0.1.0-alpha.34', alpha: '0.1.0-alpha.34' }];
+    if (name === 'dimcode') {
+      return [name, {
+        latest: '0.5.38',
+        alpha: '0.1.0-alpha.7',
+        beta: staged ? '0.5.37-beta.0' : manifest.version,
+        ...(staged ? { 'beta-staging': manifest.version } : {}),
+      }];
+    }
+    if (name === 'dimcode-web' || name === 'dimcode-windows-arm64') {
+      return [name, { latest: '0.1.0-alpha.3', alpha: '0.1.0-alpha.34', ...(staged ? { beta: manifest.version } : {}) }];
+    }
+    return [name, { latest: '0.5.38', beta: staged ? manifest.version : '0.5.37-beta.0', alpha: '0.1.0-alpha.34' }];
+  }));
+  writeFileSync(remote, JSON.stringify({ tags: initialTags, installs: [], syncs: [] }));
+  const preload = path.join(root, 'beta-preload.mjs');
+  writeFileSync(preload, `
+    import assert from 'node:assert/strict';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    import { createHash } from 'node:crypto';
+    import path from 'node:path';
+    const root = ${JSON.stringify(root)};
+    const remote = ${JSON.stringify(remote)};
+    const names = ${JSON.stringify(names)};
+    const version = ${JSON.stringify(manifest.version)};
+    globalThis.fetch = async (url, options = {}) => {
+      const { hostname, pathname } = new URL(url);
+      assert(['registry.npmjs.org', 'registry.npmmirror.com'].includes(hostname));
+      const state = JSON.parse(readFileSync(remote));
+      if (options.method === 'PUT') {
+        assert.equal(hostname, 'registry.npmmirror.com');
+        state.syncs.push(pathname);
+        writeFileSync(remote, JSON.stringify(state));
+        return Response.json({ ok: true });
+      }
+      if (pathname.startsWith('/-/package/')) {
+        const name = pathname.split('/')[3];
+        assert(name === 'dimcode-alpha' || names.includes(name));
+        if (!state.tags[name]) return new Response('', { status: 404 });
+        return Response.json(state.tags[name]);
+      }
+      const [, name, ref] = pathname.split('/');
+      assert(names.includes(name));
+      assert.notEqual(ref, '0.5.37-beta.0', 'legacy v2 beta tarballs have no release-manifest.json and must not be unpacked');
+      if (ref === '-') {
+        return new Response(readFileSync(path.join(root, name + '-' + version + '.tgz')));
+      }
+      const resolved = ref === 'beta' ? state.tags[name]?.beta : ref;
+      if (resolved !== version) return new Response('', { status: 404 });
+      const metadata = JSON.parse(readFileSync(path.join(root, name, 'package/package.json')));
+      if (name !== 'dimcode') {
+        const bytes = readFileSync(path.join(root, name + '-' + version + '.tgz'));
+        metadata.dist = {
+          tarball: 'https://registry.npmjs.org/' + name + '/-/' + name + '-' + version + '.tgz',
+          integrity: 'sha512-' + createHash('sha512').update(bytes).digest('base64'),
+        };
+      }
+      return Response.json(metadata);
+    };
+  `);
+  writeFileSync(path.join(root, 'bin/npm'), `#!${process.execPath}
+    const { mkdirSync, readFileSync, writeFileSync } = require('node:fs');
+    const path = require('node:path');
+    const args = process.argv.slice(2);
+    const remote = ${JSON.stringify(remote)};
+    const state = JSON.parse(readFileSync(remote));
+    if (args[0] === 'dist-tag') {
+      if (args[1] === 'rm' && args[2] === 'dimcode' && args[3] === 'beta-staging') {
+        if (!('beta-staging' in state.tags.dimcode)) process.exit(1);
+        delete state.tags.dimcode['beta-staging'];
+      } else if (args[1] === 'add' && args[2] === 'dimcode@0.6.0-beta.0' && args[3] === 'beta') {
+        state.tags.dimcode.beta = '0.6.0-beta.0';
+      } else {
+        process.exit(1);
+      }
+    } else if (args[0] === 'install') {
+      const prefix = args[args.indexOf('--prefix') + 1];
+      const cache = args[args.indexOf('--cache') + 1];
+      const registry = args[args.indexOf('--registry') + 1];
+      const spec = args.at(-1);
+      if (spec !== 'dimcode@beta') process.exit(1);
+      const directory = path.join(prefix, 'lib/node_modules/dimcode');
+      mkdirSync(directory, { recursive: true });
+      mkdirSync(path.join(prefix, 'bin'), { recursive: true });
+      const metadata = JSON.parse(readFileSync(${JSON.stringify(path.join(root, 'dimcode/package/package.json'))}));
+      writeFileSync(path.join(directory, 'package.json'), JSON.stringify(metadata));
+      for (const binName of ['dim', 'dimcode']) {
+        writeFileSync(path.join(prefix, 'bin', binName), '#!/bin/sh\\necho dimcode 0.6.0-beta.0\\n', { mode: 0o755 });
+      }
+      state.installs.push({ spec, prefix, cache, registry });
+    } else {
+      process.exit(1);
+    }
+    writeFileSync(remote, JSON.stringify(state));
+  `, { mode: 0o755 });
+  const check = fileURLToPath(new URL('./check-alpha-registry.mjs', import.meta.url));
+  return {
+    receipt,
+    remote,
+    initialTags,
+    run(mode, flag = '--dry-run') {
+      return spawnSync(process.execPath, ['--import', preload, check, receipt, mode, flag], {
+        encoding: 'utf8',
+        timeout: 10_000,
+        env: { ...process.env, PATH: `${path.join(root, 'bin')}${path.delimiter}${process.env.PATH}`, ...settle },
+      });
+    },
+    read() { return JSON.parse(readFileSync(remote)); },
+  };
+}
+
+test('beta registry promotion converges only dimcode@beta, keeps latest/alpha/dimcode-alpha protected, and verifies dim and dimcode', (t) => {
+  const preFirstBeta = betaRegistry(t, { staged: false });
+  const before = preFirstBeta.read();
+  before.tags.dimcode.beta = '0.5.37-beta.0';
+  writeFileSync(preFirstBeta.remote, JSON.stringify(before));
+  writeFileSync(preFirstBeta.receipt, JSON.stringify({ sourceCommit, channel: 'beta' }));
+  const initialSource = preFirstBeta.run('source', '--dry-run');
+  assert.equal(initialSource.status, 0, initialSource.stderr);
+  assert.equal(JSON.parse(readFileSync(preFirstBeta.receipt)).version, null,
+    'legacy 0.5.37-beta.0 is ignored rather than unpacked as a reusable v3 build');
+
+  const registry = betaRegistry(t, { staged: true });
+  const snapshot = registry.run('snapshot');
+  assert.equal(snapshot.status, 0, snapshot.stderr);
+  const { protectedTags } = JSON.parse(readFileSync(registry.receipt));
+  assert.deepEqual(protectedTags.dimcode, { latest: '0.5.38', alpha: '0.1.0-alpha.7' });
+  assert.deepEqual(protectedTags['dimcode-alpha'], { latest: '0.1.0-alpha.34', alpha: '0.1.0-alpha.34' });
+
+  const dryPromote = registry.run('promote', '--dry-run');
+  assert.equal(dryPromote.status, 0, dryPromote.stderr);
+  assert.deepEqual(registry.read().tags, registry.initialTags);
+
+  const promoted = registry.run('promote', '--apply');
+  assert.equal(promoted.status, 0, promoted.stderr);
+  assert.deepEqual(registry.read().tags.dimcode, {
+    latest: '0.5.38',
+    alpha: '0.1.0-alpha.7',
+    beta: '0.6.0-beta.0',
+  });
+  assert.deepEqual(registry.read().tags['dimcode-alpha'], {
+    latest: '0.1.0-alpha.34',
+    alpha: '0.1.0-alpha.34',
+  });
+
+  for (const [mode, flag] of [['npm', '--dry-run'], ['mirror', '--apply']]) {
+    const accepted = registry.run(mode, flag);
+    assert.equal(accepted.status, 0, `${mode}: ${accepted.stderr}`);
+  }
+  assert.deepEqual(registry.read().installs.map(({ spec }) => spec), ['dimcode@beta', 'dimcode@beta']);
+  assert.equal(registry.read().syncs.length, 8);
+
+  writeFileSync(registry.receipt, JSON.stringify({ sourceCommit, channel: 'beta' }));
+  const reused = registry.run('source', '--dry-run');
+  assert.equal(reused.status, 0, reused.stderr);
+  assert.equal(JSON.parse(readFileSync(registry.receipt)).version, '0.6.0-beta.0');
+
+  const snapshotAfter = registry.run('snapshot');
+  assert.equal(snapshotAfter.status, 0, snapshotAfter.stderr);
+  const mutatedLatest = registry.read();
+  mutatedLatest.tags.dimcode.latest = '0.6.0-beta.0';
+  writeFileSync(registry.remote, JSON.stringify(mutatedLatest));
+  const violated = registry.run('npm', '--dry-run');
+  assert.notEqual(violated.status, 0);
+  assert.match(violated.stderr, /Protected dist-tags changed: dimcode/);
 });
