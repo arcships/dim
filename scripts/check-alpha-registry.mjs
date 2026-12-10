@@ -292,29 +292,26 @@ if (mode === 'snapshot' || mode === 'source') {
     assert.equal(staging, state.version, `Concurrent publication changed ${stagingTag}: ${staging} is not ${state.version}`);
   }
   const replaced = {};
-  try {
-    for (const tag of promotedTags) {
-      const current = await settledTags(wrapper, expected, replaced);
-      if (current[tag] === state.version) continue;
-      if (flag !== '--apply') {
-        console.log(`Would set ${wrapper}@${state.version} ${tag}; no registry write performed.`);
-        continue;
-      }
-      command(['dist-tag', 'add', `${wrapper}@${state.version}`, tag, '--registry', upstream]);
-      replaced[tag] = current[tag];
-      expected[tag] = state.version;
-      await settledTags(wrapper, expected, replaced);
+  for (const tag of promotedTags) {
+    const current = await settledTags(wrapper, expected, replaced);
+    if (current[tag] === state.version) continue;
+    if (flag !== '--apply') {
+      console.log(`Would set ${wrapper}@${state.version} ${tag}; no registry write performed.`);
+      continue;
     }
-  } finally {
-    if (staging !== undefined) {
-      if (flag !== '--apply') {
-        console.log(`Would drop ${wrapper}@${stagingTag}; no registry write performed.`);
-      } else {
-        command(['dist-tag', 'rm', wrapper, stagingTag, '--registry', upstream]);
-      }
-    }
+    command(['dist-tag', 'add', `${wrapper}@${state.version}`, tag, '--registry', upstream]);
+    replaced[tag] = current[tag];
+    expected[tag] = state.version;
   }
   await checkProtectedTags();
+  if (flag === '--apply') await settledTags(wrapper, expected, replaced);
+  if (staging !== undefined) {
+    if (flag !== '--apply') {
+      console.log(`Would drop ${wrapper}@${stagingTag}; no registry write performed.`);
+    } else {
+      command(['dist-tag', 'rm', wrapper, stagingTag, '--registry', upstream]);
+    }
+  }
 } else {
   const { version } = state;
   assert(channelVersion.test(version), `Expected X.Y.Z-${channel}.N`);

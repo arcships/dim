@@ -266,6 +266,41 @@ jobs:
           set -euo pipefail
           [[ "$CHANNEL" == alpha || "$CHANNEL" == beta ]]
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+          version="${RELEASE_TAG#v}"
+          version_pattern="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-$CHANNEL\.(0|[1-9][0-9]*)$"
+          [[ "$version" =~ $version_pattern ]]
+          channel_digest() {
+            local output
+            if output=$(docker buildx imagetools inspect "$IMAGE:$CHANNEL" --format '{{.Manifest.Digest}}' 2>&1); then
+              [[ "$output" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+              printf '%s\n' "$output"
+            elif ! grep -qiE 'manifest unknown|not found|no such manifest' <<<"$output"; then
+              printf '%s\n' "$output" >&2
+              return 1
+            fi
+          }
+          current=$(channel_digest)
+          if [[ "$current" == "$DIGEST" ]]; then
+            exit 0
+          fi
+          if [[ -n "$current" ]]; then
+            current_version=$(docker buildx imagetools inspect "$IMAGE@$current" --format '{{json .Image}}' |
+              jq -er '(."linux/amd64" // .).config.Labels["org.opencontainers.image.version"]') || exit 1
+            [[ "$current_version" =~ $version_pattern ]] || {
+              echo "Cannot verify $IMAGE:$CHANNEL version: $current_version" >&2
+              exit 1
+            }
+            if [[ "$current_version" == "$version" ]]; then
+              echo "$IMAGE:$CHANNEL already points to a different digest for $version." >&2
+              exit 1
+            fi
+            if [[ "$(printf '%s\n' "$current_version" "$version" | LC_ALL=C sort -V | tail -n 1)" == "$current_version" ]]; then
+              echo "Keeping $IMAGE:$CHANNEL at $current_version; $version is available by version tag."
+              exit 0
+            fi
+          fi
+          observed=$(channel_digest) || exit 1
+          [[ "$observed" == "$current" ]] || { echo "$IMAGE:$CHANNEL changed during promotion." >&2; exit 1; }
           docker buildx imagetools create -t "$IMAGE:$CHANNEL" "$IMAGE@$DIGEST"
           test "$(docker buildx imagetools inspect "$IMAGE:$CHANNEL" --format '{{.Manifest.Digest}}')" = "$DIGEST"
           docker buildx imagetools inspect "$IMAGE:$CHANNEL"
