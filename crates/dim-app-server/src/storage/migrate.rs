@@ -661,7 +661,8 @@ fn free_bytes_at(path: &Path) -> Option<u64> {
     } else {
         stats.f_frsize
     };
-    Some(u64::from(stats.f_bavail).saturating_mul(fragment))
+    let block_bytes = u128::from(fragment);
+    Some(u64::try_from(u128::from(stats.f_bavail) * block_bytes).unwrap_or(u64::MAX))
 }
 
 #[cfg(not(unix))]
