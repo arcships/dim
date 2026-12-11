@@ -1659,25 +1659,21 @@ mod tests {
                 ..Default::default()
             }]),
         );
-        panel.handle_key(key_of(KeyCode::Down));
-        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
         assert_eq!(
             panel.handle_key(key_of(KeyCode::Down)),
             Effect::QueryModels {
                 query: String::new(),
                 after: Some(next.clone()),
-            }
+            },
+            "reaching the loaded end asks for the next page instead of wrapping"
         );
-        assert_eq!(
-            panel.list.selected_id().as_deref(),
-            Some("dim::plain"),
-            "the loaded end waits for the next page instead of wrapping"
-        );
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
         assert_eq!(
             panel.handle_key(key_of(KeyCode::Down)),
             Effect::None,
             "the request in flight is not repeated"
         );
+        assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
         assert_eq!(panel.list.selected_id().as_deref(), Some("dim::plain"));
         panel.page(
             "",
