@@ -222,7 +222,11 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
             } else {
                 Path::new(prefix).join("bin").join("npm")
             };
-            let npm = if npm.is_file() { npm } else { "npm".into() };
+            let npm = if npm.is_file() {
+                npm
+            } else {
+                PathBuf::from(if cfg!(windows) { "npm.cmd" } else { "npm" })
+            };
             #[cfg(windows)]
             let manager = in_place(&["install", "-g", "--prefer-online", "--prefix", prefix]);
             #[cfg(unix)]
@@ -800,8 +804,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             install.command_line(),
-            "npm install -g --prefer-online --prefix C:/Users/u/AppData/Roaming/npm dimcode@0.1.0-alpha.2"
+            "npm.cmd install -g --prefer-online --prefix C:/Users/u/AppData/Roaming/npm dimcode@0.1.0-alpha.2"
         );
+        assert_eq!(install.program, PathBuf::from("npm.cmd"));
         assert!(matches!(install.manager, Manager::InPlace { .. }));
     }
 }
