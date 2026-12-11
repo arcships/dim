@@ -8,7 +8,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::{AgentBuilder, AgentConfig};
 use dim_app_server::{RunningServer, ServerConfig, ShutdownReason, serve};
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -102,7 +102,7 @@ fn thinking_flood_with_gate(chunks: usize, gate: Option<Gate>) -> ScriptedModel 
     }
 }
 
-async fn launch(model: ScriptedModel) -> RunningServer {
+async fn launch(model: ScriptedModel) -> (RunningServer, tempfile::TempDir) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install(&mut builder);
     defaults::mock_model_hosts_with_model(
@@ -111,18 +111,23 @@ async fn launch(model: ScriptedModel) -> RunningServer {
         Arc::new(model),
     );
     defaults::tool_host(&mut builder, Arc::new(MockTools));
-    serve(
+    let directory = tempfile::tempdir().unwrap();
+    let socket_dir = directory.path().join("socket");
+    std::fs::create_dir(&socket_dir).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(
-                PathBuf::from("/tmp")
-                    .join(format!("dim-lagging-{}/server.sock", uuid::Uuid::new_v4())),
-            ),
+            unix_path: Some(socket_dir.join("server.sock")),
             ..Default::default()
         },
     )
     .await
-    .unwrap()
+    .unwrap();
+    (server, directory)
 }
 
 async fn shutdown(server: RunningServer) {
@@ -245,7 +250,7 @@ async fn finish_turn(client: &mut Client, session: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_declared_client_sheds_events_and_keeps_its_connection() {
-    let server = launch(text_flood(120)).await;
+    let (server, _directory) = launch(text_flood(120)).await;
     let mut control = Client::connect(&server, &[]).await;
     let mut slow = Client::connect(&server, &[dim_agent_types::SESSION_LAGGED_FEATURE]).await;
     let mut sessions = Vec::new();
@@ -370,7 +375,7 @@ async fn a_declared_client_sheds_events_and_keeps_its_connection() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_undeclared_client_keeps_the_reliable_closing_semantics() {
-    let server = launch(text_flood(1150)).await;
+    let (server, _directory) = launch(text_flood(1150)).await;
     let mut control = Client::connect(&server, &[]).await;
     let mut slow = Client::connect(&server, &[]).await;
     let session = create_session(&mut control).await;
@@ -431,7 +436,7 @@ fn apply_progress(frame: &Value, thinking: &mut usize) -> Option<usize> {
 async fn dropped_progress_frames_keep_the_next_thinking_base() {
     let reached = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let server = launch(thinking_flood_with_gate(
+    let (server, _directory) = launch(thinking_flood_with_gate(
         400,
         Some(Gate {
             at: 300,
