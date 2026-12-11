@@ -70,14 +70,14 @@ async fn an_external_progress_report_renews_the_interval() {
     let root = Ctx::root().unwrap();
     let mut progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
     let external = progress.external();
-    let mut reports = tokio::spawn(async move {
+    let reports = tokio::spawn(async move {
         for _ in 0..5 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             external.report();
         }
     });
     let done = progress
-        .wait(async move { reports.await.unwrap() }, || vec![])
+        .wait(async move { reports.await.unwrap() }, Vec::new)
         .await;
     assert!(
         done.is_some(),
@@ -90,11 +90,11 @@ async fn an_external_progress_report_renews_the_interval() {
 async fn an_opening_without_external_progress_still_times_out() {
     let root = Ctx::root().unwrap();
     let mut progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
-    let mut slow = tokio::spawn(async {
+    let slow = tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(600)).await;
     });
     let done = progress
-        .wait(async move { slow.await.unwrap() }, || vec![])
+        .wait(async move { slow.await.unwrap() }, Vec::new)
         .await;
     assert!(done.is_none(), "no external progress must still time out");
     root.shutdown().await.unwrap();
@@ -106,13 +106,13 @@ async fn reports_around_the_deadline_renew_without_a_race() {
     let mut progress = StartupProgress::new(&root, Duration::from_millis(500)).unwrap();
     let between = Duration::from_millis(300);
     let external = progress.external();
-    let mut reports = tokio::spawn(async move {
+    let reports = tokio::spawn(async move {
         for _ in 0..5 {
             tokio::time::sleep(between).await;
             external.report();
         }
     });
-    let mut slow = tokio::spawn(async {
+    let slow = tokio::spawn(async {
         tokio::time::sleep(Duration::from_millis(1500)).await;
     });
     let done = progress
@@ -121,7 +121,7 @@ async fn reports_around_the_deadline_renew_without_a_race() {
                 reports.await.unwrap();
                 slow.await.unwrap();
             },
-            || vec![],
+            Vec::new,
         )
         .await;
     assert!(
