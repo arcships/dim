@@ -73,10 +73,30 @@ struct FollowedProgress {
     _stop: tokio_util::sync::DropGuard,
 }
 
-#[derive(Clone)]
 struct SentProgress {
     snapshot: ModelProgress,
     thinking_chars: u64,
+}
+fn thinking_continuation(prev: &SentProgress, progress: &ModelProgress) -> bool {
+    prev.snapshot.turn_id == progress.turn_id
+        && prev.snapshot.request_id == progress.request_id
+        && prev.snapshot.thinking_part_id == progress.thinking_part_id
+        && prev.snapshot.thinking_offset == progress.thinking_offset
+        && !prev.snapshot.thinking.is_empty()
+        && progress.thinking.len() >= prev.snapshot.thinking.len()
+        && progress.thinking.starts_with(&prev.snapshot.thinking)
+}
+fn advance_thinking(prev: &mut SentProgress, progress: &ModelProgress, suffix: &str) {
+    prev.thinking_chars += suffix.chars().count() as u64;
+    prev.snapshot.thinking.push_str(suffix);
+    prev.snapshot.thinking_started_at = progress.thinking_started_at;
+    prev.snapshot
+        .text_part_id
+        .clone_from(&progress.text_part_id);
+    prev.snapshot.text.clone_from(&progress.text);
+    prev.snapshot.text_offset = progress.text_offset;
+    prev.snapshot.tools.clone_from(&progress.tools);
+    prev.snapshot.retry.clone_from(&progress.retry);
 }
 
 #[derive(Default)]
@@ -180,56 +200,14 @@ impl Progress {
         branch: String,
         progress: &ModelProgress,
     ) -> bool {
-        let (next, thinking_delta) = match self.sent.get(&branch) {
+        let (thinking_delta, suffix) = match self.sent.get(&branch) {
             Some(prev) if prev.snapshot == *progress => return true,
-            Some(prev) => {
-                let mut next = prev.clone();
-                let mut thinking_delta = None;
-                let is_thinking_continuation = prev.snapshot.turn_id == progress.turn_id
-                    && prev.snapshot.request_id == progress.request_id
-                    && prev.snapshot.thinking_part_id == progress.thinking_part_id
-                    && prev.snapshot.thinking_offset == progress.thinking_offset
-                    && !prev.snapshot.thinking.is_empty()
-                    && progress.thinking.len() >= prev.snapshot.thinking.len()
-                    && progress.thinking.starts_with(&prev.snapshot.thinking);
-                if is_thinking_continuation {
-                    let ModelProgress {
-                        turn_id: _,
-                        request_id: _,
-                        text_part_id,
-                        thinking_part_id: _,
-                        thinking_started_at,
-                        text,
-                        text_offset,
-                        thinking,
-                        thinking_offset: _,
-                        tools,
-                        retry,
-                    } = progress;
-                    let suffix = &thinking[prev.snapshot.thinking.len()..];
-                    let base_len = prev.snapshot.thinking_offset + prev.thinking_chars;
-                    next.thinking_chars += suffix.chars().count() as u64;
-                    next.snapshot.thinking.push_str(suffix);
-                    next.snapshot.thinking_started_at = *thinking_started_at;
-                    next.snapshot.text_part_id.clone_from(text_part_id);
-                    next.snapshot.text.clone_from(text);
-                    next.snapshot.text_offset = *text_offset;
-                    next.snapshot.tools.clone_from(tools);
-                    next.snapshot.retry.clone_from(retry);
-                    thinking_delta = Some((base_len, suffix.to_owned()));
-                } else {
-                    next.thinking_chars = progress.thinking.chars().count() as u64;
-                    next.snapshot.clone_from(progress);
-                }
-                (next, thinking_delta)
+            Some(prev) if thinking_continuation(prev, progress) => {
+                let suffix = progress.thinking[prev.snapshot.thinking.len()..].to_owned();
+                let base_len = prev.snapshot.thinking_offset + prev.thinking_chars;
+                (Some((base_len, suffix.clone())), Some(suffix))
             }
-            None => (
-                SentProgress {
-                    thinking_chars: progress.thinking.chars().count() as u64,
-                    snapshot: progress.clone(),
-                },
-                None,
-            ),
+            _ => (None, None),
         };
         let identities = (!progress.tools.is_empty()
             && connection.protocol_version() >= 3
@@ -248,7 +226,24 @@ impl Progress {
             )),
         );
         if delivery == ProgressDelivery::Enqueued {
-            self.sent.insert(branch, next);
+            match self.sent.get_mut(&branch) {
+                Some(prev) => match suffix {
+                    Some(suffix) => advance_thinking(prev, progress, &suffix),
+                    None => {
+                        prev.thinking_chars = progress.thinking.chars().count() as u64;
+                        prev.snapshot.clone_from(progress);
+                    }
+                },
+                None => {
+                    self.sent.insert(
+                        branch,
+                        SentProgress {
+                            thinking_chars: progress.thinking.chars().count() as u64,
+                            snapshot: progress.clone(),
+                        },
+                    );
+                }
+            }
         }
         delivery.keeps_following()
     }
