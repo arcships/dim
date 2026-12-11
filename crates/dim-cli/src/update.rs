@@ -188,7 +188,7 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
             )
         } else if let Some((prefix, _)) = path.split_once("/pnpm/global/") {
             (
-                "pnpm".into(),
+                manager_program("pnpm"),
                 in_place(&["add", "-g"]),
                 Path::new(prefix).join("pnpm/global"),
             )
@@ -200,7 +200,7 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
                 directory
             };
             (
-                "pnpm".into(),
+                manager_program("pnpm"),
                 in_place(&["add", "-g"]),
                 directory.to_path_buf(),
             )
@@ -225,7 +225,7 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
             let npm = if npm.is_file() {
                 npm
             } else {
-                PathBuf::from(if cfg!(windows) { "npm.cmd" } else { "npm" })
+                manager_program("npm")
             };
             #[cfg(windows)]
             let manager = in_place(&["install", "-g", "--prefer-online", "--prefix", prefix]);
@@ -241,6 +241,14 @@ fn installer(exe: &Path, package: &str, version: &str) -> Option<Install> {
         package: package.to_owned(),
         #[cfg(unix)]
         recovery: None,
+    })
+}
+
+fn manager_program(command: &str) -> PathBuf {
+    PathBuf::from(if cfg!(windows) {
+        format!("{command}.cmd")
+    } else {
+        command.to_owned()
     })
 }
 
@@ -808,5 +816,21 @@ mod tests {
         );
         assert_eq!(install.program, PathBuf::from("npm.cmd"));
         assert!(matches!(install.manager, Manager::InPlace { .. }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pnpm_install_on_windows_uses_the_shim_windows_can_spawn() {
+        for exe in [
+            r"C:\Users\u\AppData\Local\pnpm\global\5\node_modules\dimcode\bin\dimcode.exe",
+            r"D:\work\app\node_modules\.pnpm\dimcode@0.1.0-alpha.2\node_modules\dimcode\bin\dimcode.exe",
+        ] {
+            let install = installer(Path::new(exe), "dimcode", "0.1.0-alpha.2").unwrap();
+            assert_eq!(install.program, PathBuf::from("pnpm.cmd"));
+            assert_eq!(
+                install.command_line(),
+                "pnpm.cmd add -g dimcode@0.1.0-alpha.2"
+            );
+        }
     }
 }
