@@ -164,8 +164,9 @@ fn downgrade_v62_to_v61(connection: &Connection) {
         .optional()
         .unwrap()
         .is_some();
-    let content: Vec<(String, String, String, rusqlite::types::Value, i64)> = if has_encoding {
-        connection
+    let content: Vec<(String, String, String, rusqlite::types::Value, i64)> =
+        if has_encoding {
+            connection
             .prepare(
                 "SELECT session_id, lower(hex(hash)), kind, body, encoding FROM timeline_content",
             )
@@ -176,17 +177,17 @@ fn downgrade_v62_to_v61(connection: &Connection) {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap()
-    } else {
-        connection
-            .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
-            .unwrap()
-            .query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, 0))
-            })
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap()
-    };
+        } else {
+            connection
+                .prepare("SELECT session_id, lower(hex(hash)), kind, body FROM timeline_content")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, 0))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
     let array_elements: Vec<(String, String, i64, String, Option<i64>)> = connection
         .prepare(
             "SELECT session_id, lower(hex(array_id)), element_index, lower(hex(content_ref)), array_length \

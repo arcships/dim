@@ -947,7 +947,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     }
                     None => plugin,
                 };
-                Ok(Box::new(plugin.with_startup_progress(startup_progress.clone())))
+                Ok(Box::new(
+                    plugin.with_startup_progress(startup_progress.clone()),
+                ))
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {

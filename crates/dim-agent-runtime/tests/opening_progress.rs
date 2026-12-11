@@ -79,7 +79,10 @@ async fn an_external_progress_report_renews_the_interval() {
     let done = progress
         .wait(async move { reports.await.unwrap() }, || vec![])
         .await;
-    assert!(done.is_some(), "reported external progress must renew the deadline");
+    assert!(
+        done.is_some(),
+        "reported external progress must renew the deadline"
+    );
     root.shutdown().await.unwrap();
 }
 
@@ -113,10 +116,13 @@ async fn reports_around_the_deadline_renew_without_a_race() {
         tokio::time::sleep(Duration::from_millis(1500)).await;
     });
     let done = progress
-        .wait(async move {
-            reports.await.unwrap();
-            slow.await.unwrap();
-        }, || vec![])
+        .wait(
+            async move {
+                reports.await.unwrap();
+                slow.await.unwrap();
+            },
+            || vec![],
+        )
         .await;
     assert!(
         done.is_some(),
