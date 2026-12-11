@@ -28,6 +28,7 @@ pub(super) struct Attachment {
     pub availability: Option<Disposer>,
     pub tasks: TaskTracker,
     pub delivery: Arc<Delivery>,
+    pub lagged: Arc<AtomicBool>,
 }
 impl Attachment {
     pub(super) async fn retire(mut self) {
@@ -72,6 +73,7 @@ struct FollowedProgress {
     _stop: tokio_util::sync::DropGuard,
 }
 
+#[derive(Clone)]
 struct SentProgress {
     snapshot: ModelProgress,
     thinking_chars: u64,
@@ -178,10 +180,11 @@ impl Progress {
         branch: String,
         progress: &ModelProgress,
     ) -> bool {
-        let mut thinking_delta = None;
-        match self.sent.get_mut(&branch) {
+        let (next, thinking_delta) = match self.sent.get(&branch) {
             Some(prev) if prev.snapshot == *progress => return true,
             Some(prev) => {
+                let mut next = prev.clone();
+                let mut thinking_delta = None;
                 let is_thinking_continuation = prev.snapshot.turn_id == progress.turn_id
                     && prev.snapshot.request_id == progress.request_id
                     && prev.snapshot.thinking_part_id == progress.thinking_part_id
@@ -205,46 +208,49 @@ impl Progress {
                     } = progress;
                     let suffix = &thinking[prev.snapshot.thinking.len()..];
                     let base_len = prev.snapshot.thinking_offset + prev.thinking_chars;
-                    prev.thinking_chars += suffix.chars().count() as u64;
-                    prev.snapshot.thinking.push_str(suffix);
-                    prev.snapshot.thinking_started_at = *thinking_started_at;
-                    prev.snapshot.text_part_id.clone_from(text_part_id);
-                    prev.snapshot.text.clone_from(text);
-                    prev.snapshot.text_offset = *text_offset;
-                    prev.snapshot.tools.clone_from(tools);
-                    prev.snapshot.retry.clone_from(retry);
+                    next.thinking_chars += suffix.chars().count() as u64;
+                    next.snapshot.thinking.push_str(suffix);
+                    next.snapshot.thinking_started_at = *thinking_started_at;
+                    next.snapshot.text_part_id.clone_from(text_part_id);
+                    next.snapshot.text.clone_from(text);
+                    next.snapshot.text_offset = *text_offset;
+                    next.snapshot.tools.clone_from(tools);
+                    next.snapshot.retry.clone_from(retry);
                     thinking_delta = Some((base_len, suffix.to_owned()));
                 } else {
-                    prev.thinking_chars = progress.thinking.chars().count() as u64;
-                    prev.snapshot.clone_from(progress);
+                    next.thinking_chars = progress.thinking.chars().count() as u64;
+                    next.snapshot.clone_from(progress);
                 }
+                (next, thinking_delta)
             }
-            None => {
-                self.sent.insert(
-                    branch.clone(),
-                    SentProgress {
-                        thinking_chars: progress.thinking.chars().count() as u64,
-                        snapshot: progress.clone(),
-                    },
-                );
-            }
-        }
+            None => (
+                SentProgress {
+                    thinking_chars: progress.thinking.chars().count() as u64,
+                    snapshot: progress.clone(),
+                },
+                None,
+            ),
+        };
         let identities = (!progress.tools.is_empty()
             && connection.protocol_version() >= 3
             && connection.mcp_identity())
         .then(|| mcp_identity::live(session, &branch))
         .flatten();
-        connection.notify(
+        let delivery = connection.notify_progress(
             session.id(),
             generation,
             Notification::ModelProgress(wire::ModelProgressNotice::from_ref(
                 session.id().to_owned(),
-                branch,
+                branch.clone(),
                 progress,
                 identities.as_ref(),
                 thinking_delta,
             )),
-        )
+        );
+        if delivery == ProgressDelivery::Enqueued {
+            self.sent.insert(branch, next);
+        }
+        delivery.keeps_following()
     }
 }
 
@@ -876,6 +882,7 @@ impl Connection {
                     availability,
                     tasks: tasks.clone(),
                     delivery,
+                    lagged: Arc::new(AtomicBool::new(false)),
                 },
             );
             let adopted = session
@@ -1250,12 +1257,66 @@ impl Connection {
 
     pub(super) fn notify(&self, id: &str, generation: u64, notice: Notification) -> bool {
         let attachments = self.attachments.lock().expect("attachments");
+        let Some(attachment) = attachments.get(id) else {
+            return false;
+        };
+        if attachment.generation != generation {
+            return false;
+        }
+        if !self.offers(dim_agent_types::SESSION_LAGGED_FEATURE)
+            || matches!(notice, Notification::Closed(_))
+        {
+            return self.sender.send(Outbound::notice(notice), false).is_ok();
+        }
+        if attachment.lagged.load(Ordering::Acquire) {
+            return true;
+        }
+        match self.sender.offer_subscription(Outbound::notice(notice)) {
+            Ok(()) => true,
+            Err(Admission::Closed) => false,
+            Err(_) => {
+                attachment.lagged.store(true, Ordering::Release);
+                let lagged = attachment.lagged.clone();
+                self.sender.push_marker(
+                    Outbound::notice(Notification::Lagged(crate::protocol::LaggedNotice {
+                        session_id: id.to_owned(),
+                    })),
+                    move || lagged.store(false, Ordering::Release),
+                )
+            }
+        }
+    }
+    fn notify_progress(&self, id: &str, generation: u64, notice: Notification) -> ProgressDelivery {
+        let attachments = self.attachments.lock().expect("attachments");
         if !attachments
             .get(id)
             .is_some_and(|a| a.generation == generation)
         {
-            return false;
+            return ProgressDelivery::Closed;
         }
-        self.sender.send(Outbound::notice(notice), false).is_ok()
+        if self.offers(dim_agent_types::SESSION_LAGGED_FEATURE) {
+            return if self.sender.offer(Outbound::notice(notice)) {
+                ProgressDelivery::Enqueued
+            } else {
+                ProgressDelivery::Dropped
+            };
+        }
+        if self.sender.send(Outbound::notice(notice), false).is_ok() {
+            ProgressDelivery::Enqueued
+        } else {
+            ProgressDelivery::Closed
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProgressDelivery {
+    Enqueued,
+    Dropped,
+    Closed,
+}
+impl ProgressDelivery {
+    fn keeps_following(self) -> bool {
+        self != Self::Closed
     }
 }
