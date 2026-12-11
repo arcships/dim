@@ -832,6 +832,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         tokio::runtime::Handle::current(),
         Arc::new(|error| tracing::error!(%error, "App Server runtime error")),
     );
+    let mut progress = StartupProgress::new(&root, config.startup_timeout)?;
+    let startup_progress = progress.external();
     let credential_variables = config
         .model_catalog
         .as_ref()
@@ -922,6 +924,7 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let session_postgres = postgres.clone();
         let path = path.clone();
         let assembly_progress = assembly_progress.clone();
+        let startup_progress = startup_progress.clone();
         let output_root = config.output_root.clone();
         let offline_migration = config.offline_migration;
         rows.push(register_part(
@@ -938,12 +941,13 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     Some(pg) => plugin.with_session_postgres_store(pg.clone()),
                     None => plugin,
                 };
-                Ok(Box::new(match &assembly_progress {
+                let plugin = match &assembly_progress {
                     Some(assembly_progress) => {
                         plugin.with_assembly_progress(assembly_progress.clone())
                     }
                     None => plugin,
-                }))
+                };
+                Ok(Box::new(plugin.with_startup_progress(startup_progress.clone())))
             },
         )?);
         rows.push(register_part(&mut builtins, builder.catalog(), |names| {
@@ -1509,7 +1513,6 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
             ..Default::default()
         }],
     );
-    let mut progress = StartupProgress::new(&root, config.startup_timeout)?;
     if let Some(assembly_progress) = &assembly_progress {
         let assembly_progress = assembly_progress.clone();
         progress.on_progress(move || assembly_progress.progress());

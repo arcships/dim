@@ -1,5 +1,5 @@
 use super::reclaim::Reclaimed;
-use dim_agent_runtime::{AgentError, Result, panic_message};
+use dim_agent_runtime::{AgentError, ExternalProgress, Result, panic_message};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rutis::host::{CtxHost, ErrorKind};
 use rutis::{Ctx, Plugin};
@@ -1655,6 +1655,7 @@ impl SqliteStorage {
             session_postgres_store,
             super::OfflineMigration::Allow,
             || Ok(()),
+            None,
         )
     }
 
@@ -1664,6 +1665,7 @@ impl SqliteStorage {
         session_postgres_store: Option<&str>,
         offline_migration: super::OfflineMigration,
         admit_target: impl FnOnce() -> Result<()>,
+        startup_progress: Option<ExternalProgress>,
     ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
@@ -1694,7 +1696,9 @@ impl SqliteStorage {
             }
         };
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
-        if let Err(failure) = super::migrate::prepare_store(&path, offline_migration, None) {
+        if let Err(failure) =
+            super::migrate::prepare_store(&path, offline_migration, None, startup_progress)
+        {
             return Err(storage(format!(
                 "native store at {} could not be migrated to v{FORMAT}: {failure}",
                 path.display()
@@ -2748,6 +2752,7 @@ pub struct SqliteStoragePlugin {
     output_root: Option<PathBuf>,
     offline_migration: super::OfflineMigration,
     assembly: Option<Arc<AssemblyProgress>>,
+    startup_progress: Option<ExternalProgress>,
 }
 impl SqliteStoragePlugin {
     pub fn new(path: PathBuf) -> Self {
@@ -2757,6 +2762,7 @@ impl SqliteStoragePlugin {
             output_root: None,
             offline_migration: super::OfflineMigration::Allow,
             assembly: None,
+            startup_progress: None,
         }
     }
     pub(crate) fn with_offline_migration(
@@ -2781,6 +2787,10 @@ impl SqliteStoragePlugin {
         self.assembly = Some(assembly);
         self
     }
+    pub(crate) fn with_startup_progress(mut self, startup_progress: ExternalProgress) -> Self {
+        self.startup_progress = Some(startup_progress);
+        self
+    }
 }
 impl Plugin for SqliteStoragePlugin {
     type Deps = ();
@@ -2792,6 +2802,7 @@ impl Plugin for SqliteStoragePlugin {
         let output_root = self.output_root.clone();
         let session_postgres_store = self.session_postgres_store.clone();
         let offline_migration = self.offline_migration;
+        let startup_progress = self.startup_progress.clone();
         let storage = tokio::task::spawn_blocking(move || {
             let pg = session_postgres_store.as_deref();
             SqliteStorage::open_admitting(
@@ -2803,6 +2814,7 @@ impl Plugin for SqliteStoragePlugin {
                     Some(pg) => tokio::runtime::Handle::current().block_on(pg.admit()),
                     None => Ok(()),
                 },
+                startup_progress,
             )
         })
         .await

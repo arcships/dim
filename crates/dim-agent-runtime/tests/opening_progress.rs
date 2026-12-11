@@ -1,4 +1,4 @@
-use dim_agent_runtime::{opening_advanced, wait_active};
+use dim_agent_runtime::{StartupProgress, opening_advanced, wait_active};
 use rutis::host::CtxHost;
 use rutis::{Ctx, Plugin};
 use std::time::Duration;
@@ -63,4 +63,64 @@ async fn progress_in_a_sibling_does_not_renew_an_opening() {
         .await
         .expect_err("an inactive opening must time out");
     assert!(error.to_string().contains("timed out"), "{error}");
+}
+
+#[tokio::test]
+async fn an_external_progress_report_renews_the_interval() {
+    let root = Ctx::root().unwrap();
+    let mut progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
+    let external = progress.external();
+    let mut reports = tokio::spawn(async move {
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            external.report();
+        }
+    });
+    let done = progress
+        .wait(async move { reports.await.unwrap() }, || vec![])
+        .await;
+    assert!(done.is_some(), "reported external progress must renew the deadline");
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_opening_without_external_progress_still_times_out() {
+    let root = Ctx::root().unwrap();
+    let mut progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
+    let mut slow = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    });
+    let done = progress
+        .wait(async move { slow.await.unwrap() }, || vec![])
+        .await;
+    assert!(done.is_none(), "no external progress must still time out");
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reports_around_the_deadline_renew_without_a_race() {
+    let root = Ctx::root().unwrap();
+    let mut progress = StartupProgress::new(&root, Duration::from_millis(500)).unwrap();
+    let between = Duration::from_millis(300);
+    let external = progress.external();
+    let mut reports = tokio::spawn(async move {
+        for _ in 0..5 {
+            tokio::time::sleep(between).await;
+            external.report();
+        }
+    });
+    let mut slow = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    });
+    let done = progress
+        .wait(async move {
+            reports.await.unwrap();
+            slow.await.unwrap();
+        }, || vec![])
+        .await;
+    assert!(
+        done.is_some(),
+        "a report just before the deadline must not be misjudged as a timeout"
+    );
+    root.shutdown().await.unwrap();
 }

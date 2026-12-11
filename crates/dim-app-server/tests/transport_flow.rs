@@ -77,6 +77,9 @@ mod mcp_identity;
 #[path = "transport_flow/tool_cleanup.rs"]
 mod tool_cleanup;
 
+#[path = "transport_flow/startup_migration.rs"]
+mod startup_migration;
+
 #[path = "transport_flow/branch_events.rs"]
 mod branch_events;
 

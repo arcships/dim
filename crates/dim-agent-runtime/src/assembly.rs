@@ -79,12 +79,32 @@ fn notify_progress(report: &Mutex<Option<ProgressReport>>) {
     }
 }
 
+#[derive(Clone)]
+pub struct ExternalProgress(Arc<Mutex<Option<tokio::time::Instant>>>);
+
+impl ExternalProgress {
+    pub fn report(&self) {
+        *self.0.lock().unwrap() = Some(tokio::time::Instant::now());
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn testing() -> Self {
+        Self(Arc::new(Mutex::new(None)))
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn last(&self) -> Option<tokio::time::Instant> {
+        *self.0.lock().unwrap()
+    }
+}
+
 pub struct StartupProgress {
     ctx: Ctx,
     started: tokio::time::Instant,
     timeout: Duration,
     active: Arc<Mutex<HashMap<OpeningAdvanced, tokio::time::Instant>>>,
     report: Arc<Mutex<Option<ProgressReport>>>,
+    external: Arc<Mutex<Option<tokio::time::Instant>>>,
     listeners: Vec<rutis::Disposer>,
 }
 
@@ -119,6 +139,7 @@ impl StartupProgress {
             timeout,
             active,
             report,
+            external: Arc::new(Mutex::new(None)),
             listeners: vec![listener],
         };
         let changes = progress.active.clone();
@@ -138,6 +159,10 @@ impl StartupProgress {
 
     pub fn on_progress(&mut self, report: impl Fn() + Send + Sync + 'static) {
         *self.report.lock().unwrap() = Some(Arc::new(report));
+    }
+
+    pub fn external(&self) -> ExternalProgress {
+        ExternalProgress(self.external.clone())
     }
 
     pub async fn wait<F: std::future::Future>(
@@ -176,6 +201,7 @@ impl StartupProgress {
                     .max()
                     .unwrap_or(self.started)
             };
+            let last = (*self.external.lock().unwrap()).map_or(last, |external| last.max(external));
             deadline = last + self.timeout;
             if deadline <= tokio::time::Instant::now() {
                 return None;
