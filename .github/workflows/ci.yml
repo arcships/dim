@@ -3,7 +3,9 @@ on:
   workflow_dispatch:
   schedule:
     # Daily full cross-platform sweep (ADR 026 D5).
-    - cron: '0 19 * * *'
+    # TEMPORARY (#2625): hourly to collect two consecutive same-head schedule
+    # samples; restore '0 19 * * *' immediately after the acceptance window.
+    - cron: '0 * * * *'
   push:
     branches: [main]
   pull_request:
