@@ -304,13 +304,13 @@ fn downgrade_v62_to_v61(connection: &Connection) {
 async fn a_migrating_store_with_progress_outlives_a_small_startup_timeout() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("dimcode.sqlite");
-    make_v61_store(&database, 8000).await;
+    make_v61_store(&database, 16_000).await;
 
     let server = tokio::spawn(launch_with(
         Arc::new(MockTools),
         ServerConfig {
             database_path: Some(database),
-            startup_timeout: Duration::from_secs(2),
+            startup_timeout: Duration::from_millis(600),
             ..Default::default()
         },
         |_| {},
