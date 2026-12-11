@@ -72,7 +72,7 @@ Run at the workspace root:
 | `cargo clippy --workspace --all-targets --locked -- -D warnings` | Before merging |
 | `cargo test --workspace --locked` | Before merging |
 | `cargo run --locked -p xtask-check` | Pure static checks (crate/module boundaries, `npm/branch-services.d.ts`, plugin locks, skill versions, i18n keys, Rust branch ID literals, retired names) |
-| `npm run lint --prefix web` | After changing Web application code |
+| `npm run lint:branch-id --prefix web` | Check branch ID literals in Web application code |
 | `cargo run --locked -p xtask -- check` | After changing capabilities, assembly, or dependencies (`xtask-check` plus live service-face checks) |
 | `node --test scripts/*.test.mjs` | After changing development or release scripts |
 | `cargo build --locked -p dimcode -p dim-app-server && node scripts/tui-tmux/run.mjs` | Before and after changing terminal UI behavior (local only) |

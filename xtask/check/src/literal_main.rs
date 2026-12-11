@@ -12,7 +12,7 @@ const IDS: [&str; 2] = ["ROOT_BRANCH_ID", "DEFAULT_BRANCH_ID"];
 
 const HOME: &str = "crates/dim-agent-types/src/events.rs";
 
-const UNRELATED: [(&str, &str, &str); 9] = [
+const UNRELATED: [(&str, &str, &str); 4] = [
     (
         "crates/dim-app-server/src/storage/sqlite.rs",
         "is_readonly(\"main\")",
@@ -32,31 +32,6 @@ const UNRELATED: [(&str, &str, &str); 9] = [
         "crates/dim-app-server/src/web/content.rs",
         "| \"main\" | \"blockquote\",",
         "an HTML tag",
-    ),
-    (
-        "web/src/features/chat/ComposerPanel.vue",
-        ":data-variant=\"variant ?? 'main'\"",
-        "a layout variant's default",
-    ),
-    (
-        "web/src/features/chat/ComposerPanel.vue",
-        "variant?: \"main\" | \"panel\"",
-        "a layout variant's type",
-    ),
-    (
-        "web/src/chat-ui/WebChatTimeline.vue",
-        ":data-variant=\"variant ?? 'main'\"",
-        "a layout variant's default",
-    ),
-    (
-        "web/src/chat-ui/WebChatTimeline.vue",
-        "variant?: \"main\" | \"panel\"",
-        "a layout variant's type",
-    ),
-    (
-        "web/src/i18n",
-        "\"lines.main\": \"main\"",
-        "the root line's label",
     ),
 ];
 

@@ -11,7 +11,7 @@
     "dev": "vite",
     "build": "tsc -p tsconfig.react.json && vite build",
     "test": "node --test \"tests/*.mjs\" \"**/*.test.mjs\" && vitest run",
-    "lint": "oxlint --config oxlint.config.json src",
+    "lint:branch-id": "oxlint --config oxlint.config.json src",
     "typecheck": "tsc -p tsconfig.react.json",
     "preview": "vite preview"
   },
