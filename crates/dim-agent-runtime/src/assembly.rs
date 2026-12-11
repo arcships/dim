@@ -100,7 +100,6 @@ impl ExternalProgress {
 
 pub struct StartupProgress {
     ctx: Ctx,
-    started: tokio::time::Instant,
     timeout: Duration,
     active: Arc<Mutex<HashMap<OpeningAdvanced, tokio::time::Instant>>>,
     report: Arc<Mutex<Option<ProgressReport>>>,
@@ -114,7 +113,6 @@ impl StartupProgress {
         let changes = active.clone();
         let report = Arc::new(Mutex::new(None));
         let reports = report.clone();
-        let started = tokio::time::Instant::now();
         let listener = ctx.on_sync::<FiberStatusChanged>(move |event, _| {
             if event.to == FiberState::Active {
                 let inserted = {
@@ -135,7 +133,6 @@ impl StartupProgress {
         })?;
         let mut progress = Self {
             ctx: ctx.clone(),
-            started,
             timeout,
             active,
             report,
@@ -171,7 +168,8 @@ impl StartupProgress {
         roots: impl Fn() -> Vec<PluginId>,
     ) -> Option<F::Output> {
         tokio::pin!(future);
-        let mut deadline = self.started + self.timeout;
+        let started = tokio::time::Instant::now();
+        let mut deadline = started + self.timeout;
         loop {
             tokio::select! {
                 biased;
@@ -199,7 +197,7 @@ impl StartupProgress {
                     .chain(by_instance)
                     .copied()
                     .max()
-                    .unwrap_or(self.started)
+                    .unwrap_or(started)
             };
             let last = (*self.external.lock().unwrap()).map_or(last, |external| last.max(external));
             deadline = last + self.timeout;

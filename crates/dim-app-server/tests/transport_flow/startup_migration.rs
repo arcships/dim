@@ -52,6 +52,14 @@ fn decode_compact_id(uuid_id: i64, bytes: &[u8]) -> String {
 }
 
 async fn make_v61_store(path: &std::path::Path, events: u64) {
+    make_v61_store_with_delta(path, events, |sequence| format!("delta {sequence}")).await
+}
+
+async fn make_v61_store_with_delta(
+    path: &std::path::Path,
+    events: u64,
+    delta: impl Fn(u64) -> String,
+) {
     let db = SqliteStorage::open(path.to_path_buf()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
     store
@@ -59,7 +67,7 @@ async fn make_v61_store(path: &std::path::Path, events: u64) {
         .await
         .unwrap();
     let batch: Vec<_> = (1..=events)
-        .map(|sequence| text(sequence, &format!("delta {sequence}")))
+        .map(|sequence| text(sequence, &delta(sequence)))
         .collect();
     append(
         &store,
@@ -328,32 +336,6 @@ async fn a_migrating_store_with_progress_outlives_a_small_startup_timeout() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_migration_beyond_its_budget_still_fails_with_a_timeout() {
-    let directory = tempfile::tempdir().unwrap();
-    let database = directory.path().join("dimcode.sqlite");
-    make_v61_store(&database, 8000).await;
-
-    let error = match try_launch_with(
-        Arc::new(MockTools),
-        ServerConfig {
-            database_path: Some(database),
-            startup_timeout: Duration::from_millis(200),
-            ..Default::default()
-        },
-        |_| {},
-    )
-    .await
-    {
-        Ok(_server) => panic!("a migration with no timely progress must time out"),
-        Err(error) => error,
-    };
-    assert!(
-        error.to_string().contains("initialization timed out"),
-        "the failure must stay a startup timeout: {error}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_store_that_needs_no_migration_starts_within_the_same_budget() {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("dimcode.sqlite");
@@ -370,6 +352,132 @@ async fn a_store_that_needs_no_migration_starts_within_the_same_budget() {
         .await
         .expect("the daemon did not finish starting in time")
         .unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+use dim_agent_runtime::ExternalProgress;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static AFTER_COPY_ENTERED: AtomicBool = AtomicBool::new(false);
+
+fn stalls_after_copy(stage: &str) -> dim_agent_runtime::Result<()> {
+    if stage == "after_copy" {
+        AFTER_COPY_ENTERED.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(4));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stalled_migration_stops_renewing_the_startup_watchdog() {
+    AFTER_COPY_ENTERED.store(false, Ordering::Relaxed);
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    make_v61_store(&database, 2000).await;
+
+    let external = ExternalProgress::testing();
+    let probe = external.clone();
+    let path = database.clone();
+    let migration = std::thread::spawn(move || {
+        dim_app_server::storage::migrate_store_prepare_with_fault(
+            path,
+            Some(stalls_after_copy),
+            Some(external),
+        )
+    });
+
+    let entered = std::time::Instant::now();
+    while !AFTER_COPY_ENTERED.load(Ordering::Relaxed) {
+        assert!(
+            entered.elapsed() < Duration::from_secs(30),
+            "the migration must reach the copy boundary"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(1200));
+    let settled = probe.last();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert_eq!(
+        probe.last(),
+        settled,
+        "a migration stalled inside a phase must stop reporting progress"
+    );
+    let _ = migration.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_progressing_migration_reports_until_it_finishes() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    make_v61_store(&database, 6000).await;
+
+    let external = ExternalProgress::testing();
+    let probe = external.clone();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let sampler = std::thread::spawn(move || {
+        let mut samples: Vec<Option<tokio::time::Instant>> = Vec::new();
+        while stop_rx.try_recv().is_err() {
+            samples.push(probe.last());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        samples
+    });
+
+    let path = database.clone();
+    let path_for_assert = database.clone();
+    dim_app_server::storage::migrate_store_prepare_with_fault(path, None, Some(external)).unwrap();
+    let finished = tokio::time::Instant::now();
+    stop_tx.send(()).unwrap();
+    let samples = sampler.join().unwrap();
+
+    assert!(
+        samples.iter().flatten().count() > 1,
+        "a progressing migration must keep reporting to the startup watchdog"
+    );
+    let mut worst_gap = Duration::ZERO;
+    let mut last: Option<tokio::time::Instant> = None;
+    for sample in samples.iter().flatten() {
+        if let Some(before) = last {
+            worst_gap = worst_gap.max(sample.duration_since(before));
+        }
+        last = Some(*sample);
+    }
+    assert!(
+        worst_gap < Duration::from_millis(1500),
+        "no migration phase may stay silent past the watchdog window; worst gap {worst_gap:?}"
+    );
+    let final_report = last.expect("the migration reported progress");
+    assert!(
+        finished.duration_since(final_report) < Duration::from_millis(1500),
+        "the last migration phases must still renew the watchdog; finished {finished:?} last report {final_report:?}"
+    );
+    drop(path_for_assert);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeout() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    make_v61_store_with_delta(&database, 30, |_| "x".repeat(4 * 1024 * 1024)).await;
+
+    let server = tokio::spawn(launch_with(
+        Arc::new(MockTools),
+        ServerConfig {
+            database_path: Some(database),
+            startup_timeout: Duration::from_secs(1),
+            ..Default::default()
+        },
+        |_| {},
+    ));
+    let (server, _agent) = tokio::time::timeout(Duration::from_secs(120), server)
+        .await
+        .expect("the daemon did not finish starting in time")
+        .unwrap();
+    assert!(
+        server.unix_path.as_ref().is_some_and(|path| path.exists()),
+        "the daemon must bind its socket after a migration dominated by its verify and copy phases"
+    );
     server.shutdown();
     server.join().await.unwrap();
 }

@@ -1457,7 +1457,7 @@ async fn v62_offline_migration_fault_recovery_checkpoint_hit_and_backup_restore(
         fail_after_copy as fn(&str) -> dim_agent_runtime::Result<()>,
         fail_before_swap,
     ] {
-        assert!(migrate_store_prepare_with_fault(database.0.clone(), Some(fault)).is_err());
+        assert!(migrate_store_prepare_with_fault(database.0.clone(), Some(fault), None).is_err());
         assert_eq!(
             std::fs::read(&database.0).unwrap(),
             v61_bytes,
@@ -1762,7 +1762,7 @@ async fn v62_cutover_crash_recovery_preserves_committed_wal_across_rename_and_si
     ] {
         let target = clone_source(label);
         assert!(
-            migrate_store_prepare_with_fault(target.clone(), Some(fault)).is_err(),
+            migrate_store_prepare_with_fault(target.clone(), Some(fault), None).is_err(),
             "{label}: fault must abort mid-cutover"
         );
         let commit_marker = PathBuf::from(format!("{}.migrate-commit", target.display()));

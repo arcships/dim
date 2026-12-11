@@ -130,3 +130,23 @@ async fn reports_around_the_deadline_renew_without_a_race() {
     );
     root.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn the_startup_budget_starts_when_the_wait_begins() {
+    let root = Ctx::root().unwrap();
+    let mut progress = StartupProgress::new(&root, Duration::from_millis(500)).unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let done = progress
+        .wait(
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            },
+            Vec::new,
+        )
+        .await;
+    assert!(
+        done.is_some(),
+        "time spent before the wait begins must not consume the startup budget"
+    );
+    root.shutdown().await.unwrap();
+}

@@ -22,45 +22,74 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::Duration,
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(400);
+const PROGRESS_REPORT_OPS: i32 = 10_000;
+const COPY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) struct MigrationProgress(Option<ExternalProgress>);
+
+impl MigrationProgress {
+    pub(crate) fn new(progress: Option<ExternalProgress>) -> Self {
+        Self(progress)
+    }
+
+    pub(crate) fn report(&self) {
+        if let Some(external) = &self.0 {
+            external.report();
+        }
+    }
+
+    pub(crate) fn watch(&self, connection: &mut Connection) -> Result<()> {
+        if let Some(external) = self.0.clone() {
+            connection
+                .progress_handler(
+                    PROGRESS_REPORT_OPS,
+                    Some(move || {
+                        external.report();
+                        false
+                    }),
+                )
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unwatch(&self, connection: &mut Connection) -> Result<()> {
+        if self.0.is_some() {
+            connection
+                .progress_handler(0, None::<fn() -> bool>)
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+}
 
 pub(super) struct MigrationHeartbeat {
     stop: Arc<AtomicBool>,
     stage: Arc<Mutex<UpgradeStage>>,
-    advanced: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl MigrationHeartbeat {
-    fn start(path: &Path, from: u32, external: Option<ExternalProgress>) -> Self {
+    fn start(path: &Path, from: u32) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stage = Arc::new(Mutex::new(UpgradeStage::Images));
-        let advanced = Arc::new(AtomicU64::new(0));
         let path = path.to_path_buf();
         let thread = {
             let stop = stop.clone();
             let stage = stage.clone();
-            let advanced = advanced.clone();
             std::thread::spawn(move || {
                 let mut counter = 0u64;
-                let mut reported = 0u64;
                 while !stop.load(Ordering::Relaxed) {
                     counter += 1;
                     let current = *stage.lock().unwrap_or_else(|error| error.into_inner());
                     write_startup_progress(&path, from, FORMAT, counter, current);
-                    let now = advanced.load(Ordering::Relaxed);
-                    if now != reported {
-                        if let Some(external) = &external {
-                            external.report();
-                        }
-                        reported = now;
-                    }
                     std::thread::sleep(HEARTBEAT_INTERVAL);
                 }
             })
@@ -68,18 +97,12 @@ impl MigrationHeartbeat {
         Self {
             stop,
             stage,
-            advanced,
             thread: Some(thread),
         }
     }
 
-    fn advance(&self) {
-        self.advanced.fetch_add(1, Ordering::Relaxed);
-    }
-
     fn enter(&self, stage: UpgradeStage) {
         *self.stage.lock().unwrap_or_else(|error| error.into_inner()) = stage;
-        self.advance();
     }
 }
 
@@ -157,7 +180,7 @@ fn remove_sidecars(path: &Path) -> Result<()> {
     sync_parent_dir(path)
 }
 
-fn file_sha256(path: &Path) -> Result<String> {
+fn file_sha256(path: &Path, progress: &MigrationProgress) -> Result<String> {
     let mut file = File::open(path).map_err(error)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -166,6 +189,7 @@ fn file_sha256(path: &Path) -> Result<String> {
         if count == 0 {
             break;
         }
+        progress.report();
         hasher.update(&buffer[..count]);
     }
     Ok(format!("{:x}", hasher.finalize()))
@@ -227,12 +251,13 @@ fn resolve_database_path(path: PathBuf) -> Result<PathBuf> {
     Ok(parent.canonicalize().map_err(error)?.join(file_name))
 }
 
-fn verify_installed_database(path: &Path) -> Result<()> {
-    let check = Connection::open_with_flags(
+fn verify_installed_database(path: &Path, progress: &MigrationProgress) -> Result<()> {
+    let mut check = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(error)?;
+    progress.watch(&mut check)?;
     check.busy_timeout(Duration::from_secs(5)).map_err(error)?;
     functions(&check)?;
     check.execute_batch("BEGIN").map_err(error)?;
@@ -256,6 +281,7 @@ fn finish_cutover(
     path: &Path,
     cutover: &PendingCutover,
     fault: Option<fn(&str) -> Result<()>>,
+    progress: &MigrationProgress,
 ) -> Result<MigratedStore> {
     let staging_v61 = sibling_with_suffix(path, ".migrate-v61");
     let staging_v62 = sibling_with_suffix(path, ".migrate-staging");
@@ -268,7 +294,7 @@ fn finish_cutover(
     }
 
     if staging_v62.is_file() {
-        let staging_digest = file_sha256(&staging_v62)?;
+        let staging_digest = file_sha256(&staging_v62, progress)?;
         if staging_digest != cutover.staging_sha256 {
             return Err(error(format!(
                 "staged v{} database at {} does not match cutover journal; source backup is preserved at {}",
@@ -299,7 +325,7 @@ fn finish_cutover(
             let _ = std::fs::remove_file(&old_path);
         }
     } else if path.is_file() {
-        let installed_digest = file_sha256(path)?;
+        let installed_digest = file_sha256(path, progress)?;
         if installed_digest != cutover.staging_sha256 {
             return Err(error(format!(
                 "interrupted migration at {} cannot verify installed database; source backup is preserved at {}",
@@ -321,7 +347,7 @@ fn finish_cutover(
     }
 
     remove_sidecars(path)?;
-    verify_installed_database(path)?;
+    verify_installed_database(path, progress)?;
     remove_sqlite_files(&staging_v61);
     let _ = std::fs::remove_file(&old_path);
     let _ = std::fs::remove_file(startup_note_path(path));
@@ -331,6 +357,7 @@ fn finish_cutover(
         return Err(error(failure));
     }
     sync_parent_dir(path)?;
+    progress.report();
 
     Ok(MigratedStore {
         from: cutover.from,
@@ -341,11 +368,20 @@ fn finish_cutover(
     })
 }
 
-fn copy_and_sync(source: &Path, destination: &Path) -> Result<()> {
-    std::fs::copy(source, destination).map_err(error)?;
-    File::open(destination)
-        .map_err(error)?
-        .sync_all()
+fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress) -> Result<()> {
+    let mut input = File::open(source).map_err(error)?;
+    let mut output = File::create(destination).map_err(error)?;
+    let mut buffer = vec![0u8; COPY_CHUNK_BYTES];
+    loop {
+        let count = input.read(&mut buffer).map_err(error)?;
+        if count == 0 {
+            break;
+        }
+        output.write_all(&buffer[..count]).map_err(error)?;
+        progress.report();
+    }
+    output.sync_all().map_err(error)?;
+    std::fs::set_permissions(destination, input.metadata().map_err(error)?.permissions())
         .map_err(error)?;
     Ok(())
 }
@@ -394,12 +430,7 @@ impl Drop for StagingCleanup {
     }
 }
 
-fn copy_table_verbatim(
-    src: &Connection,
-    dest: &Connection,
-    table: &str,
-    advanced: &AtomicU64,
-) -> Result<u64> {
+fn copy_table_verbatim(src: &Connection, dest: &Connection, table: &str) -> Result<u64> {
     let mut select = src
         .prepare(&format!("SELECT * FROM \"{table}\""))
         .map_err(error)?;
@@ -411,7 +442,6 @@ fn copy_table_verbatim(
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
     while let Some(row) = rows.next().map_err(error)? {
-        advanced.fetch_add(1, Ordering::Relaxed);
         let mut values = Vec::with_capacity(columns);
         for index in 0..columns {
             values.push(row.get::<_, SqlValue>(index).map_err(error)?);
@@ -422,7 +452,7 @@ fn copy_table_verbatim(
     Ok(copied)
 }
 
-fn copy_content(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Result<u64> {
+fn copy_content(src: &Connection, dest: &Connection) -> Result<u64> {
     let mut select = src
         .prepare("SELECT session_id, hash, kind, body FROM timeline_content")
         .map_err(error)?;
@@ -434,7 +464,6 @@ fn copy_content(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Re
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
     while let Some(row) = rows.next().map_err(error)? {
-        advanced.fetch_add(1, Ordering::Relaxed);
         let session: String = row.get(0).map_err(error)?;
         let hash_hex: String = row.get(1).map_err(error)?;
         let kind: String = row.get(2).map_err(error)?;
@@ -448,7 +477,7 @@ fn copy_content(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Re
     Ok(copied)
 }
 
-fn copy_arrays(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Result<u64> {
+fn copy_arrays(src: &Connection, dest: &Connection) -> Result<u64> {
     let mut select = src
         .prepare(
             "SELECT session_id, array_id, element_index, content_ref, array_length \
@@ -464,7 +493,6 @@ fn copy_arrays(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Res
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
     while let Some(row) = rows.next().map_err(error)? {
-        advanced.fetch_add(1, Ordering::Relaxed);
         let session: String = row.get(0).map_err(error)?;
         let array_hex: String = row.get(1).map_err(error)?;
         let element_index: i64 = row.get(2).map_err(error)?;
@@ -486,7 +514,7 @@ fn copy_arrays(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Res
     Ok(copied)
 }
 
-fn copy_events(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Result<u64> {
+fn copy_events(src: &Connection, dest: &Connection) -> Result<u64> {
     let mut select = src
         .prepare(
             "SELECT session_id, branch_id, sequence, last_sequence, kind, body, event_id, context_render, context_state \
@@ -496,7 +524,6 @@ fn copy_events(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Res
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
     while let Some(row) = rows.next().map_err(error)? {
-        advanced.fetch_add(1, Ordering::Relaxed);
         let session: String = row.get(0).map_err(error)?;
         let branch: String = row.get(1).map_err(error)?;
         let sequence = read_sequence(row, 2).map_err(error)?;
@@ -533,7 +560,7 @@ fn copy_events(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Res
     Ok(copied)
 }
 
-fn copy_snapshots(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> Result<u64> {
+fn copy_snapshots(src: &Connection, dest: &Connection) -> Result<u64> {
     let mut select = src
         .prepare(
             "SELECT session_id, branch_id, sequence, interpreter, event_id, state \
@@ -549,7 +576,6 @@ fn copy_snapshots(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> 
     let mut rows = select.query([]).map_err(error)?;
     let mut copied = 0u64;
     while let Some(row) = rows.next().map_err(error)? {
-        advanced.fetch_add(1, Ordering::Relaxed);
         let session: String = row.get(0).map_err(error)?;
         let branch: String = row.get(1).map_err(error)?;
         let sequence = read_sequence(row, 2).map_err(error)?;
@@ -573,12 +599,7 @@ fn copy_snapshots(src: &Connection, dest: &Connection, advanced: &AtomicU64) -> 
     Ok(copied)
 }
 
-fn copy_or_rebuild_output_ids(
-    src: &Connection,
-    dest: &Connection,
-    from: u32,
-    advanced: &AtomicU64,
-) -> Result<()> {
+fn copy_or_rebuild_output_ids(src: &Connection, dest: &Connection, from: u32) -> Result<()> {
     if from >= 40 {
         let mut select = src
             .prepare(
@@ -594,7 +615,6 @@ fn copy_or_rebuild_output_ids(
             .map_err(error)?;
         let mut rows = select.query([]).map_err(error)?;
         while let Some(row) = rows.next().map_err(error)? {
-            advanced.fetch_add(1, Ordering::Relaxed);
             let session: String = row.get(0).map_err(error)?;
             let event_id: String = row.get(1).map_err(error)?;
             let branch: String = row.get(2).map_err(error)?;
@@ -622,7 +642,6 @@ fn copy_or_rebuild_output_ids(
             .map_err(error)?;
         let mut rows = select.query([]).map_err(error)?;
         while let Some(row) = rows.next().map_err(error)? {
-            advanced.fetch_add(1, Ordering::Relaxed);
             let session: String = row.get(0).map_err(error)?;
             let branch: String = row.get(1).map_err(error)?;
             let physical = read_sequence(row, 2).map_err(error)?;
@@ -653,6 +672,7 @@ pub fn migrate_store(path: PathBuf) -> Result<MigratedStore> {
 pub fn migrate_store_prepare_with_fault(
     path: PathBuf,
     fault: Option<fn(&str) -> Result<()>>,
+    progress: Option<ExternalProgress>,
 ) -> Result<()> {
     let path = resolve_database_path(path)?;
     let _lease = match try_lock_database(&path)? {
@@ -664,7 +684,7 @@ pub fn migrate_store_prepare_with_fault(
             )));
         }
     };
-    prepare_store(&path, OfflineMigration::Allow, fault, None)
+    prepare_store(&path, OfflineMigration::Allow, fault, progress)
 }
 
 fn migrate_store_locked(
@@ -834,9 +854,10 @@ fn migrate_store_inner(
 ) -> Result<MigratedStore> {
     let path = path.to_path_buf();
     super::binding::needs_binding(&path, session_store_id)?;
+    let progress = MigrationProgress::new(progress);
 
     if let Some(pending) = read_pending_cutover(&path)? {
-        return finish_cutover(&path, &pending, fault);
+        return finish_cutover(&path, &pending, fault, &progress);
     }
     if !path.is_file() {
         return Err(error(format!("No dimcode database at {}", path.display())));
@@ -844,11 +865,12 @@ fn migrate_store_inner(
 
     let before_bytes = store_bytes(&path);
     let (from, source_fk_violations) = {
-        let source = Connection::open_with_flags(
+        let mut source = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(error)?;
+        progress.watch(&mut source)?;
         source.busy_timeout(Duration::from_secs(5)).map_err(error)?;
         functions(&source)?;
         source.execute_batch("BEGIN").map_err(error)?;
@@ -882,7 +904,8 @@ fn migrate_store_inner(
     };
 
     if from >= FORMAT_BEFORE_CONTENT_COMPRESSION {
-        let upgraded = Connection::open(&path).map_err(error)?;
+        let mut upgraded = Connection::open(&path).map_err(error)?;
+        progress.watch(&mut upgraded)?;
         functions(&upgraded)?;
         upgraded
             .busy_timeout(Duration::from_secs(5))
@@ -920,16 +943,16 @@ fn migrate_store_inner(
     };
 
     require_migration_space(&path, from, before_bytes)?;
-    let heartbeat = MigrationHeartbeat::start(&path, from, progress);
-    let advanced = heartbeat.advanced.as_ref();
+    let heartbeat = MigrationHeartbeat::start(&path, from);
 
     let v61_source_path = if from < LEGACY_V61_FORMAT {
-        copy_and_sync(&path, &staging_v61)?;
+        copy_and_sync(&path, &staging_v61, &progress)?;
         let source_wal = wal_path(&path);
         if source_wal.is_file() {
-            copy_and_sync(&source_wal, &wal_path(&staging_v61))?;
+            copy_and_sync(&source_wal, &wal_path(&staging_v61), &progress)?;
         }
-        let staged = Connection::open(&staging_v61).map_err(error)?;
+        let mut staged = Connection::open(&staging_v61).map_err(error)?;
+        progress.watch(&mut staged)?;
         functions(&staged)?;
         staged.busy_timeout(Duration::from_secs(5)).map_err(error)?;
         staged
@@ -946,7 +969,8 @@ fn migrate_store_inner(
         path.as_path()
     };
 
-    let dest = Connection::open(&staging_v62).map_err(error)?;
+    let mut dest = Connection::open(&staging_v62).map_err(error)?;
+    progress.watch(&mut dest)?;
     functions(&dest)?;
     dest.busy_timeout(Duration::from_secs(5)).map_err(error)?;
     dest.pragma_update(None, "journal_mode", "OFF")
@@ -980,11 +1004,12 @@ fn migrate_store_inner(
         .map_err(error)?;
 
     let (events_copied, content_copied, arrays_copied, snapshots_copied) = {
-        let src = Connection::open_with_flags(
+        let mut src = Connection::open_with_flags(
             v61_source_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(error)?;
+        progress.watch(&mut src)?;
         src.busy_timeout(Duration::from_secs(5)).map_err(error)?;
         functions(&src)?;
         src.execute_batch("BEGIN").map_err(error)?;
@@ -992,14 +1017,14 @@ fn migrate_store_inner(
         dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
         for (name, sql) in &all_schema {
             if sql.starts_with("CREATE TABLE ") && !TRANSFORMED_TABLES.contains(name) {
-                copy_table_verbatim(&src, &dest, name, advanced)?;
+                copy_table_verbatim(&src, &dest, name)?;
             }
         }
-        let content_copied = copy_content(&src, &dest, advanced)?;
-        let arrays_copied = copy_arrays(&src, &dest, advanced)?;
-        let events_copied = copy_events(&src, &dest, advanced)?;
-        let snapshots_copied = copy_snapshots(&src, &dest, advanced)?;
-        copy_or_rebuild_output_ids(&src, &dest, from, advanced)?;
+        let content_copied = copy_content(&src, &dest)?;
+        let arrays_copied = copy_arrays(&src, &dest)?;
+        let events_copied = copy_events(&src, &dest)?;
+        let snapshots_copied = copy_snapshots(&src, &dest)?;
+        copy_or_rebuild_output_ids(&src, &dest, from)?;
         dest.execute_batch("COMMIT").map_err(error)?;
 
         let _ = src.execute_batch("COMMIT");
@@ -1117,17 +1142,17 @@ fn migrate_store_inner(
     let _ = std::fs::remove_file(wal_path(&staging_v62));
     let _ = std::fs::remove_file(shm_path(&staging_v62));
 
-    let staging_sha256 = file_sha256(&staging_v62)?;
+    let staging_sha256 = file_sha256(&staging_v62, &progress)?;
 
     if let Some(fault) = fault {
         fault("before_swap")?;
     }
 
     let backup_path = choose_backup_path(&path, from);
-    copy_and_sync(&path, &backup_path)?;
+    copy_and_sync(&path, &backup_path, &progress)?;
     let source_wal = wal_path(&path);
     if source_wal.is_file() {
-        copy_and_sync(&source_wal, &wal_path(&backup_path))?;
+        copy_and_sync(&source_wal, &wal_path(&backup_path), &progress)?;
     }
     sync_parent_dir(&backup_path)?;
 
@@ -1144,7 +1169,7 @@ fn migrate_store_inner(
         fault("after_commit_marker")?;
     }
 
-    finish_cutover(&path, &pending, fault)
+    finish_cutover(&path, &pending, fault, &progress)
 }
 
 #[cfg(test)]
@@ -1166,7 +1191,7 @@ fn the_migration_heartbeat_reports_progress_until_the_migration_finishes() {
         })
     };
 
-    let heartbeat = MigrationHeartbeat::start(&path, 61, None);
+    let heartbeat = MigrationHeartbeat::start(&path, 61);
     std::thread::sleep(HEARTBEAT_INTERVAL);
     heartbeat.enter(UpgradeStage::Index);
 
@@ -1204,34 +1229,63 @@ fn the_migration_heartbeat_reports_progress_until_the_migration_finishes() {
 }
 
 #[test]
-fn the_migration_heartbeat_reports_external_progress_only_while_the_migration_advances() {
-    let directory = std::env::temp_dir().join(format!("dim-heartbeat-{}", uuid::Uuid::new_v4()));
+fn a_watched_connection_reports_progress_while_sqlite_works() {
+    let directory = std::env::temp_dir().join(format!("dim-progress-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join("dimcode.sqlite");
     let external = ExternalProgress::testing();
-    let heartbeat = MigrationHeartbeat::start(&path, 61, Some(external.clone()));
-
-    std::thread::sleep(HEARTBEAT_INTERVAL * 2);
+    let progress = MigrationProgress::new(Some(external.clone()));
+    let mut connection = Connection::open_in_memory().unwrap();
+    progress.watch(&mut connection).unwrap();
     assert_eq!(
         external.last(),
         None,
-        "the watchdog must not hear from a migration that is not advancing"
+        "a connection that has not run anything must not report progress"
     );
 
-    heartbeat.advance();
-    std::thread::sleep(HEARTBEAT_INTERVAL * 2);
+    connection
+        .execute_batch(
+            "WITH RECURSIVE count(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM count WHERE x < 200000)              SELECT count(*) FROM count;",
+        )
+        .unwrap();
     assert!(
         external.last().is_some(),
-        "advancing the migration must renew the watchdog"
+        "a long running statement must renew the watchdog through the progress handler"
     );
 
-    drop(heartbeat);
-    let last = external.last();
-    std::thread::sleep(HEARTBEAT_INTERVAL * 2);
+    progress.unwatch(&mut connection).unwrap();
+    let settled = external.last();
+    connection.execute_batch("SELECT 1").unwrap();
     assert_eq!(
         external.last(),
-        last,
-        "a finished migration must stop renewing the watchdog"
+        settled,
+        "an unwatched connection must stop reporting progress"
+    );
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+#[test]
+fn copy_and_sync_reports_progress_and_preserves_the_copy() {
+    let directory = std::env::temp_dir().join(format!("dim-copy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("source.bin");
+    let contents: Vec<u8> = (0..9 * 1024 * 1024u32)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    std::fs::write(&source, &contents).unwrap();
+    let external = ExternalProgress::testing();
+    let progress = MigrationProgress::new(Some(external.clone()));
+
+    let destination = directory.join("destination.bin");
+    copy_and_sync(&source, &destination, &progress).unwrap();
+
+    assert!(
+        external.last().is_some(),
+        "copying a multi chunk file must renew the watchdog"
+    );
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        contents,
+        "the copy must be byte identical"
     );
     std::fs::remove_dir_all(&directory).unwrap();
 }

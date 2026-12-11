@@ -1697,7 +1697,7 @@ impl SqliteStorage {
         };
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
         if let Err(failure) =
-            super::migrate::prepare_store(&path, offline_migration, None, startup_progress)
+            super::migrate::prepare_store(&path, offline_migration, None, startup_progress.clone())
         {
             return Err(storage(format!(
                 "native store at {} could not be migrated to v{FORMAT}: {failure}",
@@ -1705,6 +1705,8 @@ impl SqliteStorage {
             )));
         }
         let mut connection = Connection::open(&path).map_err(storage)?;
+        let opening_progress = super::migrate::MigrationProgress::new(startup_progress);
+        opening_progress.watch(&mut connection)?;
         functions(&connection)?;
         connection.busy_handler(Some(busy)).map_err(storage)?;
         connection
@@ -1809,6 +1811,7 @@ impl SqliteStorage {
             .pragma_update(None, "fullfsync", true)
             .map_err(storage)?;
         let _ = std::fs::remove_file(startup_note_path(&path));
+        opening_progress.unwatch(&mut connection)?;
         let readers = Readers::demand();
         Ok(Arc::new(Self {
             defaults: Mutex::default(),
