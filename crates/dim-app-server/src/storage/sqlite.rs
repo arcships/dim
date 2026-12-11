@@ -1656,6 +1656,7 @@ impl SqliteStorage {
             super::OfflineMigration::Allow,
             || Ok(()),
             None,
+            None,
         )
     }
 
@@ -1666,6 +1667,7 @@ impl SqliteStorage {
         offline_migration: super::OfflineMigration,
         admit_target: impl FnOnce() -> Result<()>,
         startup_progress: Option<ExternalProgress>,
+        migration_fault: Option<fn(&str) -> Result<()>>,
     ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
@@ -1696,9 +1698,12 @@ impl SqliteStorage {
             }
         };
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
-        if let Err(failure) =
-            super::migrate::prepare_store(&path, offline_migration, None, startup_progress.clone())
-        {
+        if let Err(failure) = super::migrate::prepare_store(
+            &path,
+            offline_migration,
+            migration_fault,
+            startup_progress.clone(),
+        ) {
             return Err(storage(format!(
                 "native store at {} could not be migrated to v{FORMAT}: {failure}",
                 path.display()
@@ -2749,6 +2754,22 @@ fn storage_failure(error: AgentError) -> BridgeError {
     rutis_bridge::exports::failure("StorageError", code, error.to_string(), None)
 }
 
+const SHUTDOWN_OBSERVE_INTERVAL: Duration = Duration::from_millis(50);
+
+async fn shutdown_observed(ctx: &Ctx) {
+    let cancelled = ctx.cancelled();
+    tokio::pin!(cancelled);
+    loop {
+        if ctx.is_shutting_down() {
+            return;
+        }
+        tokio::select! {
+            () = &mut cancelled => return,
+            () = tokio::time::sleep(SHUTDOWN_OBSERVE_INTERVAL) => {}
+        }
+    }
+}
+
 pub struct SqliteStoragePlugin {
     path: PathBuf,
     session_postgres_store: Option<Arc<super::PostgresStorage>>,
@@ -2756,6 +2777,7 @@ pub struct SqliteStoragePlugin {
     offline_migration: super::OfflineMigration,
     assembly: Option<Arc<AssemblyProgress>>,
     startup_progress: Option<ExternalProgress>,
+    migration_fault: Option<fn(&str) -> Result<()>>,
 }
 impl SqliteStoragePlugin {
     pub fn new(path: PathBuf) -> Self {
@@ -2766,7 +2788,16 @@ impl SqliteStoragePlugin {
             offline_migration: super::OfflineMigration::Allow,
             assembly: None,
             startup_progress: None,
+            migration_fault: None,
         }
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_testing_migration_fault(
+        mut self,
+        migration_fault: Option<fn(&str) -> Result<()>>,
+    ) -> Self {
+        self.migration_fault = migration_fault;
+        self
     }
     pub(crate) fn with_offline_migration(
         mut self,
@@ -2806,22 +2837,39 @@ impl Plugin for SqliteStoragePlugin {
         let session_postgres_store = self.session_postgres_store.clone();
         let offline_migration = self.offline_migration;
         let startup_progress = self.startup_progress.clone();
-        let storage = tokio::task::spawn_blocking(move || {
+        let migration_fault = self.migration_fault;
+        let runtime = tokio::runtime::Handle::current();
+        let (opened, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
             let pg = session_postgres_store.as_deref();
-            SqliteStorage::open_admitting(
+            let result = SqliteStorage::open_admitting(
                 path,
                 output_root,
                 pg.map(super::PostgresStorage::store_id),
                 offline_migration,
                 || match pg {
-                    Some(pg) => tokio::runtime::Handle::current().block_on(pg.admit()),
+                    Some(pg) => runtime.block_on(pg.admit()),
                     None => Ok(()),
                 },
                 startup_progress,
-            )
-        })
-        .await
-        .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))??;
+                migration_fault,
+            );
+            let _ = opened.send(result);
+        });
+        let storage = tokio::select! {
+            opened = rx => opened
+                .map_err(|_| {
+                    rutis::Error::from(ErrorKind::PluginFailed(
+                        "the store open ended without reporting a result".into(),
+                    ))
+                })?
+                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?,
+            () = shutdown_observed(ctx) => {
+                return Err(rutis::Error::from(ErrorKind::PluginFailed(
+                    "the store open was abandoned because the host is shutting down".into(),
+                )));
+            }
+        };
         if let Some(assembly) = &self.assembly {
             assembly.store_opened();
         }

@@ -360,50 +360,127 @@ use dim_agent_runtime::ExternalProgress;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static AFTER_COPY_ENTERED: AtomicBool = AtomicBool::new(false);
+static AFTER_COPY_RELEASED: AtomicBool = AtomicBool::new(false);
 
 fn stalls_after_copy(stage: &str) -> dim_agent_runtime::Result<()> {
     if stage == "after_copy" {
         AFTER_COPY_ENTERED.store(true, Ordering::Relaxed);
-        std::thread::sleep(Duration::from_secs(4));
+        while !AFTER_COPY_RELEASED.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_stalled_migration_stops_renewing_the_startup_watchdog() {
+async fn a_stalled_startup_migration_times_out_and_recovers() {
     AFTER_COPY_ENTERED.store(false, Ordering::Relaxed);
+    AFTER_COPY_RELEASED.store(false, Ordering::Relaxed);
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("dimcode.sqlite");
     make_v61_store(&database, 2000).await;
 
-    let external = ExternalProgress::testing();
-    let probe = external.clone();
-    let path = database.clone();
-    let migration = std::thread::spawn(move || {
-        dim_app_server::storage::migrate_store_prepare_with_fault(
-            path,
-            Some(stalls_after_copy),
-            Some(external),
-        )
-    });
-
+    let baseline_events: i64 = Connection::open(&database)
+        .unwrap()
+        .query_row("SELECT count(*) FROM timeline_events", [], |row| row.get(0))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let config = ServerConfig {
+        database_path: Some(database.clone()),
+        startup_timeout: Duration::from_millis(800),
+        testing_migration_fault: Some(stalls_after_copy),
+        ..Default::default()
+    };
+    let attempt = tokio::spawn(try_launch_with(Arc::new(MockTools), config, |_| {}));
     let entered = std::time::Instant::now();
     while !AFTER_COPY_ENTERED.load(Ordering::Relaxed) {
         assert!(
             entered.elapsed() < Duration::from_secs(30),
             "the migration must reach the copy boundary"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    std::thread::sleep(Duration::from_millis(1200));
-    let settled = probe.last();
-    std::thread::sleep(Duration::from_millis(1200));
-    assert_eq!(
-        probe.last(),
-        settled,
-        "a migration stalled inside a phase must stop reporting progress"
+    let outcome = tokio::time::timeout(Duration::from_secs(15), attempt)
+        .await
+        .expect("the stalled startup never finished failing")
+        .unwrap();
+    let elapsed = started.elapsed();
+    let failure = match outcome {
+        Ok(server) => {
+            server.shutdown();
+            server.join().await.unwrap();
+            panic!("a stalled startup migration must fail");
+        }
+        Err(failure) => failure,
+    };
+    assert!(
+        failure.to_string().contains("timed out"),
+        "the startup failure must report the timeout: {failure}"
     );
-    let _ = migration.join();
+    assert!(
+        elapsed < Duration::from_secs(12),
+        "the startup must fail fast once the watchdog fires instead of hanging on the migration thread: {elapsed:?}"
+    );
+
+    AFTER_COPY_RELEASED.store(true, Ordering::Relaxed);
+    let migrated = std::time::Instant::now();
+    loop {
+        let format: Option<i64> =
+            Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .ok()
+                .and_then(|connection| {
+                    connection
+                        .query_row("SELECT version FROM agent_store_format", [], |row| {
+                            row.get(0)
+                        })
+                        .ok()
+                });
+        if format == Some(64) {
+            break;
+        }
+        assert!(
+            migrated.elapsed() < Duration::from_secs(20),
+            "the abandoned migration never finished rewriting the store"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let retry_deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let server = loop {
+        match try_launch_with(
+            Arc::new(MockTools),
+            ServerConfig {
+                database_path: Some(database.clone()),
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+        {
+            Ok(server) => break server,
+            Err(failure) => {
+                assert!(
+                    std::time::Instant::now() < retry_deadline,
+                    "the store never recovered after the abandoned migration: {failure}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    };
+    assert!(
+        server.unix_path.as_ref().is_some_and(|path| path.exists()),
+        "the recovered daemon must bind its socket"
+    );
+    let events: i64 =
+        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("SELECT count(*) FROM timeline_events", [], |row| row.get(0))
+            .unwrap();
+    assert_eq!(
+        events, baseline_events,
+        "the recovered store keeps the migrated rows"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -431,13 +508,20 @@ async fn a_progressing_migration_reports_until_it_finishes() {
     stop_tx.send(()).unwrap();
     let samples = sampler.join().unwrap();
 
+    let distinct: Vec<tokio::time::Instant> = samples
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
     assert!(
-        samples.iter().flatten().count() > 1,
-        "a progressing migration must keep reporting to the startup watchdog"
+        distinct.len() > 1,
+        "a progressing migration must keep reporting new progress to the startup watchdog"
     );
     let mut worst_gap = Duration::ZERO;
     let mut last: Option<tokio::time::Instant> = None;
-    for sample in samples.iter().flatten() {
+    for sample in &distinct {
         if let Some(before) = last {
             worst_gap = worst_gap.max(sample.duration_since(before));
         }
@@ -480,4 +564,116 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
     );
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_daemon_exits_within_a_bounded_time_when_startup_times_out() {
+    use std::io::Read;
+    use std::process::Stdio;
+
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let database = home.join("dimcode.sqlite");
+    make_v61_store(&database, 2000).await;
+    let baseline_events: i64 = Connection::open(&database)
+        .unwrap()
+        .query_row("SELECT count(*) FROM timeline_events", [], |row| row.get(0))
+        .unwrap();
+    let socket_dir = directory.path().join("socket");
+    std::fs::create_dir(&socket_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let socket = socket_dir.join("daemon.sock");
+
+    let spawn = |stall: bool| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_dim-app-server"));
+        command
+            .arg("--mock-model")
+            .arg("--home")
+            .arg(&home)
+            .arg("--unix")
+            .arg(&socket)
+            .arg("--no-ws")
+            .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "800")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stall {
+            command.env("DIM_TEST_MIGRATION_STALL_AT", "after_copy");
+        }
+        command.spawn().expect("the daemon binary must spawn")
+    };
+
+    let started = std::time::Instant::now();
+    let daemon = spawn(true);
+    let (status, mut daemon) = tokio::task::spawn_blocking(move || {
+        let mut daemon = daemon;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            if let Some(status) = daemon.try_wait().unwrap() {
+                return (status, daemon);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the daemon never exited after its startup timed out"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    })
+    .await
+    .unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(25),
+        "the daemon must exit in bounded time once startup fails: {elapsed:?}"
+    );
+    assert!(
+        !status.success(),
+        "a startup that timed out must exit with a failure: {status}"
+    );
+    let mut stderr = String::new();
+    daemon
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut stderr)
+        .unwrap();
+    assert!(
+        stderr.contains("timed out"),
+        "the daemon must report the startup timeout: {stderr}"
+    );
+
+    let mut daemon = spawn(false);
+    let recovered = std::time::Instant::now();
+    while !socket.exists() {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            let mut output = String::new();
+            daemon
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut output)
+                .unwrap();
+            panic!("the recovering daemon exited before binding its socket ({status}): {output}");
+        }
+        assert!(
+            recovered.elapsed() < Duration::from_secs(25),
+            "the daemon never recovered the store the timed-out startup abandoned"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let events: i64 =
+        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("SELECT count(*) FROM timeline_events", [], |row| row.get(0))
+            .unwrap();
+    assert_eq!(
+        events, baseline_events,
+        "the recovered migration preserves the store rows"
+    );
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
 }

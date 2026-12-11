@@ -139,6 +139,8 @@ pub struct ServerConfig {
     pub assembly_probe: Option<Arc<AssemblyProbe>>,
     #[cfg(feature = "testing")]
     pub write_failure: Option<std::io::ErrorKind>,
+    #[cfg(feature = "testing")]
+    pub testing_migration_fault: Option<fn(&str) -> dim_agent_runtime::Result<()>>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -180,6 +182,8 @@ impl Default for ServerConfig {
             assembly_probe: None,
             #[cfg(feature = "testing")]
             write_failure: None,
+            #[cfg(feature = "testing")]
+            testing_migration_fault: None,
         }
     }
 }
@@ -927,6 +931,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         let startup_progress = startup_progress.clone();
         let output_root = config.output_root.clone();
         let offline_migration = config.offline_migration;
+        #[cfg(feature = "testing")]
+        let migration_fault = config.testing_migration_fault;
         rows.push(register_part(
             &mut builtins,
             builder.catalog(),
@@ -937,6 +943,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                     None => storage::SqliteStoragePlugin::new(path.clone()),
                 };
                 let plugin = plugin.with_offline_migration(offline_migration);
+                #[cfg(feature = "testing")]
+                let plugin = plugin.with_testing_migration_fault(migration_fault);
                 let plugin = match &session_postgres {
                     Some(pg) => plugin.with_session_postgres_store(pg.clone()),
                     None => plugin,

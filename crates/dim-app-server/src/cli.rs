@@ -157,6 +157,8 @@ pub fn product_session_defaults(defaults: &mut dim_agent_runtime::SessionConfig)
 const MIGRATE_PROMPT_REFERENCES_USAGE: &str =
     "--migrate-prompt-references --database PATH --session ID --branch NAME";
 
+const RUNTIME_SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
 pub fn user_agent_from_environment() -> Result<Option<String>, String> {
     let variable = match std::env::var(dim_agent_aimux::ENVIRONMENT_VARIABLE) {
         Ok(value) => Some(value),
@@ -712,7 +714,9 @@ pub fn run_with(
         }
         result
     };
-    let reason = runtime.block_on(operation)?;
+    let reason = runtime.block_on(operation);
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BUDGET);
+    let reason = reason?;
     if reason == ShutdownReason::Forced {
         std::process::exit(0);
     }

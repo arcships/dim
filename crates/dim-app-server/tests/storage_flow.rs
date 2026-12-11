@@ -26,9 +26,9 @@ use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, AgentError, BranchOptions, Feature, MemoryTimelineStore,
-    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineLifecycle, TimelineQueryScope,
-    TimelineStore, TimelineTrace, TraceStep, testing::MinimalHost,
+    AgentBuilder, AgentConfig, AgentError, BranchOptions, ExternalProgress, Feature,
+    MemoryTimelineStore, SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineLifecycle,
+    TimelineQueryScope, TimelineStore, TimelineTrace, TraceStep, testing::MinimalHost,
 };
 use dim_agent_types::{
     grant::{GrantKind, GrantMode, SessionGrant},
@@ -36,7 +36,8 @@ use dim_agent_types::{
 };
 use dim_app_server::protocol::SessionOrigin;
 use dim_app_server::storage::{
-    NodeLoads, STORE_FORMAT, SqliteStorage, SqliteTimelineStore, vacuum_store,
+    NodeLoads, STORE_FORMAT, SqliteStorage, SqliteTimelineStore, migrate_store_prepare_with_fault,
+    vacuum_store,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use rutis::host::{CtxHost, FiberState};
@@ -11112,6 +11113,100 @@ async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
         SqliteStorage::open(newer.0.clone()).is_err(),
         "a store a newer daemon wrote is refused"
     );
+}
+
+#[tokio::test]
+async fn a_large_format_57_migration_reports_progress_until_it_finishes() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(57);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (57)", [])
+        .unwrap();
+    insert_documented_records(&connection, BUSINESS_TABLES);
+    write_documented_context_switches(&connection);
+    let session: String = connection
+        .query_row("SELECT session_id FROM agent_sessions LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    for index in 0..32u32 {
+        connection
+            .execute(
+                "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, 'delta', ?3)",
+                params![
+                    session,
+                    format!("{:064x}", 0xffff_0000 + index),
+                    "x".repeat(4 * 1024 * 1024)
+                ],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let external = ExternalProgress::testing();
+    let probe = external.clone();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let sampler = std::thread::spawn(move || {
+        let mut samples: Vec<Option<tokio::time::Instant>> = Vec::new();
+        while stop_rx.try_recv().is_err() {
+            samples.push(probe.last());
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        samples
+    });
+    migrate_store_prepare_with_fault(database.0.clone(), None, Some(external)).unwrap();
+    let finished = tokio::time::Instant::now();
+    stop_tx.send(()).unwrap();
+    let samples = sampler.join().unwrap();
+
+    let distinct: Vec<tokio::time::Instant> = samples
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert!(
+        distinct.len() > 1,
+        "a migrating format-57 store must keep reporting new progress"
+    );
+    let mut worst_gap = std::time::Duration::ZERO;
+    let mut last: Option<tokio::time::Instant> = None;
+    for sample in &distinct {
+        if let Some(before) = last {
+            worst_gap = worst_gap.max(sample.duration_since(before));
+        }
+        last = Some(*sample);
+    }
+    assert!(
+        worst_gap < std::time::Duration::from_millis(1500),
+        "no v57 migration phase may stay silent past the watchdog window; worst gap {worst_gap:?}"
+    );
+    let final_report = last.expect("the migration reported progress");
+    assert!(
+        finished.duration_since(final_report) < std::time::Duration::from_millis(1500),
+        "the v57 migration tail must still renew the watchdog; finished {finished:?} last report {final_report:?}"
+    );
+
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    let contents: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_content WHERE length(body) = 4194304",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(contents, 32, "the v57 content rows survive the migration");
+    drop(connection);
 }
 
 #[tokio::test]
