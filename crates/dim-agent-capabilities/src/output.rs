@@ -533,12 +533,20 @@ impl Output {
 }
 
 impl crate::model_provider::RetryObserver for Output {
-    fn authorized(&mut self) -> HostFuture<'_, ()> {
+    fn authorization(&mut self, allowed: bool) -> HostFuture<'_, ()> {
         Box::pin(async move {
             if let Some(input_id) = self.unconsumed_input.take() {
+                let decision = if allowed {
+                    EventKind::InputConsumed(InputConsumedData { input_id })
+                } else {
+                    EventKind::InputDeleted(InputDeletedData {
+                        input_id,
+                        reason: Some(InputDeletionReason::ExecutionAuthorizationDenied),
+                    })
+                };
                 let event = self
                     .timeline
-                    .append(EventKind::InputConsumed(InputConsumedData { input_id }).into())
+                    .append(decision.into())
                     .map_err(|error| HostError::failed(error.to_string()))?;
                 self.timeline
                     .published(event.sequence)

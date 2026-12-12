@@ -178,6 +178,8 @@ async fn check_compressed_legacy_timeline(version: u32) {
         SqliteStorage::open_read_only(database.0.clone()).unwrap().1,
         version
     );
+    let backup = Database::new();
+    std::fs::copy(&database.0, &backup.0).unwrap();
     let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
     assert_eq!(migrated.from, version);
     assert_eq!(migrated.to, STORE_FORMAT);
@@ -186,4 +188,13 @@ async fn check_compressed_legacy_timeline(version: u32) {
         .await
         .unwrap();
     assert!(String::from_utf8(exported).unwrap().contains(&body));
+    assert_eq!(
+        SqliteStorage::open_read_only(backup.0.clone()).unwrap().1,
+        version
+    );
+    let mut restored = Vec::new();
+    dim_app_server::storage::export_timeline(backup.0.clone(), "compressed", &mut restored)
+        .await
+        .unwrap();
+    assert!(String::from_utf8(restored).unwrap().contains(&body));
 }

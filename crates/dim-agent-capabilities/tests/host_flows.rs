@@ -1607,20 +1607,26 @@ impl RecoverModelConnection for RecoveryProbe {
         &'a self,
         request: &'a ModelRequest,
         _: CancellationToken,
-    ) -> Option<HostFuture<'a, ()>> {
+    ) -> Option<HostFuture<'a, bool>> {
         let authorization = request
             .metadata
             .as_ref()?
             .execution_authorization
             .as_deref()?;
         Some(Box::pin(async move {
-            if authorization == "declined-at-attempt" && !request.messages.is_empty() {
-                return Err(HostError::classified(
-                    HostErrorKind::InvalidRequest,
-                    "fixture denied execution",
-                ));
+            assert!(
+                !request.messages.is_empty(),
+                "authorization runs on the actual request"
+            );
+            match authorization {
+                "after-refresh" => Ok(self.recovered.load(Ordering::SeqCst) == 0),
+                "cancelled" => Err(HostError::Cancelled("interrupted".into())),
+                "unavailable" => Err(HostError::classified(
+                    HostErrorKind::Transport,
+                    "unavailable",
+                )),
+                _ => Ok(authorization != "declined-at-attempt"),
             }
-            Ok(())
         }))
     }
 
@@ -1704,6 +1710,14 @@ impl ModelDriver for RecoveryProbe {
             );
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
             if self.mode == 35 {
+                if request
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.execution_authorization.as_deref())
+                    == Some("after-refresh")
+                {
+                    return Err(self.failure(401, None));
+                }
                 assert!(
                     !serde_json::to_string(&request.messages)
                         .unwrap()
@@ -2023,40 +2037,68 @@ async fn an_input_denied_at_execution_keeps_its_original_receipt_and_stays_out_o
             .unwrap();
         session.idle("main").await.unwrap();
         assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
-        let input = InputMessageData {
-            submission_id: Some("guarded-receipt".to_owned()),
-            execution: Some(InputExecution {
-                configuration,
-                authorization_id: "declined-at-attempt".to_owned(),
-            }),
-            ..InputMessageData::text("guarded private input", Some(InputMode::Queue))
-        };
-        session.input(input.clone(), "main").await.unwrap();
-        loop {
-            let events = chain_events(&session, "main", ..).await.unwrap();
-            if events.iter().any(|event| matches!(&event.kind, EventKind::InputDeleted(data) if data.reason.is_some())) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        session.idle("main").await.unwrap();
-        session.input(input, "main").await.unwrap();
+        for (authorization, reason) in [
+            ("declined-at-attempt", Some(InputDeletionReason::ExecutionAuthorizationDenied)),
+            ("unavailable", Some(InputDeletionReason::ExecutionAuthorizationUnavailable)),
+            ("cancelled", None),
+        ] {
+            let input = InputMessageData {
+                submission_id: Some(authorization.to_owned()),
+                execution: Some(InputExecution {
+                    configuration: configuration.clone(),
+                    authorization_id: authorization.to_owned(),
+                }),
+                ..InputMessageData::text("guarded private input", Some(InputMode::Queue))
+            };
+            session.input(input.clone(), "main").await.unwrap();
+            session.idle("main").await.unwrap();
+            session.input(input, "main").await.unwrap();
 
-        let events = chain_events(&session, "main", ..).await.unwrap();
-        let written: Vec<_> = events.iter().filter(|event| matches!(&event.kind,
-            EventKind::InputMessage(data) if data.submission_id.as_deref() == Some("guarded-receipt")
-        )).collect();
-        assert_eq!(written.len(), 1, "the same submission retains its originally written receipt");
-        let id = &written[0].id;
-        assert!(events.iter().any(|event| matches!(&event.kind, EventKind::InputDeleted(data) if &data.input_id == id && data.reason.is_some())));
-        assert!(!events.iter().any(|event| matches!(&event.kind, EventKind::InputConsumed(data) if &data.input_id == id)));
-        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            let written: Vec<_> = events.iter().filter(|event| matches!(&event.kind,
+                EventKind::InputMessage(data)
+                    if data.submission_id.as_deref() == Some(authorization)
+            )).collect();
+            assert_eq!(written.len(), 1, "the same submission retains its originally written receipt");
+            let id = &written[0].id;
+            let decisions: Vec<_> = events.iter().filter_map(|event| match &event.kind {
+                EventKind::InputDeleted(data) if &data.input_id == id => Some(data.reason),
+                _ => None,
+            }).collect();
+            assert_eq!(decisions, [reason], "{authorization}");
+            assert!(!events.iter().any(|event| matches!(&event.kind, EventKind::InputConsumed(data) if &data.input_id == id)));
+            assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        }
         session
             .submit("continue without denied input".into(), InputMode::Queue, "main")
             .await
             .unwrap();
         session.idle("main").await.unwrap();
         assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+        let input = InputMessageData {
+            submission_id: Some("after-refresh".into()),
+            execution: Some(InputExecution {
+                configuration,
+                authorization_id: "after-refresh".into(),
+            }),
+            ..InputMessageData::text("only the first credential is authorized", Some(InputMode::Queue))
+        };
+        session.input(input.clone(), "main").await.unwrap();
+        session.idle("main").await.unwrap();
+        session.input(input, "main").await.unwrap();
+        session.idle("main").await.unwrap();
+        assert_eq!(probe.recovered.load(Ordering::SeqCst), 1);
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 3, "refresh requires a new authorization");
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let accepted = events.iter().find(|event| matches!(&event.kind,
+            EventKind::InputMessage(data) if data.submission_id.as_deref() == Some("after-refresh")
+        )).unwrap();
+        assert_eq!(events.iter().filter(|event| matches!(&event.kind,
+            EventKind::InputConsumed(data) if data.input_id == accepted.id
+        )).count(), 1);
+        assert!(!events.iter().any(|event| matches!(&event.kind,
+            EventKind::InputDeleted(data) if data.input_id == accepted.id
+        )));
         agent.close().await.unwrap();
     })
     .await

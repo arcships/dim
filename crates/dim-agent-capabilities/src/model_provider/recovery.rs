@@ -16,7 +16,7 @@ const SPENT_FAILURE_CHAIN: &str = "the failure chain's retry budget is spent";
 pub trait RetryObserver {
     fn waiting(&mut self, _retry: Option<RetryWaiting<'_>>) {}
     fn retrying(&mut self) {}
-    fn authorized(&mut self) -> HostFuture<'_, ()> {
+    fn authorization(&mut self, _allowed: bool) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -76,7 +76,7 @@ pub async fn invoke<S: Send + RetryObserver, T>(
             check_cancel(cancel)?;
             let attempt = cancel.child_token();
             if restricted {
-                recovery
+                let allowed = recovery
                     .as_ref()
                     .and_then(|credential| credential.authorize_attempt(&request, attempt.clone()))
                     .ok_or_else(|| {
@@ -87,7 +87,14 @@ pub async fn invoke<S: Send + RetryObserver, T>(
                     })?
                     .await?;
                 check_cancel(&attempt)?;
-                state.authorized().await?;
+                state.authorization(allowed).await?;
+                if !allowed {
+                    return Err(HostError::classified(
+                        HostErrorKind::InvalidRequest,
+                        "Execution authorization denied",
+                    ));
+                }
+                check_cancel(&attempt)?;
             }
             recovery_state.attempts += 1;
             let mut replay_safe = true;

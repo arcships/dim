@@ -1,17 +1,15 @@
-mod execution;
-pub use execution::read_configuration;
 mod pending;
 mod recovery;
 pub(crate) use recovery::settle_stored_line;
 
 use crate::{
-    host::{CancelledFn, HostError, ProviderConnectionResolver, SessionFiles, cancelled_on},
+    host::{CancelledFn, HostError, SessionFiles, cancelled_on},
     methods::{Interruption, MethodCall, MethodDecl, RpcError, SessionMethods, params, reply},
     timeline_tree::TimelineTree,
 };
 use dim_agent_runtime::{
-    AgentError, BranchLifecycle, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result,
-    SessionScope, StateCell, Timeline,
+    AgentError, Dispatcher, InputSnapshot, LineCall, Names, Registrations, Result, SessionScope,
+    StateCell, Timeline,
 };
 use dim_agent_types::*;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, Key, TypeKey};
@@ -21,14 +19,12 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
 enum Decision {
     Apply(InputAppliedData),
     Delete(String, Option<InputMessageData>),
-    Authorize(String, InputExecution, CancellationToken),
-    RejectExecution(String, InputDeletionReason),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -115,7 +111,6 @@ struct QueueState {
     queued: usize,
     turn: TurnSlot,
     ending: bool,
-    authorizing: Option<(String, CancellationToken)>,
 }
 impl QueueState {
     fn step(&mut self, event: &AgentEvent) -> Vec<Decision> {
@@ -134,29 +129,18 @@ impl QueueState {
                 decisions
             }
             EventKind::TurnStart(data) => {
-                self.cancel_authorization();
                 self.turn = TurnSlot::Open(data.turn_id.clone());
                 Vec::new()
             }
             EventKind::BranchEnd(_) => {
                 self.ending = true;
-                self.cancel_authorization();
                 self.settle()
             }
-            EventKind::StopInterrupt(data) => {
+            EventKind::StopInterrupt(_) => {
                 if matches!(self.turn, TurnSlot::Starting) {
                     self.turn = TurnSlot::Idle;
                 }
-                let Some((id, cancel)) = self.authorizing.take() else {
-                    return self.settle();
-                };
-                cancel.cancel();
-                let mut decisions = self.withdraw(&id, None);
-                if data.scope == InterruptScope::Turn {
-                    decisions.extend(self.release_next());
-                }
-                decisions.extend(self.settle());
-                decisions
+                self.settle()
             }
             EventKind::TurnEnd(data) => {
                 let mut decisions = self.end_turn(&data.turn_id);
@@ -212,8 +196,18 @@ impl QueueState {
         if self.ending {
             return Vec::new();
         }
+        let held_queue = self.entries.iter().any(|entry| {
+            matches!(
+                entry.kind,
+                EntryKind::Input {
+                    mode: InputMode::Queue,
+                    released: false,
+                    ..
+                }
+            ) && entry.id != id
+        });
         match mode {
-            InputMode::Queue => self.release_next(),
+            InputMode::Queue if !self.turn.is_idle() || held_queue => Vec::new(),
             _ => self.release(id),
         }
     }
@@ -237,18 +231,6 @@ impl QueueState {
             }
             !ended
         });
-        decisions.extend(self.release_next());
-        decisions
-    }
-    fn cancel_authorization(&mut self) {
-        if let Some((_, cancel)) = self.authorizing.take() {
-            cancel.cancel();
-        }
-    }
-    fn release_next(&mut self) -> Vec<Decision> {
-        if !self.turn.is_idle() || self.authorizing.is_some() {
-            return Vec::new();
-        }
         if let Some(next) = self.entries.iter().find(|entry| {
             matches!(
                 entry.kind,
@@ -260,9 +242,9 @@ impl QueueState {
             )
         }) {
             let next = next.id.clone();
-            return self.release(&next);
+            decisions.extend(self.release(&next));
         }
-        Vec::new()
+        decisions
     }
     fn withdraw(&mut self, id: &str, steer: Option<InputMessageData>) -> Vec<Decision> {
         if self.ending && steer.is_some() {
@@ -274,19 +256,7 @@ impl QueueState {
             Some(index) => {
                 let entry = self.entries.remove(index);
                 self.queued -= usize::from(matches!(entry.kind, EntryKind::Input { .. }));
-                let authorizing = self
-                    .authorizing
-                    .as_ref()
-                    .is_some_and(|(pending, _)| pending == id);
-                let replacement = steer.is_some();
-                let mut decisions = vec![Decision::Delete(id.to_owned(), steer)];
-                if authorizing {
-                    self.cancel_authorization();
-                    if !replacement {
-                        decisions.extend(self.release_next());
-                    }
-                }
-                decisions
+                vec![Decision::Delete(id.to_owned(), steer)]
             }
             None => Vec::new(),
         }
@@ -303,18 +273,6 @@ impl QueueState {
         else {
             return Vec::new();
         };
-        if let Some(policy) = execution {
-            if self.ending {
-                return Vec::new();
-            }
-            let cancel = CancellationToken::new();
-            self.authorizing = Some((entry.id.clone(), cancel.clone()));
-            return vec![Decision::Authorize(
-                entry.id.clone(),
-                policy.clone(),
-                cancel,
-            )];
-        }
         *released = true;
         let mode = *mode;
         if self.turn.is_idle() && mode != InputMode::Append {
@@ -323,7 +281,7 @@ impl QueueState {
         vec![Decision::Apply(InputAppliedData {
             input_id: entry.id.clone(),
             mode: Some(mode),
-            execution: None,
+            execution: execution.clone(),
         })]
     }
     fn held_queue_suffix(&self, id: &str) -> Result<Option<Vec<(String, u64)>>> {
@@ -387,9 +345,6 @@ pub struct InputQueue {
     answered: tokio::sync::Notify,
     update_gate: tokio::sync::Mutex<()>,
     lifecycle: CancellationToken,
-    branch: Arc<BranchLifecycle>,
-    tasks: TaskTracker,
-    resolver: Option<Arc<ProviderConnectionResolver>>,
     checks: Arc<SubmitChecks>,
 }
 
@@ -431,7 +386,7 @@ impl InputQueue {
             }
         }
     }
-    async fn on_event(self: &Arc<Self>, event: Arc<AgentEvent>) -> Result<()> {
+    async fn on_event(&self, event: Arc<AgentEvent>) -> Result<()> {
         if matches!(event.kind, EventKind::InputApplied(_)) {
             self.publish_ready(&mut self.pending_snapshot.lock().unwrap());
             return Ok(());
@@ -798,8 +753,6 @@ pub struct InputQueuePlugin {
     queue: Key<InputQueue>,
     timeline: Key<Timeline>,
     dispatcher: Key<Dispatcher>,
-    branch: Key<BranchLifecycle>,
-    resolver: Key<ProviderConnectionResolver>,
     checks: Key<SubmitChecks>,
 }
 impl InputQueuePlugin {
@@ -809,8 +762,6 @@ impl InputQueuePlugin {
             queue: names.key()?,
             timeline: names.key()?,
             dispatcher: names.key()?,
-            branch: names.key()?,
-            resolver: names.key()?,
             checks: names.key()?,
         })
     }
@@ -823,7 +774,6 @@ impl DynPlugin for InputQueuePlugin {
         vec![
             self.timeline.erase(),
             self.dispatcher.erase(),
-            self.branch.erase(),
             self.checks.erase(),
         ]
     }
@@ -843,17 +793,7 @@ impl DynPlugin for InputQueuePlugin {
                 answered: tokio::sync::Notify::new(),
                 update_gate: tokio::sync::Mutex::new(()),
                 lifecycle: ctx.cancellation_token(),
-                branch: ctx.require_at(&self.branch)?,
-                tasks: TaskTracker::new(),
-                resolver: ctx.get_at(&self.resolver),
             });
-            let closing = queue.clone();
-            ctx.effect(move || async move {
-                closing.lifecycle.cancel();
-                closing.tasks.close();
-                closing.tasks.wait().await;
-                Ok(())
-            })?;
             let owner = queue.clone();
             let read = queue.clone();
             let context = ctx.clone();
