@@ -1603,6 +1603,27 @@ impl ResolveModelConnection for RecoveryProbe {
     }
 }
 impl RecoverModelConnection for RecoveryProbe {
+    fn authorize_attempt<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        _: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        let authorization = request
+            .metadata
+            .as_ref()?
+            .execution_authorization
+            .as_deref()?;
+        Some(Box::pin(async move {
+            if authorization == "declined-at-attempt" && !request.messages.is_empty() {
+                return Err(HostError::classified(
+                    HostErrorKind::InvalidRequest,
+                    "fixture denied execution",
+                ));
+            }
+            Ok(())
+        }))
+    }
+
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
         if self.mode == 20 {
             return CredentialRejection::Recoverable;
@@ -1682,6 +1703,15 @@ impl ModelDriver for RecoveryProbe {
                 "retry inherited failed attempt cancellation"
             );
             let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.mode == 35 {
+                assert!(
+                    !serde_json::to_string(&request.messages)
+                        .unwrap()
+                        .contains("guarded private input"),
+                    "a denied input reached the model"
+                );
+                return EchoModel.invoke(request, connection, cancel).await;
+            }
             if call == 1
                 && let Some(resume) = &self.resume
             {
@@ -1958,6 +1988,79 @@ async fn model_failure(session: &dim_agent_runtime::Session) -> ModelFailure {
             _ => None,
         })
         .expect("a failed model output with facts")
+}
+
+#[tokio::test]
+async fn an_input_denied_at_execution_keeps_its_original_receipt_and_stays_out_of_history() {
+    tokio::time::timeout(FLOW_GUARD, async {
+        let (agent, session, probe) = recovery_agent(35, None).await;
+        let configuration = PromptReference {
+            timeline: "main".to_owned(),
+            revision: "guarded-flow-configuration".to_owned(),
+        };
+        let line = session.line("main").unwrap();
+        let event = line.timeline().append(EventKind::ContextConfigured(ContextConfiguredData {
+            timeline: configuration.timeline.clone(),
+            revision: configuration.revision.clone(),
+            previous: None,
+            prompt: None,
+            settings: Box::new(ModelConfiguration {
+                provider_id: "mock".into(),
+                model_id: "echo".into(),
+                capability_snapshot: None,
+                tools: Some(vec![]),
+                tool_sources: vec![],
+                config: None,
+                metadata: None,
+            }),
+            system: None,
+            system_source: None,
+        }).into()).unwrap();
+        line.timeline().published(event.sequence).await.unwrap();
+        session
+            .submit("ordinary baseline".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        let input = InputMessageData {
+            submission_id: Some("guarded-receipt".to_owned()),
+            execution: Some(InputExecution {
+                configuration,
+                authorization_id: "declined-at-attempt".to_owned(),
+            }),
+            ..InputMessageData::text("guarded private input", Some(InputMode::Queue))
+        };
+        session.input(input.clone(), "main").await.unwrap();
+        loop {
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            if events.iter().any(|event| matches!(&event.kind, EventKind::InputDeleted(data) if data.reason.is_some())) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        session.idle("main").await.unwrap();
+        session.input(input, "main").await.unwrap();
+
+        let events = chain_events(&session, "main", ..).await.unwrap();
+        let written: Vec<_> = events.iter().filter(|event| matches!(&event.kind,
+            EventKind::InputMessage(data) if data.submission_id.as_deref() == Some("guarded-receipt")
+        )).collect();
+        assert_eq!(written.len(), 1, "the same submission retains its originally written receipt");
+        let id = &written[0].id;
+        assert!(events.iter().any(|event| matches!(&event.kind, EventKind::InputDeleted(data) if &data.input_id == id && data.reason.is_some())));
+        assert!(!events.iter().any(|event| matches!(&event.kind, EventKind::InputConsumed(data) if &data.input_id == id)));
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+        session
+            .submit("continue without denied input".into(), InputMode::Queue, "main")
+            .await
+            .unwrap();
+        session.idle("main").await.unwrap();
+        assert_eq!(probe.calls.load(Ordering::SeqCst), 2);
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("guarded input flow did not settle");
 }
 
 #[tokio::test(start_paused = true)]

@@ -375,6 +375,7 @@ async fn wait_timeline_traces_match_the_notification_contract() {
                         } else {
                             EventKind::InputDeleted(InputDeletedData {
                                 input_id: input_id(latest),
+                                reason: None,
                             })
                         };
                         timeline.append(kind.into()).unwrap();
@@ -421,6 +422,7 @@ async fn wait_timeline_traces_match_the_notification_contract() {
                                 EventKind::InputApplied(InputAppliedData {
                                     input_id: input_id(position),
                                     mode: None,
+                                    execution: None,
                                 })
                                 .into(),
                             )
@@ -492,6 +494,7 @@ async fn wait_timeline_traces_match_the_notification_contract() {
                 EventKind::InputApplied(InputAppliedData {
                     input_id: input_id(0),
                     mode: None,
+                    execution: None,
                 })
                 .into(),
             )

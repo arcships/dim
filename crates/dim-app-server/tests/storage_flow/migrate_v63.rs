@@ -118,3 +118,72 @@ async fn daemon_migrate_upgrades_a_v62_store_in_place() {
     assert_eq!(again.to, STORE_FORMAT);
     assert!(again.backup.is_none());
 }
+
+#[tokio::test]
+async fn compressed_legacy_timelines_export_before_and_after_upgrade() {
+    check_compressed_legacy_timeline(63).await;
+    check_compressed_legacy_timeline(64).await;
+}
+
+async fn check_compressed_legacy_timeline(version: u32) {
+    let database = Database::new();
+    let db = SqliteStorage::open(database.0.clone()).unwrap();
+    let store = SqliteTimelineStore::new(db.clone());
+    store
+        .create_session("compressed", &SessionConfig::default())
+        .await
+        .unwrap();
+    let body = format!("v{version} compressed content ").repeat(400);
+    let request = request(vec![Message::text(Role::User, body.clone())], true);
+    append(
+        &store,
+        key("compressed", "main"),
+        vec![prepare(1, request.clone()), call(2, request)],
+    )
+    .await
+    .unwrap();
+    store.close().await.unwrap();
+    db.close().await.unwrap();
+    {
+        let connection = Connection::open(&database.0).unwrap();
+        assert!(
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM timeline_content WHERE encoding != 0)",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap(),
+            "the old database must contain a compressed row"
+        );
+        if version == 63 {
+            connection
+                .execute_batch("DROP INDEX timeline_member_nodes_by_session")
+                .unwrap();
+        }
+        connection
+            .execute_batch(&format!(
+                "DROP TABLE agent_store_format;
+                 CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {version}));
+                 INSERT INTO agent_store_format VALUES ({version});"
+            ))
+            .unwrap();
+    }
+    let mut exported = Vec::new();
+    dim_app_server::storage::export_timeline(database.0.clone(), "compressed", &mut exported)
+        .await
+        .unwrap();
+    assert!(String::from_utf8(exported).unwrap().contains(&body));
+    assert_eq!(
+        SqliteStorage::open_read_only(database.0.clone()).unwrap().1,
+        version
+    );
+    let migrated = dim_app_server::storage::migrate_store(database.0.clone()).unwrap();
+    assert_eq!(migrated.from, version);
+    assert_eq!(migrated.to, STORE_FORMAT);
+    let mut exported = Vec::new();
+    dim_app_server::storage::export_timeline(database.0.clone(), "compressed", &mut exported)
+        .await
+        .unwrap();
+    assert!(String::from_utf8(exported).unwrap().contains(&body));
+}

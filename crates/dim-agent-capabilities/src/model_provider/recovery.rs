@@ -16,6 +16,9 @@ const SPENT_FAILURE_CHAIN: &str = "the failure chain's retry budget is spent";
 pub trait RetryObserver {
     fn waiting(&mut self, _retry: Option<RetryWaiting<'_>>) {}
     fn retrying(&mut self) {}
+    fn authorized(&mut self) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 pub struct RetryWaiting<'a> {
@@ -61,14 +64,32 @@ pub async fn invoke<S: Send + RetryObserver, T>(
     }
     let mut retry_forbidden = false;
     let mut request = request.clone();
+    let restricted = request
+        .metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.execution_authorization.is_some());
     let result = if recovery_state.attempts >= MAX_ATTEMPTS || recovery_state.waited >= WAIT_BUDGET
     {
         Err(HostError::failed(SPENT_FAILURE_CHAIN))
     } else {
         loop {
             check_cancel(cancel)?;
-            recovery_state.attempts += 1;
             let attempt = cancel.child_token();
+            if restricted {
+                recovery
+                    .as_ref()
+                    .and_then(|credential| credential.authorize_attempt(&request, attempt.clone()))
+                    .ok_or_else(|| {
+                        HostError::classified(
+                            HostErrorKind::InvalidRequest,
+                            "The selected model does not support execution authorization",
+                        )
+                    })?
+                    .await?;
+                check_cancel(&attempt)?;
+                state.authorized().await?;
+            }
+            recovery_state.attempts += 1;
             let mut replay_safe = true;
             let result = match host
                 .0

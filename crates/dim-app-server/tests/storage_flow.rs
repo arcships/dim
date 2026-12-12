@@ -909,7 +909,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(["CREATE INDEX session_worktrees_origins ON session_worktrees(session_id, repository, root) WHERE source_cwd IS NOT NULL"].iter().filter(|_| version >= 55))
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
         .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
-        .chain(V64_ADDITIONS.iter().filter(|_| version >= STORE_FORMAT))
+        .chain(V64_ADDITIONS.iter().filter(|_| version >= 64))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .filter(|sql| {
@@ -2610,6 +2610,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
     write(EventKind::InputApplied(InputAppliedData {
         input_id: driving.id.clone(),
         mode: Some(InputMode::Queue),
+        execution: None,
     }));
     let checked = |text: &str| {
         let mut data = input(text, InputMode::Steer);
@@ -2676,6 +2677,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
                     EventDraft::new(EventKind::InputMessage(candidate)).with_id("original-input"),
                     EventKind::InputDeleted(InputDeletedData {
                         input_id: old.id.clone(),
+                        reason: None,
                     })
                     .into(),
                 ])
@@ -2713,6 +2715,7 @@ async fn conditional_steer_recovers_checked_candidates_once_and_preserves_old_in
         .unwrap();
     write(EventKind::InputDeleted(InputDeletedData {
         input_id: legacy.id.clone(),
+        reason: None,
     }));
     for id in [&driving.id, &legacy.id, "unknown"] {
         write(EventKind::InputWithdraw(withdraw(

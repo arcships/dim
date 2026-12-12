@@ -254,6 +254,7 @@ pub fn facts_at(session: &ImportedSession, now: u64) -> Result<Vec<Fact>, Import
                     EventKind::InputApplied(InputAppliedData {
                         input_id: id.clone(),
                         mode: Some(InputMode::Append),
+                        execution: None,
                     }),
                     at,
                     tags.clone(),

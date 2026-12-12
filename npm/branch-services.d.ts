@@ -679,6 +679,16 @@ export type InputBlock = { type: "raw"; text: string; key?: string | null; retir
 
 export type InputMode = "queue" | "steer" | "append"
 
+export type PromptReference = {
+  timeline: string
+  revision: string
+}
+
+export type InputExecution = {
+  configuration: PromptReference
+  authorization_id: string
+}
+
 export type InputHandover = {
   turn_id: string
   request_id: string
@@ -689,6 +699,7 @@ export type InputMessageData = {
   user?: UserInput | null
   blocks?: InputBlock[]
   mode?: InputMode | null
+  execution?: InputExecution | null
   web_search?: boolean
   handover?: InputHandover | null
 }
@@ -1075,6 +1086,8 @@ export type RequestMetadata = {
   traceId?: string | null
   turnId?: string | null
   startup?: ModelStartup | null
+  executionAuthorization?: string | null
+  executionInputId?: string | null
   agentId?: string | null
 } & import('./plugin.js').BridgeJsonObject
 

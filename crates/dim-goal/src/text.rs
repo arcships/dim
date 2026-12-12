@@ -99,6 +99,7 @@ pub fn input(blocks: Vec<Block>, mode: InputMode) -> InputMessageData {
         user: None,
         blocks: blocks.into_iter().map(|block| block.raw()).collect(),
         mode: Some(mode),
+        execution: None,
         web_search: None,
         handover: None,
     }

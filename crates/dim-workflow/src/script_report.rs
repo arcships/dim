@@ -148,6 +148,7 @@ pub async fn deliver(shared: &Shared, run_id: &str) -> Delivery {
     let input = InputMessageData {
         submission_id: Some(submission_id),
         mode: Some(InputMode::Steer),
+        execution: None,
         blocks: vec![InputBlock::Raw {
             text,
             key: None,

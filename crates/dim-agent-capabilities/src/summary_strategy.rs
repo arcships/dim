@@ -567,6 +567,11 @@ fn summary_request(
         .as_ref()
         .map(|metadata| RequestMetadata {
             startup: metadata.startup.clone(),
+            session_id: metadata
+                .execution_authorization
+                .as_ref()
+                .and(metadata.session_id.clone()),
+            execution_authorization: metadata.execution_authorization.clone(),
             extensions: {
                 let mut extensions = metadata.extensions.clone();
                 extensions.remove("requestId");

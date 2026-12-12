@@ -199,6 +199,7 @@ impl Flow {
         tree.append(
             EventKind::InputMessage(InputMessageData {
                 submission_id: Some(format!("goal-record-{}", uuid::Uuid::new_v4())),
+                execution: None,
                 user: None,
                 blocks: vec![InputBlock::Raw {
                     text: text.into(),

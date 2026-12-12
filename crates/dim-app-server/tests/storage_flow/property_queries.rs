@@ -361,6 +361,7 @@ async fn indexed_input_controls_do_not_compare_every_selected_identity_against_e
                 EventKind::InputApplied(InputAppliedData {
                     input_id: id.clone(),
                     mode: Some(InputMode::Append),
+                    execution: None,
                 }),
             ));
             ids.push(json!(id));
@@ -2295,6 +2296,7 @@ async fn indexed_text_hits_and_misses_do_not_scan_the_growing_history() {
                 size + 1,
                 EventKind::InputDeleted(InputDeletedData {
                     input_id: format!("event-{size}"),
+                    reason: None,
                 }),
             )],
         )
@@ -2473,6 +2475,7 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
             2,
             EventKind::InputDeleted(InputDeletedData {
                 input_id: "event-1".into(),
+                reason: None,
             }),
         ),
         record(
@@ -2599,6 +2602,7 @@ async fn input_relation_pages(store: Arc<dyn TimelineStore>) {
         4,
         EventKind::InputDeleted(InputDeletedData {
             input_id: "child-1".into(),
+            reason: None,
         }),
     );
     Arc::make_mut(&mut tail.event).id = "child-4".into();

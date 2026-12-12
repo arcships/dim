@@ -2,11 +2,12 @@ pub mod read;
 
 use crate::{
     context_policy::{CompactionStep, ContextPolicy, configured_request},
-    history::{HistoryRenderer, StreamedFold},
+    history::{HistoryRenderer, StreamedFold, chain_by_id, render_input},
     host::{
         CancelledFn, CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost,
         ToolExecutionContext, observe_cell,
     },
+    input_queue::read_configuration,
     steer::REPLACED_BY_STEER,
     tool_binding::ToolBinding,
 };
@@ -54,6 +55,8 @@ struct Preparation {
     recovery: Option<ContextPrepareData>,
     chain: Option<FailureChain>,
     web_search: bool,
+    execution: Option<InputExecution>,
+    unconsumed_input: Option<String>,
 }
 struct Turn {
     id: String,
@@ -64,6 +67,8 @@ struct Turn {
     failed: Option<String>,
     continued: bool,
     deferred: Option<FailureChain>,
+    execution: Option<InputExecution>,
+    unconsumed_input: Option<String>,
     web_search: bool,
 }
 
@@ -79,6 +84,7 @@ struct Applied {
     id: String,
     sequence: u64,
     mode: InputMode,
+    execution: Option<InputExecution>,
 }
 impl Applied {
     fn new(event: &AgentEvent, data: &InputAppliedData) -> Self {
@@ -86,7 +92,12 @@ impl Applied {
             id: data.input_id.clone(),
             sequence: event.sequence,
             mode: data.mode.unwrap_or_default(),
+            execution: data.execution.clone(),
         }
+    }
+
+    fn fits_turn(&self, authorization: Option<&InputExecution>) -> bool {
+        self.execution.as_ref() == authorization
     }
 }
 struct Command {
@@ -246,7 +257,7 @@ impl AgentLoop {
             self.observable.set(snapshot);
         }
     }
-    fn driven(&self) -> bool {
+    fn driven(&self, authorization: Option<&InputExecution>) -> bool {
         if self.ending.load(Ordering::Acquire) {
             return false;
         }
@@ -256,6 +267,7 @@ impl AgentLoop {
             input.mode != InputMode::Append
                 && input.sequence > interrupted_at
                 && !claimed.contains(&input.id)
+                && input.fits_turn(authorization)
         })
     }
     fn compact_inner(&self) -> Result<u64> {
@@ -292,12 +304,32 @@ impl AgentLoop {
         Ok(Some(interrupt.sequence))
     }
     fn try_start(&self, slot: &mut Option<Turn>) -> Result<()> {
-        if slot.is_some() || self.compaction.lock().unwrap().running() {
+        if self.ending.load(Ordering::Acquire)
+            || slot.is_some()
+            || self.compaction.lock().unwrap().running()
+        {
             return Ok(());
         }
-        if !self.driven() {
+        let selected = {
+            let interrupted_at = self.interrupted_at.load(Ordering::Acquire);
+            let claimed = self.claimed.lock().unwrap();
+            self.pending
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|input| {
+                    input.mode != InputMode::Append
+                        && input.sequence > interrupted_at
+                        && !claimed.contains(&input.id)
+                })
+                .map(|input| {
+                    let id = input.execution.as_ref().map(|_| input.id.clone());
+                    (input.execution.clone(), id)
+                })
+        };
+        let Some((execution, unconsumed_input)) = selected else {
             return Ok(());
-        }
+        };
         let id = uuid::Uuid::new_v4().to_string();
         *slot = Some(Turn {
             id: id.clone(),
@@ -309,6 +341,8 @@ impl AgentLoop {
             continued: false,
             deferred: None,
             web_search: false,
+            execution,
+            unconsumed_input,
         });
         self.timeline
             .append(EventKind::TurnStart(TurnStartData { turn_id: id }).into())?;
@@ -370,6 +404,15 @@ impl AgentLoop {
                 .into(),
             );
         }
+        if let Some(input_id) = turn.unconsumed_input.take() {
+            events.push(
+                EventKind::InputDeleted(InputDeletedData {
+                    input_id,
+                    reason: Some(InputDeletionReason::ExecutionAuthorizationUnavailable),
+                })
+                .into(),
+            );
+        }
         events.push(
             EventKind::TurnEnd(TurnEndData {
                 turn_id: turn.id.clone(),
@@ -398,7 +441,7 @@ impl AgentLoop {
                 },
             );
         }
-        if source.is_none() {
+        if source.is_none() && turn.execution.is_none() {
             let mut compaction = self.compaction.lock().unwrap();
             if compaction.running() {
                 turn.request = None;
@@ -547,22 +590,21 @@ impl AgentLoop {
         source: Option<ContextPrepareData>,
         chain: Option<FailureChain>,
     ) -> Result<()> {
-        let chosen: Vec<String> = match source {
-            Some(_) => Vec::new(),
-            None => {
-                let claimed = self.claimed.lock().unwrap();
-                self.pending
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|input| input.id.clone())
-                    .filter(|id| !claimed.contains(id))
-                    .collect()
+        let mut chosen = Vec::new();
+        if source.is_none() {
+            let claimed = self.claimed.lock().unwrap();
+            let pending = self.pending.lock().unwrap();
+            for input in pending.iter().filter(|input| !claimed.contains(&input.id)) {
+                if !input.fits_turn(turn.execution.as_ref()) {
+                    continue;
+                }
+                chosen.push(input.id.clone());
             }
-        };
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let mut events: Vec<EventDraft> = chosen
             .iter()
+            .filter(|id| turn.unconsumed_input.as_ref() != Some(*id))
             .map(|input_id| {
                 EventKind::InputConsumed(InputConsumedData {
                     input_id: input_id.clone(),
@@ -599,7 +641,7 @@ impl AgentLoop {
             || turn.ending
             || turn.interrupted.is_some()
             || turn.failed.is_some()
-            || !self.driven()
+            || !self.driven(turn.execution.as_ref())
         {
             return;
         }
@@ -717,6 +759,7 @@ impl AgentLoop {
                     "data.input_id".into(),
                     "data.mode".into(),
                     "position.sequence".into(),
+                    "data.execution".into(),
                 ],
             };
             applied.page.as_mut().unwrap().after = None;
@@ -738,8 +781,9 @@ impl AgentLoop {
                         QueryValue::Value {
                             value: serde_json::Value::Number(sequence),
                         },
+                        execution,
                     ],
-                ) = <[_; 3]>::try_from(row.values)
+                ) = <[_; 4]>::try_from(row.values)
                 else {
                     return Err(AgentError::fault(
                         "Loop",
@@ -752,9 +796,20 @@ impl AgentLoop {
                         .map_err(|error| AgentError::fault("Loop", error.to_string()))?,
                     QueryValue::Elements { .. } => unreachable!("an applied input mode is scalar"),
                 };
+                let execution = match execution {
+                    QueryValue::Missing => None,
+                    QueryValue::Value { value } => Some(
+                        serde_json::from_value(value)
+                            .map_err(|error| AgentError::fault("Loop", error.to_string()))?,
+                    ),
+                    QueryValue::Elements { .. } => {
+                        unreachable!("an input's authorization is an object")
+                    }
+                };
                 pending.push(Applied {
                     id,
                     mode,
+                    execution,
                     sequence: sequence
                         .as_u64()
                         .expect("applied sequences are unsigned integers"),
@@ -1028,6 +1083,8 @@ impl AgentLoop {
                     continued: false,
                     deferred: None,
                     web_search: false,
+                    execution: None,
+                    unconsumed_input: None,
                 });
                 query.from = Some(TimelinePosition {
                     branch_id: self.branch.clone(),
@@ -1295,6 +1352,8 @@ impl AgentLoop {
                 recovery,
                 chain,
                 web_search,
+                execution,
+                unconsumed_input,
             } = preparation;
             let previous = owner.projection.lock().unwrap().take();
             let work = AssertUnwindSafe(async {
@@ -1308,6 +1367,9 @@ impl AgentLoop {
                         .map_err(AgentError::InvalidInput)?;
                     source.turn_id = turn_id.clone();
                     source.request_id = request_id.clone();
+                    if let Some(metadata) = &mut Arc::make_mut(&mut source.request).metadata {
+                        metadata.execution_input_id.clone_from(&unconsumed_input);
+                    }
                     return Ok((source, None));
                 }
                 let fold = owner
@@ -1315,13 +1377,45 @@ impl AgentLoop {
                     .rendered_stream_incremental(&owner.timeline, through, 256, previous)
                     .await?;
                 let streamed = fold.context();
-                let (prefix, entries, configuration, prompt) = (
+                let (prefix, entries, prompt) = (
                     crate::context_policy::PolicyContext::from_stream(streamed),
                     &streamed.history,
-                    &streamed.configuration,
                     streamed.prompt.clone(),
                 );
-                let history = prefix.messages(entries);
+                let pinned = match &execution {
+                    Some(authorization) => {
+                        let configuration = read_configuration(
+                            &owner.timeline,
+                            through,
+                            Some(&authorization.configuration),
+                        )
+                        .await?;
+                        Some(configuration.ok_or_else(|| {
+                            AgentError::fault("Loop", "missing authorized model configuration")
+                        })?)
+                    }
+                    None => None,
+                };
+                let configuration = pinned.as_ref().or(streamed.configuration.as_ref());
+                let prompt = pinned.as_ref().map_or(prompt, |data| data.prompt.clone());
+                let mut history = prefix.messages(entries);
+                let guarded_operator = if let Some(id) = &unconsumed_input {
+                    let mut query = chain_by_id(id, through, QuerySelect::Events);
+                    query.scope = TimelineQueryScope::Branch;
+                    let QueryOutput::Events { events } = owner.timeline.query(query).await?.result
+                    else {
+                        unreachable!("input query selects events");
+                    };
+                    let Some(EventKind::InputMessage(input)) =
+                        events.first().map(|row| &row.event.kind)
+                    else {
+                        return Err(AgentError::fault("Loop", "the adopted input is missing"));
+                    };
+                    history.extend(render_input(id, input).map(|entry| entry.message));
+                    Some(history.len() - 1)
+                } else {
+                    None
+                };
                 let mut settings = match &configuration {
                     Some(data) => crate::host::ModelSettings {
                         provider_id: data.settings.provider_id.clone(),
@@ -1385,13 +1479,19 @@ impl AgentLoop {
                     })
                     .unwrap_or(web_search);
                 metadata.web_search = web_search.then_some(true);
+                metadata.execution_authorization = execution.as_ref()
+                    .map(|authorization| authorization.authorization_id.clone());
+                metadata.execution_input_id = unconsumed_input;
                 let current = entries.iter().rposition(|entry| {
                     entry.operator && entry.position.branch_id == owner.branch
                         && entry.position.sequence >= turn_start
                 });
-                let operator = match current {
-                    Some(index) => Some(history.len() - entries.len() + index),
-                    None => streamed.pinned_operator(&owner.timeline, through, &turn_id).await?,
+                let operator = match (guarded_operator, current) {
+                    (Some(index), _) => Some(index),
+                    (None, Some(index)) => Some(history.len() - entries.len() + index),
+                    (None, None) => {
+                        streamed.pinned_operator(&owner.timeline, through, &turn_id).await?
+                    }
                 };
                 metadata.turn_input = Some(TurnInput::from(operator));
                 Ok((ContextPrepareData {
@@ -1399,7 +1499,7 @@ impl AgentLoop {
                     request_id: request_id.clone(),
                     through,
                     request: Arc::new(settings.request(history)),
-                    configuration: configuration.as_ref().map(|data| PromptReference {
+                    configuration: configuration.map(|data| PromptReference {
                         timeline: data.timeline.clone(),
                         revision: data.revision.clone(),
                     }),
@@ -1511,12 +1611,17 @@ impl AgentLoop {
                 return Ok(());
             }
             EventKind::InputConsumed(InputConsumedData { input_id })
-            | EventKind::InputDeleted(InputDeletedData { input_id }) => {
+            | EventKind::InputDeleted(InputDeletedData { input_id, .. }) => {
                 self.pending
                     .lock()
                     .unwrap()
                     .retain(|input| &input.id != input_id);
                 self.claimed.lock().unwrap().remove(input_id);
+                if let Some(turn) = slot.as_mut()
+                    && turn.unconsumed_input.as_ref() == Some(input_id)
+                {
+                    turn.unconsumed_input = None;
+                }
                 return Ok(());
             }
             EventKind::BranchEnd(data) => {
@@ -1774,6 +1879,8 @@ impl AgentLoop {
                     recovery: request.source.clone(),
                     chain: request.chain.clone(),
                     web_search: turn.web_search,
+                    execution: turn.execution.clone(),
+                    unconsumed_input: turn.unconsumed_input.clone(),
                 }));
             }
             EventKind::ToolUseStart(data) if request.stage == Stage::Model => {
@@ -1815,7 +1922,7 @@ impl AgentLoop {
                             && !request.started.is_empty()
                             && !turn.continued
                             && turn.interrupted.is_none()
-                            && !self.driven()
+                            && !self.driven(turn.execution.as_ref())
                         {
                             turn.continued = true;
                             self.binding.release(&request.id);
@@ -1839,7 +1946,7 @@ impl AgentLoop {
                     ModelOutputOutcome::Cancelled { reason } => {
                         if reason != CAPABILITY_RELOADING
                             && turn.interrupted.is_none()
-                            && self.driven()
+                            && self.driven(turn.execution.as_ref())
                         {
                             self.binding.release(&request.id);
                             self.next_model(turn, None, None, event.sequence)?;
@@ -1877,7 +1984,7 @@ impl AgentLoop {
                             )?;
                             publication.assign(&self.timeline, event.sequence);
                             request.call_event_id = Some(event.id.clone());
-                        } else if self.driven() {
+                        } else if self.driven(turn.execution.as_ref()) {
                             self.binding.release(&request.id);
                             self.next_model(turn, None, None, event.sequence)?;
                         } else {

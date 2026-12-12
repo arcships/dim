@@ -1,5 +1,6 @@
 use super::*;
 
+const PRE_INDEX_FORMAT: u32 = 63;
 const MEMBER_NODE_SESSION_INDEX: &str =
     "CREATE INDEX timeline_member_nodes_by_session ON timeline_member_nodes(session_id)";
 const MEMBER_TABLES: [&str; 4] = [
@@ -51,15 +52,13 @@ fn member_node_delete_plan(connection: &Connection) -> Vec<String> {
         .unwrap()
 }
 
-fn as_previous_format(connection: &Connection) {
+fn as_pre_index_format(connection: &Connection) {
     connection
         .execute_batch(&format!(
             "DROP INDEX timeline_member_nodes_by_session;
              DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {}));
-             INSERT INTO agent_store_format VALUES ({});",
-            STORE_FORMAT - 1,
-            STORE_FORMAT - 1
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = {PRE_INDEX_FORMAT}));
+             INSERT INTO agent_store_format VALUES ({PRE_INDEX_FORMAT});"
         ))
         .unwrap();
 }
@@ -70,7 +69,7 @@ fn marker_text(sql: &str, version: u32) -> String {
         &format!("(version = {version})"),
     )
     .replace(
-        &format!("(version = {})", STORE_FORMAT - 1),
+        &format!("(version = {PRE_INDEX_FORMAT})"),
         &format!("(version = {version})"),
     )
 }
@@ -128,7 +127,7 @@ async fn a_new_store_creates_the_member_node_session_index() {
 }
 
 #[tokio::test]
-async fn a_store_one_format_behind_gains_the_member_node_session_index_in_place() {
+async fn a_v63_store_gains_the_member_node_session_index_in_place() {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -144,17 +143,17 @@ async fn a_store_one_format_behind_gains_the_member_node_session_index_in_place(
     let current = schema(&connection);
     let facts = rows(&connection, "timeline_events");
     let members = member_rows(&connection, "kept");
-    as_previous_format(&connection);
+    as_pre_index_format(&connection);
     let previous = schema(&connection);
     let mut expected: Vec<String> = current
         .iter()
         .filter(|sql| sql.as_str() != MEMBER_NODE_SESSION_INDEX)
-        .map(|sql| marker_text(sql, STORE_FORMAT - 1))
+        .map(|sql| marker_text(sql, PRE_INDEX_FORMAT))
         .collect();
     expected.sort();
     assert_eq!(
         previous, expected,
-        "the previous format's store is this one without the index"
+        "the v63 schema lacks the member node session index"
     );
     drop(connection);
 
@@ -228,7 +227,7 @@ async fn deleting_a_session_removes_only_its_member_rows() {
 }
 
 #[tokio::test]
-async fn a_daemon_one_format_behind_reads_the_member_index_store_as_newer() {
+async fn a_daemon_rejects_a_newer_store_with_an_unknown_index() {
     let database = Database::new();
     let db = SqliteStorage::open(database.0.clone()).unwrap();
     let store = SqliteTimelineStore::new(db.clone());
@@ -237,7 +236,7 @@ async fn a_daemon_one_format_behind_reads_the_member_index_store_as_newer() {
     db.close().await.unwrap();
     let connection = Connection::open(&database.0).unwrap();
     let current = schema(&connection);
-    as_previous_format(&connection);
+    as_pre_index_format(&connection);
     let previous = schema(&connection);
     let expected: Vec<String> = previous
         .iter()
@@ -248,7 +247,7 @@ async fn a_daemon_one_format_behind_reads_the_member_index_store_as_newer() {
     indexed.sort();
     assert_eq!(
         current, indexed,
-        "the index is the only object a daemon at the previous format does not know"
+        "only the member node session index was added since v63"
     );
     drop(connection);
 

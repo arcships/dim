@@ -274,7 +274,7 @@ type ReadyWait = watch::Receiver<Option<Result<Arc<BranchRuntime>>>>;
 enum Opening {
     Start {
         start: BranchStartData,
-        first: Option<InputMessageData>,
+        first: Option<Box<InputMessageData>>,
     },
     Resume,
 }
@@ -1337,7 +1337,7 @@ impl TimelineTree {
                         return Err(AgentError::Cancelled("branch creation".into())),
                 }
                 if let Some(first) = first {
-                    context.face().input(first).await?;
+                    context.face().input(*first).await?;
                     started = true;
                 }
                 if owner.cancel.is_cancelled() {
@@ -2658,7 +2658,7 @@ impl TimelineTree {
                     parent: Some(parent.into()),
                     create_event: Some(event.sequence),
                 },
-                first: Some(first_input(parent, data, idle_notice)),
+                first: Some(Box::new(first_input(parent, data, idle_notice))),
             },
         );
         Ok(())

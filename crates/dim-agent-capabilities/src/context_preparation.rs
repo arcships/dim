@@ -315,7 +315,7 @@ impl ConfigurationPublisher {
 
 #[derive(Default)]
 struct PreparationState {
-    current: Option<(String, CancellationToken)>,
+    current: Option<(String, CancellationToken, bool)>,
     compaction: Option<u64>,
     steer: SteerMark,
     interrupted: Option<String>,
@@ -776,7 +776,13 @@ impl ContextPreparationOwner {
         };
         let (outcome, submitted) = {
             let mut state = self.state.lock().unwrap();
-            let replaced = state.interrupted.is_none() && state.steer.steered(&source.request_id);
+            let replaced = state.interrupted.is_none()
+                && !source
+                    .request
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m.execution_authorization.is_some())
+                && state.steer.steered(&source.request_id);
             let result = match result {
                 Err(HostError::Cancelled(_)) if generation.is_cancelled() => {
                     Err(HostError::Cancelled(CAPABILITY_RELOADING.into()))
@@ -887,6 +893,24 @@ impl ContextPreparationOwner {
             .await?;
         validate_capability_snapshot(&request)?;
         crate::context_policy::check_cancel(&cancel)?;
+        let authorization = |request: &ModelRequest| {
+            request.metadata.as_ref().and_then(|metadata| {
+                metadata
+                    .execution_authorization
+                    .as_ref()
+                    .map(|id| (id.clone(), metadata.execution_input_id.clone()))
+            })
+        };
+        let expected = authorization(&source.request);
+        if expected != authorization(&request)
+            || expected.is_some()
+                && (request.provider_id != source.request.provider_id
+                    || request.model_id != source.request.model_id)
+        {
+            return Err(HostError::failed(
+                "Context preparation changed execution authorization",
+            ));
+        }
         if request.messages.len() < source.request.messages.len()
             || !source
                 .request
@@ -909,9 +933,7 @@ impl ContextPreparationOwner {
                 .stop_reason
                 .clone()
                 .or_else(|| {
-                    state
-                        .steer
-                        .steered(&source.request_id)
+                    (expected.is_none() && state.steer.steered(&source.request_id))
                         .then(|| REPLACED_BY_STEER.to_owned())
                 })
                 .unwrap_or_else(|| "Operation cancelled".to_owned())
@@ -1059,7 +1081,7 @@ impl DynPlugin for ContextPreparationPlugin {
                 {
                     let mut state = owner.state.lock().unwrap();
                     state.closed = true;
-                    if let Some((_, cancel)) = &state.current {
+                    if let Some((_, cancel, _)) = &state.current {
                         cancel.cancel();
                     }
                 }
@@ -1117,7 +1139,7 @@ impl DynPlugin for ContextPreparationPlugin {
                             if let EventKind::StopInterrupt(data) = &event.kind {
                                 let mut state = owner.state.lock().unwrap();
                                 state.interrupted = Some(data.reason.clone());
-                                if let Some((_, cancel)) = state.current.clone() {
+                                if let Some((_, cancel, _)) = state.current.clone() {
                                     state.stop_reason = Some(data.reason.clone());
                                     cancel.cancel();
                                 }
@@ -1129,7 +1151,7 @@ impl DynPlugin for ContextPreparationPlugin {
                             ) {
                                 let mut state = owner.state.lock().unwrap();
                                 state.steer.apply(&event);
-                                if let Some((request, cancel)) = &state.current
+                                if let Some((request, cancel, false)) = &state.current
                                     && state.interrupted.is_none()
                                     && state.compaction.is_none()
                                     && state.steer.steered(request)
@@ -1156,10 +1178,13 @@ impl DynPlugin for ContextPreparationPlugin {
                                     "concurrent preparation",
                                 ));
                             }
+                            let guarded = source
+                                .request
+                                .metadata
+                                .as_ref()
+                                .is_some_and(|m| m.execution_authorization.is_some());
                             let reason = state.interrupted.clone().or_else(|| {
-                                state
-                                    .steer
-                                    .steered(&source.request_id)
+                                (!guarded && state.steer.steered(&source.request_id))
                                     .then(|| REPLACED_BY_STEER.to_owned())
                             });
                             if let Some(reason) = reason {
@@ -1169,7 +1194,8 @@ impl DynPlugin for ContextPreparationPlugin {
                             }
                             state.stop_reason = None;
                             let cancel = lifecycle.child_token();
-                            state.current = Some((source.request_id.clone(), cancel.clone()));
+                            state.current =
+                                Some((source.request_id.clone(), cancel.clone(), guarded));
                             let source = source.clone();
                             let worker = owner.clone();
                             owner.tasks.spawn(async move {

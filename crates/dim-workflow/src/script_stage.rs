@@ -517,6 +517,7 @@ impl SessionStages {
         let input = InputMessageData {
             submission_id: Some(session.submission_id.clone()),
             mode: Some(InputMode::Queue),
+            execution: None,
             blocks: vec![InputBlock::Raw {
                 text: stage_marker(request),
                 key: None,
