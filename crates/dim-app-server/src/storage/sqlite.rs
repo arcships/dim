@@ -3228,19 +3228,17 @@ async fn a_shutdown_before_provide_bounds_the_registered_close_effect() {
         close_budget: Duration::from_millis(200),
         before_provide: Mutex::new(Some(Box::new(move |db| {
             install_close_blocker(db, blocker_gate);
-            let _ = shutdown_root.shutdown();
-            let _ = hook_tx.send(());
+            let _ = hook_tx.send(shutdown_root.shutdown());
         }))),
     });
 
-    tokio::time::timeout(Duration::from_secs(5), hook_rx)
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), hook_rx)
         .await
         .expect("the storage plugin must reach the post-effect pre-provide point")
         .expect("the pre-provide hook must run");
 
     let started = Instant::now();
-    let shutdown_result = match tokio::time::timeout(Duration::from_secs(2), root.shutdown()).await
-    {
+    let shutdown_result = match tokio::time::timeout(Duration::from_secs(2), shutdown).await {
         Ok(result) => result,
         Err(_) => {
             drop(release);
