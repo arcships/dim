@@ -1,3 +1,4 @@
+mod mobile;
 mod proxy;
 mod streams;
 use rutis::{
@@ -65,6 +66,12 @@ async fn run() -> Result<(), Error> {
     let mut args = std::env::args_os().skip(1);
     let mode = args.next().ok_or("missing terminal transport role")?;
     let target = PathBuf::from(args.next().ok_or("missing endpoint")?);
+    if mode == "mobile-remote" && args.next().is_none() {
+        return mobile::serve(&target).await;
+    }
+    if mode == "mobile-app-server" && args.next().is_none() {
+        return Ok(streams::serve_mobile_app_server(&target).await?);
+    }
     if mode == "discover"
         || mode == "announce"
         || mode == "link"

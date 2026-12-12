@@ -1247,7 +1247,7 @@ test('collects exact platform packages, installs wrapper offline and rejects inc
   assert.equal(existsSync(path.join(temporary,'inconsistent')),false);
 });
 
-test('the Alpha platform archive includes both sharing processes and their notices', { skip: process.platform === 'win32' }, (t) => {
+test('the Alpha platform archive includes the sharing processes, mobile plugin and their notices', { skip: process.platform === 'win32' }, (t) => {
   const temporary = fixture(t);
   const bin = path.join(temporary, 'bin');
   const stage = path.join(temporary, 'stage');
@@ -1255,8 +1255,15 @@ test('the Alpha platform archive includes both sharing processes and their notic
   writeFileSync(path.join(bin, 'dimcode'), `#!/bin/sh\nprintf "dimcode ${version}\\n"\n`, { mode: 0o755 });
   const sharing = path.join(temporary, 'sharing');
   mkdirSync(sharing);
-  for (const name of ['dim-terminal-transport', 'dim-sharing']) {
-    const bytes = readFileSync(process.execPath).subarray(0, 4096);
+  for (const name of ['dim-terminal-transport', 'dim-sharing', 'dim-mobile-remote']) {
+    const bytes = Buffer.alloc(64);
+    if (process.platform === 'darwin') {
+      bytes.writeUInt32LE(0xfeedfacf, 0);
+      bytes.writeUInt32LE(process.arch === 'arm64' ? 0x0100000c : 0x01000007, 4);
+    } else {
+      Buffer.from('7f454c460201', 'hex').copy(bytes);
+      bytes.writeUInt16LE(process.arch === 'arm64' ? 183 : 62, 18);
+    }
     writeFileSync(path.join(sharing, name), bytes);
   }
   writeFileSync(path.join(sharing, 'GO-THIRD-PARTY-NOTICES.txt'), 'Go license fixture');
@@ -1265,7 +1272,7 @@ test('the Alpha platform archive includes both sharing processes and their notic
   const result = run('stage-release.mjs', args);
   assert.equal(result.status, 0, result.stderr);
   const files = JSON.parse(readFileSync(path.join(stage, 'release-manifest.json'))).files;
-  for (const file of ['bin/dim-terminal-transport', 'bin/dim-sharing', 'licenses/GO-THIRD-PARTY-NOTICES.txt']) {
+  for (const file of ['bin/dim-terminal-transport', 'bin/dim-sharing', 'bin/dim-mobile-remote', 'licenses/GO-THIRD-PARTY-NOTICES.txt']) {
     assert.equal(files[file], createHash('sha256').update(readFileSync(path.join(stage, file))).digest('hex'));
   }
 });

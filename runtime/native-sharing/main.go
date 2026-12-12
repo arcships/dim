@@ -35,7 +35,13 @@ func sibling(name string) string {
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := run(ctx, os.Args[1:]); err != nil {
+	var err error
+	if mobileRemoteOnly {
+		err = advanced.ServeArgs(os.Args[1:], mobileRemoteRow)
+	} else {
+		err = run(ctx, os.Args[1:])
+	}
+	if err != nil {
 		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() > 0 {
 			os.Exit(exit.ExitCode())
 		}

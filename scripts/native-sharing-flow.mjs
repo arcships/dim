@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { createHash, createHmac, createPrivateKey, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
+import { createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto';
 import tls from 'node:tls';
-import { once } from 'node:events';
+import { on, once } from 'node:events';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { rpc } from './tui-tmux/native-rpc.mjs';
 import { createConnection, createServer } from 'node:net';
@@ -1016,6 +1016,69 @@ test('the negotiated RCP limit carries a larger native request and reply over a 
   }
 });
 
+async function requestMobileTicket(installation, policy) {
+  const { privateKey, publicKey } = generateKeyPairSync('x25519');
+  const clientPublicKey = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64');
+  const response = await fetch(process.env.DIM_TEST_RCP_MANAGER + '/v1/remote/connections?awaitHostReady=true', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(7000),
+    body: JSON.stringify({ computerId: 'host', clientDeviceId: installation, clientPublicKey, requestedClientPolicy: policy }),
+  });
+  const ticket = response.ok ? (await response.json()).ticket : null;
+  if (ticket) assert.equal(ticket.clientPublicKey, clientPublicKey);
+  return { status: response.status, ticket, privateKey, clientPublicKey };
+}
+
+async function mobilePeer({ ticket, privateKey, clientPublicKey }, capabilities = ['host_message_chunks_v1']) {
+  const hostKey = createPublicKey({ format: 'der', type: 'spki', key: Buffer.concat([
+    Buffer.from('302a300506032b656e032100', 'hex'), Buffer.from(ticket.hostPublicKey, 'base64'),
+  ]) });
+  const secret = diffieHellman({ privateKey, publicKey: hostKey });
+  const key = Buffer.from(hkdfSync('sha256', secret, Buffer.from(ticket.id), 'dim-rcp-v1', 32));
+  const url = new URL(ticket.relayUrl + '/connect/' + encodeURIComponent(ticket.id));
+  url.search = new URLSearchParams({ role: 'client', ticket: ticket.id }).toString();
+  const ws = new WebSocket(url);
+  ws.binaryType = 'arraybuffer';
+  const closed = once(ws, 'close');
+  const response = async id => {
+    for await (const [event] of on(ws, 'message', { signal: AbortSignal.timeout(5000), close: ['close'] })) {
+      const frame = Buffer.from(event.data);
+      assert.equal(frame.readUInt32BE(), 12);
+      const decrypt = createDecipheriv('aes-256-gcm', key, frame.subarray(4, 16));
+      decrypt.setAuthTag(frame.subarray(-16));
+      const message = JSON.parse(Buffer.concat([decrypt.update(frame.subarray(16, -16)), decrypt.final()]));
+      if (message.id === id) return message;
+      assert.equal(message.id, undefined);
+    }
+    assert.fail('mobile connection closed before the reply');
+  };
+  try {
+    await once(ws, 'open', { signal: AbortSignal.timeout(5000) });
+    const pair = response(0);
+    ws.send(JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'rcp.pair', params: {
+      publicKey: clientPublicKey, capabilities,
+    } }));
+    const expected = capabilities.includes('input_accepted_v1')
+      ? { ok: true, capabilities: ['input_accepted_v1'] }
+      : { ok: true };
+    assert.deepEqual(await pair, { jsonrpc: '2.0', id: 0, result: expected });
+  } catch (error) {
+    ws.close();
+    throw error;
+  }
+  let id = 0;
+  return { ws, closed, ticket, async call(method, params = {}) {
+    const reply = response(++id);
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, nonce);
+    ws.send(Buffer.concat([Buffer.from([0, 0, 0, 12]), nonce, cipher.update(JSON.stringify({
+      jsonrpc: '2.0', id, method, params,
+    })), cipher.final(), cipher.getAuthTag()]));
+    const result = await reply;
+    assert.equal(result.id, id);
+    return result;
+  } };
+}
+
 test('account device lifecycle isolates two active computers', {
   skip: !process.env.DIM_TEST_RCP_HOMES, timeout: 120_000,
 }, async t => {
@@ -1030,9 +1093,11 @@ test('account device lifecycle isolates two active computers', {
   }
   const home = name => path.join(root, name, 'rust');
   const target = path.join(home('host'), 'daemon.sock');
-  const server = start(['app-server', '--home', home('host'), '--model-config', tui?.modelFile ?? model, '--no-ws', '--unix', target, '--sharing-helper', helper]);
+  const appArgs = ['--home', home('host'), '--model-config', tui?.modelFile ?? model, '--no-ws', '--unix', target, '--sharing-helper', helper];
+  const appBinary = process.env.DIM_TEST_MOBILE_APP_SERVER;
+  const server = appBinary ? start(appArgs, appBinary) : start(['app-server', ...appArgs]);
   await once(server.stdout, 'data');
-  const tunnels = [];
+  const tunnels = [], mobile = [];
   async function tunnel(name) {
     const child = start(['--home', home(name), 'tunnel', 'rcp://host'], helper);
     const closed = once(child, 'close');
@@ -1060,6 +1125,13 @@ test('account device lifecycle isolates two active computers', {
     assert.notEqual((await connect(selected.label)).code, 0);
     const command = await connect(selector);
     assert.equal(command.code, 0, command.err);
+    const otherAccount = path.join(root, 'other-ticket-account');
+    await writeFile(otherAccount, '');
+    try {
+      assert.notEqual((await connect(selector)).code, 0, 'a ticket for another account must not reach the shared terminal');
+    } finally {
+      await rm(otherAccount);
+    }
     first = await tunnel('first');
     second = await tunnel('second');
     assert.equal(first.hello.instanceId, direct.hello.instanceId);
@@ -1085,6 +1157,136 @@ test('account device lifecycle isolates two active computers', {
     };
     const {owner} = await status('status');
     const {devices} = await status('devices', owner);
+    assert.equal((await requestMobileTicket('installation-android')).status, 409);
+    assert.equal((await status('mobile-enable', owner)).mobileEnabled, true);
+    const readyBy = Date.now() + 12000;
+    let android;
+    do {
+      android = await requestMobileTicket('installation-android');
+      if (android.status === 200) break;
+      assert.equal(android.status, 409);
+      assert.ok(Date.now() < readyBy, 'mobile endpoint could not reach the private App Server');
+      await delay(100);
+    } while (true);
+    const androidPeer = await mobilePeer(android);
+    mobile.push(androidPeer);
+    const iosPeer = await mobilePeer(await requestMobileTicket('installation-ios'));
+    mobile.push(iosPeer);
+    for (const phone of [androidPeer, iosPeer]) {
+      const ping = (await phone.call('rcp.ping')).result;
+      assert.equal(ping.ok, true);
+      assert.equal(ping.protocolVersion, 2);
+      assert.deepEqual(ping.capabilities, [
+        'dim.app-server.v4',
+        'workspace_catalog_v1',
+        'workspace_catalog_page_v1',
+        'workspace_terminal_sessions_v1',
+        'session_catalog_page_v1',
+        'session_load_summary_v1',
+        'workspace_root_path_v1',
+      ]);
+      const listed = await phone.call('session.list', {limit: 50});
+      assert.ifError(listed.error);
+      assert.ok(listed.result.sessions.some(row => row.id === sessionId));
+      const loaded = await phone.call('session.load', {sessionId, readAccess: true});
+      assert.ifError(loaded.error);
+      assert.equal(loaded.result.session.id, sessionId);
+      assert.equal(loaded.result.access.mode, 'read_only');
+      assert.equal(loaded.result.branchId, undefined);
+      assert.ok(loaded.result.messages.some(message =>
+        message.role === 'user' && message.parts.some(part => part.text === 'Native account test')));
+      for (const method of ['submit', 'session.create_and_submit']) {
+        assert.equal((await phone.call(method, {sessionId, message: 'Keep this draft'})).error.code, -32602);
+      }
+      assert.equal((await phone.call('session.send_input')).error.code, -32601);
+    }
+    for (const [installation, policy] of [['installation-no-platform'], ['installation-unsupported'], ['installation-ios', 'ios_store_v1']]) {
+      assert.equal((await requestMobileTicket(installation, policy)).status, 409);
+    }
+    const oldPending = await mobilePeer(await requestMobileTicket('installation-android'));
+    mobile.push(oldPending);
+    assert.ok((await androidPeer.call('rcp.ping')).result.ok, 'pending replacement interrupted an active grant');
+    const newPending = await mobilePeer(await requestMobileTicket('installation-android'));
+    mobile.push(newPending);
+    await oldPending.closed;
+    assert.ok((await androidPeer.call('rcp.ping')).result.ok, 'retiring a pending attempt interrupted an active grant');
+    newPending.ws.close();
+    await newPending.closed;
+    assert.ok((await androidPeer.call('rcp.ping')).result.ok, 'failed replacement interrupted an active grant');
+    const enhancedMobile = ['host_message_chunks_v1', 'input_accepted_v1'];
+    const replacement = await mobilePeer(await requestMobileTicket('installation-android'), enhancedMobile);
+    mobile.push(replacement);
+    assert.ok((await androidPeer.call('rcp.ping')).result.ok, 'pairing alone interrupted an active grant');
+    assert.equal(replacement.ticket.authorizationGeneration, androidPeer.ticket.authorizationGeneration);
+    assert.ok((await replacement.call('rcp.ping')).result.ok);
+    await androidPeer.closed;
+    const prior = replacement.ticket;
+    const oldLoad = await replacement.call('session.load', { sessionId, includeTarget: true });
+    assert.ifError(oldLoad.error);
+    assert.ok(oldLoad.result.branchId);
+    const clientMessageId = randomUUID();
+    const inputTarget = { sessionId, branchId: oldLoad.result.branchId };
+    const priorInput = { clientMessageId, target: inputTarget, message: 'Mobile input before re-pair' };
+    const oldSend = await replacement.call('session.send_input', priorInput);
+    assert.ifError(oldSend.error);
+    assert.equal(oldSend.result.state, 'accepted');
+    assert.ok(oldSend.result.inputEventId);
+    const repair = await fetch(process.env.DIM_TEST_RCP_MANAGER + '/fixture/re-pair/installation-android', { method: 'POST' });
+    assert.equal(repair.status, 200);
+    const repaired = await repair.json();
+    assert.equal(repaired.id, prior.authorizedClientId);
+    assert.notEqual(repaired.generation, prior.authorizationGeneration);
+    const repairedPeer = await mobilePeer(await requestMobileTicket('installation-android'), enhancedMobile);
+    mobile.push(repairedPeer);
+    assert.ok((await repairedPeer.call('rcp.ping')).result.ok);
+    await replacement.closed;
+    const oldReceipt = await repairedPeer.call('session.send_status', { clientMessageId });
+    assert.ifError(oldReceipt.error);
+    assert.equal(oldReceipt.result.state, 'unknown');
+    const staleRevoke = await run(
+      ['--home', home('host'), 'account-host', 'revoke', owner, prior.authorizedClientId, prior.authorizationGeneration],
+      '', helper,
+    );
+    assert.notEqual(staleRevoke.code, 0);
+    assert.match(staleRevoke.err, /device authorization changed/);
+    const staleNotice = 'rcp-revoked-' + createHash('sha256').update(
+      [owner, 'host', prior.authorizedClientId, prior.authorizationGeneration].join('\0'),
+    ).digest('hex');
+    await writeFile(path.join(home('host'), 'sharing', staleNotice), '', { mode: 0o600 });
+    await status('revoke', owner, 'ios', iosPeer.ticket.authorizationGeneration);
+    await iosPeer.closed;
+    assert.ok((await repairedPeer.call('rcp.ping')).result.ok);
+    assert.equal((await requestMobileTicket('installation-ios')).status, 403);
+    assert.ok((await repairedPeer.call('rcp.ping')).result.capabilities.includes('input_accepted_v1'));
+    const loaded = await repairedPeer.call('session.load', { sessionId, includeTarget: true });
+    assert.ifError(loaded.error);
+    const { branchId } = loaded.result;
+    assert.equal(branchId, inputTarget.branchId);
+    const input = { clientMessageId, target: inputTarget, message: 'Mobile input after re-pair' };
+    const sent = await repairedPeer.call('session.send_input', input);
+    assert.ifError(sent.error);
+    assert.equal(sent.result.state, 'accepted');
+    assert.equal(sent.result.sessionId, sessionId);
+    assert.equal(sent.result.branchId, branchId);
+    assert.ok(sent.result.inputEventId);
+    assert.notEqual(sent.result.inputEventId, oldSend.result.inputEventId);
+    repairedPeer.ws.close();
+    await repairedPeer.closed;
+    const reconnected = await mobilePeer(await requestMobileTicket('installation-android'), enhancedMobile);
+    mobile.push(reconnected);
+    assert.ok((await reconnected.call('rcp.ping')).result.ok);
+    assert.deepEqual((await reconnected.call('session.send_status', { clientMessageId })).result, sent.result);
+    assert.deepEqual((await reconnected.call('session.send_input', input)).result, sent.result);
+    const history = await reconnected.call('session.load', { sessionId });
+    assert.ifError(history.error);
+    for (const submitted of [priorInput, input]) {
+      assert.equal(history.result.messages.filter(message => message.role === 'user' &&
+        message.parts.some(part => part.text === submitted.message)).length, 1);
+    }
+    assert.ok(!(await status('mobile-disable', owner)).mobileEnabled);
+    await reconnected.closed;
+    assert.equal((await requestMobileTicket('installation-android')).status, 409);
+    assert.ok((await first.call('session.active', {})).result);
     const saved = path.join(home('host'), 'sharing', 'rcp-host.json');
     const state = JSON.parse(await readFile(saved));
     state.Token.access_token = 'renewed-test-token';
@@ -1169,8 +1371,425 @@ test('account device lifecycle isolates two active computers', {
       assert.ok(active.result.some(s => s.cwd === cwd));
     }
   } finally {
+    for (const phone of mobile) phone.ws.close();
     for (const peer of [direct, first, second]) peer?.stream.destroy();
     for (const {child} of tunnels) child.stdin.end();
     await Promise.all(tunnels.map(t => t.closed));
   }
 });
+
+async function exerciseStandaloneMobilePlugin(t, product) {
+  const { temp, start } = await environment(t);
+  const bin = path.dirname(helper);
+  const appSocket = path.join(temp, 'app.sock');
+  const home = path.join(temp, 'home');
+  const workspace = path.join(temp, 'project');
+  const ledger = path.join(temp, 'receipts');
+  await Promise.all([home, workspace, ledger].map(dir => mkdir(dir, { mode: 0o700 })));
+  const profile = product ? ['--product-home', home] : ['--model-config', model];
+  async function startAppServer() {
+    const child = start([...profile, '--unix', appSocket, '--home', home, '--no-ws'],
+      process.env.DIM_TEST_MOBILE_APP_SERVER);
+    let diagnostic = '';
+    child.stderr.on('data', chunk => { diagnostic += chunk.toString(); });
+    let client;
+    const readyBy = Date.now() + 15_000;
+    while (!client && Date.now() < readyBy && child.exitCode === null && child.signalCode === null) {
+      try {
+        client = await rpc(appSocket);
+      } catch {
+        await delay(30);
+      }
+    }
+    assert.ok(client, diagnostic || 'App Server did not open its private endpoint');
+    t.after(() => client.stream.destroy());
+    assert.equal(client.hello.protocolVersion, 4);
+    assert.ok(client.hello.instanceId);
+    return { child, client };
+  }
+  const initialApp = await startAppServer();
+  let native = initialApp.client;
+
+  if (product) {
+    const providerId = '018ec73f-0000-7000-8000-000000000201';
+    const modelId = 'permission-fixture';
+    const provider = await native.call('provider.create', {
+      providerId, displayName: 'Permission fixture',
+      connection: { driverKind: 'anthropic', baseUrl: 'http://127.0.0.1:1', auth: { type: 'anonymous' } },
+      models: [{modelId, displayName: 'Permission fixture', status: 'active',
+        capabilities: {modalities: ['text'], toolCalling: true, streaming: true, structuredOutput: true,
+          vision: false, audio: false, reasoning: false, contextWindow: 32000, maxOutputTokens: 2048}}], enabled: true
+    });
+    assert.ifError(provider.error);
+    const selected = await native.call('provider.select', {providerId, modelId});
+    assert.ifError(selected.error);
+  }
+
+  const opened = await native.call('session.create', { cwd: workspace, interactive: true });
+  assert.ifError(opened.error);
+  const { sessionId } = opened.result;
+  assert.ok(sessionId);
+  const { branchId: actualBranch } = (await native.call('session.attach', { sessionId })).result.defaultBranch;
+  assert.ok(actualBranch);
+  const manifest = path.join(temp, 'rutis.json');
+  await writeFile(manifest, JSON.stringify({
+    id: 'dim-mobile-acceptance',
+    runtimes: { go: { binaries: [path.join(bin, 'dim-mobile-remote' + suffix)] } },
+    rows: [{ id: 'mobile-remote', name: 'go:dim-mobile-remote',
+      config: { directory: ledger, endpoint: appSocket } }],
+  }), { mode: 0o600 });
+
+  let writesAllowed = true;
+  const storePolicy = {
+    owner: 'fixture-owner',
+    providerId: 'dimcode-api-oauth',
+    clientPolicy: { name: 'ios_store_v1', issuer: 'https://account.example.test', subject: 'fixture' },
+    allowedModels: ['fixture-model'],
+  };
+  async function plugin() {
+    const child = start(['mobile-remote', manifest], path.join(bin, 'dim-terminal-transport' + suffix));
+    const closed = once(child, 'close');
+    const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    let diagnostic = '';
+    child.stderr.on('data', chunk => { diagnostic += chunk.toString(); });
+    const nextLine = async () => {
+      const frame = await lines.next();
+      assert.equal(frame.done, false, diagnostic || 'mobile plugin closed unexpectedly');
+      return JSON.parse(frame.value);
+    };
+    assert.deepEqual(await nextLine(), { type: 'ready' });
+    const write = value => child.stdin.write(JSON.stringify(value) + '\n');
+    let sequence = 0;
+    const pending = new Map();
+    const reading = (async () => {
+      for await (const line of { [Symbol.asyncIterator]: () => lines }) {
+        const frame = JSON.parse(line);
+        if (frame.type === 'check') {
+          const store = frame.request.admissionId === 'store-admission';
+          const allowed = (store || frame.request.admissionId === 'test-admission') &&
+            (!frame.request.write || !store && writesAllowed);
+          const result = allowed ? { eligibility: store ? storePolicy : null } : null;
+          write({ type: 'admitted', id: frame.id, result });
+          continue;
+        }
+        const request = pending.get(frame.id);
+        if (!request) continue;
+        pending.delete(frame.id);
+        if (frame.ok) request.resolve(frame.result);
+        else request.reject(new Error(`Rutis ${request.method} failed: ${diagnostic}`));
+      }
+    })().finally(() => {
+      for (const request of pending.values()) request.reject(new Error(diagnostic || 'mobile host closed'));
+      pending.clear();
+    });
+    function call(method, request) {
+      const id = ++sequence;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { method, resolve, reject });
+        write({ type: 'call', id, method, request });
+      });
+    }
+    return {
+      call,
+      async stop() {
+        child.stdin.end();
+        assert.deepEqual(await closed, [0, null], diagnostic);
+        await reading;
+      },
+    };
+  }
+
+  const admission = {
+    admissionId: 'test-admission', accountId: 'account', computerId: 'computer',
+    deviceId: 'device', grantId: 'grant', generation: 'one', input: true,
+    controls: ['attachment_slot_resume_v1', 'worktree_group_read_v1', 'catalog_merge_v1', 'approval_withdraw_v1', 'history_resume_v1', 'question_replay_v1', 'session_fork_v1', 'session_fork_anchor_v1', 'permission_preset_read_v1'],
+  };
+  let requestId = 0;
+  async function receive(runtime, connectionId, method, params, id = ++requestId) {
+    await runtime.call('receive', { connectionId, frame: { jsonrpc: '2.0', id, method, params } });
+    return id;
+  }
+  async function reply(runtime, connectionId, id) {
+    for (;;) {
+      const message = await runtime.call('next', { connectionId });
+      assert.equal(message.ended, undefined);
+      if (message.frame.id === id) {
+        assert.ifError(message.frame.error);
+        return message.frame.result;
+      }
+    }
+  }
+
+  const first = await plugin();
+  const firstLink = await first.call('open', admission);
+  assert.ok(firstLink.ping.capabilities.includes('input_accepted_v1'));
+  assert.ok(firstLink.ping.capabilities.includes('attachment_slot_resume_v1'));
+  assert.ok(firstLink.ping.capabilities.includes('catalog_merge_v1'));
+  assert.equal(firstLink.ping.capabilities.includes('worktree_group_read_v1'),
+    ['worktree.list', 'session.catalog.workspaces'].every(feature => native.hello.features.includes(feature)));
+  assert.equal(firstLink.ping.capabilities.includes('approval_withdraw_v1'),
+    native.hello.features.includes('session.attach.mobile.approvals'));
+  assert.ok(firstLink.ping.capabilities.includes('history_resume_v1'));
+  assert.ok(firstLink.ping.capabilities.includes('question_replay_v1'));
+  assert.ok(firstLink.ping.capabilities.includes('session_fork_v1'));
+  assert.ok(firstLink.ping.capabilities.includes('session_fork_anchor_v1'));
+  assert.equal(firstLink.ping.capabilities.includes('permission_preset_read_v1'), product);
+  const readOnly = await first.call('open', { ...admission, input: false });
+  assert.ok(!readOnly.ping.capabilities.includes('question_replay_v1'));
+  assert.ok(!readOnly.ping.capabilities.includes('session_fork_v1'));
+  assert.ok(!readOnly.ping.capabilities.includes('permission_preset_read_v1'));
+  await first.call('close', { connectionId: readOnly.connectionId });
+  const firstLoad = await reply(first, firstLink.connectionId,
+    await receive(first, firstLink.connectionId, 'session.load', { sessionId, includeTarget: true, includeCheckpoint: true }));
+  assert.equal(firstLoad.branchId, actualBranch);
+  assert.ok(firstLoad.checkpoint);
+  let permissionPreset;
+  if (product) {
+    const permission = await native.call('session.permission.get', { sessionId, branchId: actualBranch });
+    assert.ifError(permission.error);
+    permissionPreset = permission.result.policy.preset;
+    const modelList = () => receive(first, firstLink.connectionId, 'model.list', { sessionId })
+      .then(id => reply(first, firstLink.connectionId, id));
+    assert.equal((await modelList()).permissionPreset, permissionPreset);
+    const changedPreset = permission.result.policy.preset === 'read-only' ? 'workspace-write' : 'read-only';
+    const nativePermissionChange = await native.call('session.permission.update', {
+      sessionId, branchId: actualBranch, expectedVersion: permission.result.version,
+      policy: { preset: changedPreset, disallowedTools: ['fixture-local-tool'] },
+    });
+    assert.ifError(nativePermissionChange.error);
+    const withPermission = await modelList();
+    assert.equal(withPermission.permissionPreset, changedPreset);
+    assert.ok(!JSON.stringify(withPermission).includes('fixture-local-tool'));
+    const unscoped = await reply(first, firstLink.connectionId,
+      await receive(first, firstLink.connectionId, 'model.list', {}));
+    assert.equal(unscoped.permissionPreset, undefined);
+    const originalPermission = await native.call('session.permission.update', {
+      sessionId, branchId: actualBranch, expectedVersion: nativePermissionChange.result.version,
+      policy: permission.result.policy,
+    });
+    assert.ifError(originalPermission.error);
+  }
+  const copy = await reply(first, firstLink.connectionId,
+    await receive(first, firstLink.connectionId, 'session.fork', { sessionId }));
+  assert.ok(copy.session.id && copy.session.id !== sessionId);
+  const copiedHistory = await native.call('session.history.mobile', {
+    sessionId: copy.session.id, branchId: actualBranch,
+  });
+  assert.ifError(copiedHistory.error);
+  assert.ok(copiedHistory.result.items.every(item => item.kind !== 'user'));
+
+  const attachmentID = randomUUID();
+  const file = Buffer.from('attachment through a reloaded Rutis plugin\n');
+  const upload = {
+    sessionId, clientMessageId: attachmentID, attachmentIndex: 0,
+    name: 'mobile-attachment.txt', mediaType: 'text/plain',
+    size: file.length, contentDigest: 'sha256:' + createHash('sha256').update(file).digest('hex'),
+  };
+  const chunk = (offset, end, eof, uploadId) => ({
+    ...upload, offset, base64: file.subarray(offset, end).toString('base64'), eof, uploadId,
+  });
+  const staged = await reply(first, firstLink.connectionId,
+    await receive(first, firstLink.connectionId, 'attachment.upload', chunk(0, 11, false)));
+  assert.ok(staged.uploadId);
+  assert.equal(staged.nextOffset, 11);
+  assert.equal(staged.complete, false);
+  const body = 'mobile-input-after-plugin-reload';
+  const intent = { clientMessageId: randomUUID(), target: { sessionId, branchId: actualBranch }, message: body };
+  const { workspaces } = await reply(first, firstLink.connectionId,
+    await receive(first, firstLink.connectionId, 'workspace.list', {}));
+  assert.equal(workspaces.length, 1);
+  const { workspaceId } = workspaces[0];
+  const firstSend = {
+    clientMessageId: randomUUID(),
+    target: { workspaceId },
+    message: 'first-input-before-native-restart',
+  };
+  async function sendWithoutReading(input) {
+    await receive(first, firstLink.connectionId, 'session.send_input', input);
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const files = (await readdir(ledger)).filter(name => name.startsWith('rcp-input-v1-') && name.endsWith('.json'));
+      for (const name of files) {
+        const record = JSON.parse(await readFile(path.join(ledger, name), 'utf8'));
+        if (record.clientMessageId === input.clientMessageId && record.phase === 'accepted') {
+          return record;
+        }
+      }
+      await delay(20);
+    }
+    assert.fail('The input did not commit before the App Server restart');
+  }
+  const entry = await sendWithoutReading(intent);
+  const created = await sendWithoutReading(firstSend);
+  assert.notEqual(created.nativeTarget.sessionId, sessionId);
+  // The caller leaves both RCP responses unread.
+  await first.stop();
+  const originalInput = { sessionId, branchId: actualBranch, submissionId: entry.submissionId };
+  const nativeLookup = await native.call('session.input_lookup', originalInput);
+  assert.ifError(nativeLookup.error);
+  assert.equal(nativeLookup.result.event.id, entry.inputEventId);
+
+  const oldInstance = native.hello.instanceId;
+  const terminated = once(initialApp.child, 'close');
+  assert.ok(initialApp.child.kill('SIGKILL'));
+  assert.deepEqual(await terminated, [null, 'SIGKILL']);
+  const restartedApp = await startAppServer();
+  native = restartedApp.client;
+  assert.notEqual(native.hello.instanceId, oldInstance);
+  const reattached = await native.call('session.attach', { sessionId });
+  assert.ifError(reattached.error);
+  assert.equal(reattached.result.defaultBranch.branchId, actualBranch);
+  const persistedReceipt = await native.call('session.input_lookup', originalInput);
+  assert.ifError(persistedReceipt.error);
+  assert.equal(persistedReceipt.result.event.id, entry.inputEventId);
+
+  const second = await plugin();
+  const secondLink = await second.call('open', admission);
+  assert.notEqual(secondLink.connectionId, firstLink.connectionId);
+  await second.call('close', { connectionId: firstLink.connectionId });
+  let checkpoint = firstLoad.checkpoint;
+  let nextPage;
+  const rows = new Map();
+  do {
+    const delta = await reply(second, secondLink.connectionId,
+      await receive(second, secondLink.connectionId, 'session.history.sync', {
+        sessionId, branchId: actualBranch, checkpoint, page: nextPage,
+      }));
+    assert.equal(delta.kind, 'delta');
+    assert.equal(delta.baseCheckpoint, checkpoint);
+    for (const change of delta.changes) {
+      assert.equal(change.op, 'upsert');
+      rows.set(change.message.messageId, change.message);
+    }
+    checkpoint = delta.checkpoint;
+    nextPage = delta.nextPage;
+  } while (nextPage);
+  assert.notEqual(checkpoint, firstLoad.checkpoint);
+  assert.equal([...rows.values()].filter(message => message.role === 'user' &&
+    message.parts.some(part => part.text === body)).length, 1);
+  const status = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'session.send_status', { clientMessageId: intent.clientMessageId }));
+  assert.equal(status.inputEventId, entry.inputEventId);
+  assert.equal(status.sessionId, sessionId);
+  assert.equal(status.branchId, actualBranch);
+  const retryLink = await second.call('open', admission);
+  const retries = await Promise.all([secondLink, retryLink].map(async ({ connectionId }) =>
+    reply(second, connectionId, await receive(second, connectionId, 'session.send_input', intent, 1))));
+  assert.deepEqual(retries, [status, status]);
+
+  const newStatus = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'session.send_status', { clientMessageId: firstSend.clientMessageId }));
+  assert.equal(newStatus.state, 'accepted');
+  assert.equal(newStatus.sessionId, created.nativeTarget.sessionId);
+  assert.equal(newStatus.branchId, created.nativeTarget.branchId);
+  assert.equal(newStatus.inputEventId, created.inputEventId);
+  const independentRetries = await Promise.all([
+    [secondLink.connectionId, firstSend],
+    [retryLink.connectionId, intent],
+  ].map(async ([connectionId, input]) =>
+    reply(second, connectionId, await receive(second, connectionId, 'session.send_input', input, 2))));
+  assert.deepEqual(independentRetries, [newStatus, status]);
+  await second.call('close', { connectionId: retryLink.connectionId });
+
+  const refreshed = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'workspace.list', {}));
+  assert.deepEqual(refreshed.workspaces.map(row => row.workspaceId), [workspaceId]);
+  const catalog = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'session.list', { workspaceRootHash: workspaceId }));
+  assert.deepEqual(catalog.sessions.map(row => row.id).sort(), [sessionId, copy.session.id, newStatus.sessionId].sort());
+  const newHistory = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'session.load', { sessionId: newStatus.sessionId }));
+  assert.equal(newHistory.messages.filter(message => message.role === 'user' &&
+    message.parts.some(part => part.text === firstSend.message)).length, 1);
+
+  const restored = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'session.load', { sessionId, includeTarget: true }));
+  assert.equal(restored.messages.filter(message => message.role === 'user' &&
+    message.parts.some(part => part.text === body)).length, 1);
+  const finalChunk = chunk(11, file.length, true, staged.uploadId);
+  const uploaded = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'attachment.upload', finalChunk));
+  assert.equal(uploaded.nextOffset, file.length);
+  assert.equal(uploaded.complete, true);
+  const repeatedUpload = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'attachment.upload', finalChunk));
+  assert.deepEqual(repeatedUpload, uploaded);
+  const withFile = {
+    ...intent, clientMessageId: attachmentID, message: 'send the resumed attachment',
+    attachments: [{ uploadId: uploaded.uploadId, name: upload.name, mediaType: upload.mediaType, size: upload.size }],
+  };
+  const fileSent = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'session.send_input', withFile));
+  assert.equal(fileSent.state, 'accepted');
+  const fileRepeated = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'session.send_input', withFile));
+  assert.deepEqual(fileRepeated, fileSent);
+  const afterFile = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'session.load', { sessionId }));
+  assert.equal(afterFile.messages.filter(message => message.role === 'user' &&
+    message.parts.some(part => part.text?.includes(upload.name))).length, 1);
+  const denied = { ...intent, clientMessageId: randomUUID(), message: 'blocked-by-admission' };
+  writesAllowed = false;
+  const refused = await reply(second, secondLink.connectionId,
+    await receive(second, secondLink.connectionId, 'session.send_input', denied));
+  assert.equal(refused.state, 'notWritten');
+  assert.equal(refused.reason, 'authorization_changed');
+  const replacement = await second.call('open', { ...admission, generation: 'replacement' });
+  const separate = await reply(second, replacement.connectionId,
+    await receive(second, replacement.connectionId, 'session.send_status', { clientMessageId: intent.clientMessageId }));
+  assert.equal(separate.state, 'unknown');
+  const rejectedCheckpoint = await reply(second, replacement.connectionId,
+    await receive(second, replacement.connectionId, 'session.history.sync', {
+      sessionId, branchId: actualBranch, checkpoint,
+    }));
+  assert.deepEqual(rejectedCheckpoint, { kind: 'reset', reason: 'checkpoint_invalid' });
+  await second.call('close', { connectionId: replacement.connectionId });
+
+  const storeAdmission = { ...admission, admissionId: 'store-admission', input: false };
+  if (native.hello.features.includes('provider.models.query')) {
+    const store = await second.call('open', storeAdmission);
+    assert.ok(!store.ping.capabilities.includes('input_accepted_v1'));
+    assert.ok(!store.ping.capabilities.includes('attachment_slot_resume_v1'));
+    assert.ok(!store.ping.capabilities.includes('approval_withdraw_v1'));
+    assert.ok(!store.ping.capabilities.includes('question_replay_v1'));
+    assert.ok(!store.ping.capabilities.includes('session_fork_v1'));
+    const storeRead = await reply(second, store.connectionId,
+      await receive(second, store.connectionId, 'session.load', { sessionId }));
+    assert.ok(storeRead.messages.some(message => message.role === 'user'));
+    const storeSend = await receive(second, store.connectionId, 'session.send_input', {
+      ...intent, clientMessageId: randomUUID(),
+    });
+    for (;;) {
+      const message = await second.call('next', { connectionId: store.connectionId });
+      if (message.frame.id !== storeSend) continue;
+      assert.equal(message.frame.error.code, -32601);
+      break;
+    }
+    await second.call('close', { connectionId: store.connectionId });
+    const storeWithInput = await second.call('open', { ...storeAdmission, input: true });
+    assert.ok(storeWithInput.ping.capabilities.includes('permission_preset_read_v1'));
+    await reply(second, storeWithInput.connectionId,
+      await receive(second, storeWithInput.connectionId, 'session.load', { sessionId }));
+    const storeSettings = await reply(second, storeWithInput.connectionId,
+      await receive(second, storeWithInput.connectionId, 'model.list', { sessionId }));
+    assert.equal(storeSettings.permissionPreset, permissionPreset);
+    assert.deepEqual(storeSettings.providers, []);
+    await second.call('close', { connectionId: storeWithInput.connectionId });
+  } else {
+    await assert.rejects(second.call('open', storeAdmission), /Rutis open failed/);
+  }
+  await second.call('close', { connectionId: secondLink.connectionId });
+  assert.deepEqual(await second.call('next', { connectionId: secondLink.connectionId }), { ended: true });
+  await second.stop();
+
+  const after = await native.call('session.submit', { sessionId, branchId: actualBranch, text: 'native still works' });
+  assert.ifError(after.error);
+  assert.ok(after.result.event.id);
+}
+
+for (const [configuration, product] of [['development', false], ['product', true]]) {
+  test(`the standalone Rutis mobile plugin recovers a committed input after App Server restart with the ${configuration} profile`, {
+    skip: windows || !process.env.DIM_TEST_MOBILE_APP_SERVER,
+    timeout: 90_000,
+  }, t => exerciseStandaloneMobilePlugin(t, product));
+}
