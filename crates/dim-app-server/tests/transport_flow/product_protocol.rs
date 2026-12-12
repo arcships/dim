@@ -2519,6 +2519,48 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
         .unwrap();
     assert_eq!(options.service_tier.as_deref(), Some("priority"));
     assert!(options.thinking.is_none());
+    {
+        let mut remote = Client::new_version(&server, false, 4).await;
+        assert!(
+            remote
+                .features
+                .as_array()
+                .unwrap()
+                .contains(&json!("session.model.update.expectedModel"))
+        );
+        let observed = remote.rpc("session.model.get", branch.clone()).await;
+        let mut guarded = json!({
+            "sessionId": sid, "branchId": "main",
+            "expectedModel": {
+                "providerId": "other", "modelId": "beta", "through": observed["result"]["through"]
+            },
+            "modelPreferences": {"reasoningEffort":"high"}
+        });
+        assert_eq!(
+            remote.rpc("session.model.update", guarded.clone()).await["error"]["data"]["appError"],
+            "configuration_superseded"
+        );
+        assert_eq!(adopted(), selected);
+        guarded["expectedModel"]["providerId"] =
+            observed["result"]["configuration"]["model"]["providerId"].clone();
+        assert_ok(&remote.rpc("session.model.update", guarded.clone()).await);
+        assert_eq!(
+            adopted()
+                .config
+                .unwrap()
+                .reasoning
+                .unwrap()
+                .effort
+                .as_deref(),
+            Some("high")
+        );
+        assert_ok(&client.rpc("session.model.update", json!({"sessionId":sid,"branchId":"main","modelPreferences":{"reasoningEffort":"low"}})).await);
+        assert_eq!(
+            remote.rpc("session.model.update", guarded).await["error"]["data"]["appError"],
+            "configuration_superseded"
+        );
+        assert_eq!(adopted(), selected);
+    }
     assert_eq!(client.rpc("session.model.update", json!({"sessionId":sid,"branchId":"main","modelPreferences":{"reasoningEffort":"low"}})).await["result"]["outcome"], "unchanged");
     assert_eq!(adopted(), selected);
     for fields in [

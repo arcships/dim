@@ -262,6 +262,7 @@ pub enum AgentOpError {
 #[derive(Default)]
 struct SessionSlot {
     gate: Arc<tokio::sync::Mutex<()>>,
+    model_updates: Arc<tokio::sync::Mutex<()>>,
     uses: AtomicUsize,
     acquired: AtomicU64,
     closing: AtomicBool,
@@ -1178,6 +1179,10 @@ impl AgentIndex {
             None => Ok(None),
         }
     }
+    pub(crate) async fn model_update(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        self.slot(id).model_updates.clone().lock_owned().await
+    }
+
     fn slot(&self, id: &str) -> Arc<SessionSlot> {
         self.directory
             .inner

@@ -12,6 +12,7 @@ type mobileControl struct {
 var mobileControls = []mobileControl{
 	{capability: mobileInputResumeCapability, native: []string{"session.create.launchId"}, requiresInput: true},
 	{mobileModelSelectCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}, true, true},
+	{mobileEffortCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate, "session.model.update.expectedModel"}, true, true},
 	{mobileCancelCapability, []string{mobileNativeStop}, false, true},
 	{mobileSteerCapability, []string{"session.submit", "session.input_lookup"}, false, true},
 	{mobileContextUsageCapability, []string{mobileNativeModelGet, "session.methods"}, true, true},
@@ -47,6 +48,9 @@ func negotiateMobileControls(request, features []string, policy *accountIOSPolic
 			continue
 		}
 		if control.capability == mobileForkAnchorCapability && !slices.Contains(request, mobileForkCapability) {
+			continue
+		}
+		if control.capability == mobileEffortCapability && !slices.Contains(request, mobileModelSelectCapability) {
 			continue
 		}
 		if control.capability == mobileCreateWorktreeCapability && !slices.Contains(request, mobileWorktreeGroupCapability) {

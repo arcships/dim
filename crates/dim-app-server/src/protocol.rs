@@ -396,8 +396,17 @@ pub struct StopExec {
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpectedModel {
+    pub provider_id: String,
+    pub model_id: String,
+    pub through: u64,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateModel {
     pub session_id: String,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub expected_model: Option<ExpectedModel>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub branch_id: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]

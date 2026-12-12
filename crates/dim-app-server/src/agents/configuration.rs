@@ -245,6 +245,7 @@ async fn adopt_profile(
         return Err(RpcError::invalid("branchId must not be empty"));
     }
     let _line = tree.line(branch_id.clone())?;
+    let _update = index.model_update(&scope.session_id()).await;
     let profile = index
         .host(Some(&agent_id))
         .ok_or_else(crate::protocol::agent_unknown)?

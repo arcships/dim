@@ -861,6 +861,7 @@ impl Connection {
                                                         STORE_SUBMIT_METHOD,
                                                     };
                                                     features.extend([
+                                                        "session.model.update.expectedModel",
                                                         STORE_SUBMIT_METHOD,
                                                         STORE_SUBMIT_ATTACHMENTS_FEATURE,
                                                     ]);
@@ -1923,17 +1924,48 @@ impl Connection {
                 Reply::SessionSkills(SessionSkillsResult { skills })
             }
             Call::ModelUpdate(p) => {
+                if p.expected_model.is_some()
+                    && (self.entry != Entry::Local
+                        || self.protocol_version() != 4
+                        || rpc.config.product_home.is_none()
+                        || p.branch_id.is_none()
+                        || p.provider_id.is_some()
+                        || p.model_id.is_some()
+                        || p.startup.is_some()
+                        || p.model_preferences.is_empty())
+                {
+                    return Err(RpcError::invalid(
+                        "expectedModel requires a local v4 branch preference update",
+                    ));
+                }
                 let branch = match p.branch_id {
                     Some(branch) => branch,
                     None => self.unnamed_branch(session).map_err(RpcError::from)?,
                 };
                 let route_owner = rpc.ctx.get::<crate::provider::ProviderService>();
-                let current = session
-                    .line(&branch)
-                    .map(|owner| {
-                        owner.get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
-                    })?
-                    .and_then(|state| state.configuration);
+                let _update = rpc.index.model_update(session.id()).await;
+                let current = if let Some(expected) = p.expected_model {
+                    use dim_agent_capabilities::prompt::{Prompt, adopted_configuration};
+                    let prompt = session.line(&branch)?.service::<Prompt>()?;
+                    let (adopted, through) = adopted_configuration(&prompt).await?;
+                    if through != expected.through
+                        || !adopted.as_ref().is_some_and(|model| {
+                            model.provider_id == expected.provider_id
+                                && model.model_id == expected.model_id
+                        })
+                    {
+                        return Err(RpcError::service(
+                            "configuration_superseded",
+                            "The branch or model has changed",
+                        ));
+                    }
+                    adopted
+                } else {
+                    session
+                        .line(&branch)?
+                        .get::<dim_agent_capabilities::prompt_state::PromptSnapshot>()
+                        .and_then(|state| state.configuration)
+                };
                 let scoped_target = p.startup.is_none() && p.provider_id.is_some();
                 if p.require_expired_route
                     && (self.entry != Entry::Local || !scoped_target || p.model_id.is_none())
@@ -2153,12 +2185,7 @@ impl Connection {
                                 ),
                             ));
                         }
-                        use dim_agent_capabilities::prompt_state::PromptSnapshot;
-                        let state = session
-                            .line(&branch)?
-                            .get::<PromptSnapshot>()
-                            .ok_or_else(RpcError::reloading)?;
-                        let current = state.configuration.ok_or_else(|| {
+                        let current = current.clone().ok_or_else(|| {
                             RpcError::invalid(
                                 "No model configuration is adopted; supply providerId and modelId",
                             )
