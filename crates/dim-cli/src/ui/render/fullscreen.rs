@@ -4190,7 +4190,7 @@ mod tests {
                 let ch = rest.chars().next().unwrap();
                 let ch_len = ch.len_utf8();
                 let before = (self.emu.cy, self.emu.cx, self.emu.wrap_pending);
-                self.emu.feed(rest[..ch_len].as_bytes());
+                self.emu.feed(&rest.as_bytes()[..ch_len]);
                 if self.emu.wrap_pending
                     && self.emu.cx == last_col
                     && (self.emu.cy, self.emu.cx, self.emu.wrap_pending) != before
