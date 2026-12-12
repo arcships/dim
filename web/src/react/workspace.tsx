@@ -923,7 +923,13 @@ function ConversationActionDialog({ action, close, run }: {
                     value={titleDraft} readOnly={busy}
                     aria-invalid={titleError !== "" || undefined}
                     aria-describedby={titleError ? titleErrorId : undefined}
-                    onChange={(event) => setTitleDraft(event.target.value)} />
+                    onChange={(event) => setTitleDraft(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key !== "Enter") return
+                      event.preventDefault()
+                      if (event.nativeEvent.isComposing || event.keyCode === 229 || event.shiftKey || event.altKey) return
+                      event.currentTarget.form?.requestSubmit()
+                    }} />
                   {titleError && <p id={titleErrorId} className="rw-error" role="alert">{titleError}</p>}
                 </div>}
                 <div className="rw-composer rw-new-composer">
