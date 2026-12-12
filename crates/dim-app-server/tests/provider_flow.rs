@@ -11391,7 +11391,10 @@ async fn an_edited_merged_limit_stays_edited() {
         .collect();
     assert_eq!(
         suppliers,
-        [("contextWindow", "aihubmix"), ("maxOutputTokens", "qiniu")],
+        [
+            ("contextWindow", "aihubmix"),
+            ("maxOutputTokens", "siliconflow-com")
+        ],
         "{ID}: the merge names the seller of each limit"
     );
 
@@ -11423,7 +11426,7 @@ async fn an_edited_merged_limit_stays_edited() {
         .collect();
     assert_eq!(
         suppliers,
-        [("maxOutputTokens", "qiniu")],
+        [("maxOutputTokens", "siliconflow-com")],
         "{ID}: the edit dropped the window's record and kept the other's"
     );
 
