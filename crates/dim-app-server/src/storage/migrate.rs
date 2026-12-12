@@ -989,9 +989,14 @@ pub(super) fn prepare_store_with_progress(
     match migrate_store_inner(path, None, fault, progress) {
         Ok(_) => Ok(true),
         Err(failure) => {
-            let backup = from
-                .map(|from| sibling_with_suffix(path, &format!(".v{from}.bak")))
-                .filter(|backup| backup.is_file());
+            let (from, backup) = match read_pending_cutover(path) {
+                Ok(Some(cutover)) => {
+                    let backup = cutover.backup.is_file().then_some(cutover.backup);
+                    (backup.is_some().then_some(cutover.from), backup)
+                }
+                Ok(None) => (from, None),
+                Err(_) => (None, None),
+            };
             super::sqlite::write_startup_failure(
                 path,
                 super::sqlite::StartupFailure::MigrationFailed {
