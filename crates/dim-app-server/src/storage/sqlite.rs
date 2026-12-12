@@ -1,7 +1,7 @@
 use super::reclaim::Reclaimed;
-use dim_agent_runtime::{AgentError, Result, panic_message};
+use dim_agent_runtime::{AgentError, ExternalProgress, Result, panic_message};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use rutis::host::{CtxHost, ErrorKind};
+use rutis::host::{CtxHost, ErrorKind, FiberState};
 use rutis::{Ctx, Plugin};
 use rutis_bridge::session::{
     Error as BridgeError, HostDispatch, Reply, Value as BridgeValue, host_key,
@@ -1655,6 +1655,8 @@ impl SqliteStorage {
             session_postgres_store,
             super::OfflineMigration::Allow,
             || Ok(()),
+            None,
+            super::migrate::MigrationProgress::new(None),
         )
     }
 
@@ -1664,6 +1666,8 @@ impl SqliteStorage {
         session_postgres_store: Option<&str>,
         offline_migration: super::OfflineMigration,
         admit_target: impl FnOnce() -> Result<()>,
+        migration_fault: Option<fn(&str) -> Result<()>>,
+        migration_progress: super::migrate::MigrationProgress,
     ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
@@ -1694,13 +1698,25 @@ impl SqliteStorage {
             }
         };
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
-        if let Err(failure) = super::migrate::prepare_store(&path, offline_migration, None) {
-            return Err(storage(format!(
-                "native store at {} could not be migrated to v{FORMAT}: {failure}",
-                path.display()
-            )));
-        }
+        migration_progress.cancel().checkpoint()?;
+        let mut migrated = match super::migrate::prepare_store_with_progress(
+            &path,
+            offline_migration,
+            migration_fault,
+            &migration_progress,
+        ) {
+            Ok(migrated) => migrated,
+            Err(failure) => {
+                return Err(storage(format!(
+                    "native store at {} could not be migrated to v{FORMAT}: {failure}",
+                    path.display()
+                )));
+            }
+        };
+        migration_progress.cancel().checkpoint()?;
         let mut connection = Connection::open(&path).map_err(storage)?;
+        let opening_progress = &migration_progress;
+        opening_progress.watch(&mut connection)?;
         functions(&connection)?;
         connection.busy_handler(Some(busy)).map_err(storage)?;
         connection
@@ -1746,6 +1762,7 @@ impl SqliteStorage {
                 return Err(unsupported_version());
             }
             if version < FORMAT {
+                migrated = true;
                 upgrade_additive_format_in_place(&connection, version)?;
                 if known_format(&schema(&connection)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
                     return Err(storage("upgraded native store has an unexpected schema"));
@@ -1777,14 +1794,23 @@ impl SqliteStorage {
         if needs_binding {
             super::binding::require_empty_sessions(&connection)?;
         }
+        migration_progress.cancel().checkpoint()?;
         admit_target()?;
-        connection.execute_batch("COMMIT").map_err(storage)?;
+        migration_progress.cancel().checkpoint()?;
+        {
+            let _lease = migrated.then(|| migration_progress.lease(store_bytes(&path)));
+            connection.execute_batch("COMMIT").map_err(storage)?;
+        }
         if let Some(id) = session_postgres_store.filter(|_| needs_binding) {
             super::binding::claim(&path, id)?;
         }
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
-            .map_err(storage)?;
+        {
+            let _lease = migrated.then(|| migration_progress.lease(store_bytes(&path)));
+            connection
+                .pragma_update(None, "journal_mode", "WAL")
+                .map_err(storage)?;
+        }
+        migration_progress.cancel().checkpoint()?;
         connection
             .pragma_update(None, "synchronous", "FULL")
             .map_err(storage)?;
@@ -1805,6 +1831,7 @@ impl SqliteStorage {
             .pragma_update(None, "fullfsync", true)
             .map_err(storage)?;
         let _ = std::fs::remove_file(startup_note_path(&path));
+        opening_progress.unwatch(&mut connection)?;
         let readers = Readers::demand();
         Ok(Arc::new(Self {
             defaults: Mutex::default(),
@@ -2255,6 +2282,45 @@ impl SqliteStorage {
         })
     }
 
+    fn close_blocking(&self) -> Result<()> {
+        self.admission.lock().unwrap().closed = true;
+        let mut readers = self
+            .readers
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while let Some(connection) = readers.idle.pop() {
+            if let Err((connection, failure)) = connection.close() {
+                readers.idle.push(connection);
+                return Err(storage(failure));
+            }
+            readers.open -= 1;
+        }
+        drop(readers);
+        let mut guard = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(connection) = guard.take() {
+            if let Ok(false) = connection.is_readonly("main")
+                && let Err(error) =
+                    connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            {
+                tracing::error!(db_path = %self.path.display(), phase = "close", pid = std::process::id(), %error, "storage.transaction");
+            }
+            if let Err((connection, failure)) = connection.close() {
+                *guard = Some(connection);
+                return Err(storage(failure));
+            }
+        }
+        let mut admission = self.admission.lock().unwrap();
+        if let Some(lease) = &admission.lease {
+            lease.0.unlock().map_err(storage)?;
+        }
+        admission.lease.take();
+        Ok(())
+    }
+
     pub async fn close(self: &Arc<Self>) -> Result<()> {
         self.admission.lock().unwrap().closed = true;
         let db = self.clone();
@@ -2268,45 +2334,9 @@ impl SqliteStorage {
                 }
                 idle.await;
             }
-            tokio::task::spawn_blocking(move || {
-                let mut readers = db
-                    .readers
-                    .state
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                while let Some(connection) = readers.idle.pop() {
-                    if let Err((connection, failure)) = connection.close() {
-                        readers.idle.push(connection);
-                        return Err(storage(failure));
-                    }
-                    readers.open -= 1;
-                }
-                drop(readers);
-                let mut guard = db
-                    .connection
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if let Some(connection) = guard.take() {
-                    if let Ok(false) = connection.is_readonly("main")
-                        && let Err(error) =
-                            connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
-                    {
-                        tracing::error!(db_path = %db.path.display(), phase = "close", pid = std::process::id(), %error, "storage.transaction");
-                    }
-                    if let Err((connection, failure)) = connection.close() {
-                        *guard = Some(connection);
-                        return Err(storage(failure));
-                    }
-                }
-                let mut admission = db.admission.lock().unwrap();
-                if let Some(lease) = &admission.lease {
-                    lease.0.unlock().map_err(storage)?;
-                }
-                admission.lease.take();
-                Ok(())
-            })
-            .await
-            .map_err(storage)?
+            tokio::task::spawn_blocking(move || db.close_blocking())
+                .await
+                .map_err(storage)?
         })
         .await
         .map_err(storage)?
@@ -2742,12 +2772,61 @@ fn storage_failure(error: AgentError) -> BridgeError {
     rutis_bridge::exports::failure("StorageError", code, error.to_string(), None)
 }
 
+const SHUTDOWN_OBSERVE_INTERVAL: Duration = Duration::from_millis(50);
+const OPEN_CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(10);
+
+async fn shutdown_observed(ctx: &Ctx) {
+    let cancelled = ctx.cancelled();
+    tokio::pin!(cancelled);
+    loop {
+        if ctx.is_shutting_down() {
+            return;
+        }
+        tokio::select! {
+            () = &mut cancelled => return,
+            () = tokio::time::sleep(SHUTDOWN_OBSERVE_INTERVAL) => {}
+        }
+    }
+}
+
+fn open_failed(error: impl std::fmt::Display) -> rutis::Error {
+    rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into()))
+}
+
+async fn close_storage_within_budget(
+    db_path: &Path,
+    db: Arc<SqliteStorage>,
+    budget: Duration,
+) -> std::result::Result<(), rutis::Error> {
+    let (closed, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let result = db.close_blocking();
+        let _ = closed.send(result);
+    });
+    match tokio::time::timeout(budget, rx).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(error))) => Err(open_failed(error)),
+        Ok(Err(_)) => Err(open_failed(
+            "the store close ended without reporting a result",
+        )),
+        Err(_) => {
+            let message = format!(
+                "the store close kept the database locked past the {budget:?} cancellation budget; the next startup recovers through the cutover journal",
+            );
+            tracing::error!(db_path = %db_path.display(), "{message}");
+            Err(open_failed(message))
+        }
+    }
+}
+
 pub struct SqliteStoragePlugin {
     path: PathBuf,
     session_postgres_store: Option<Arc<super::PostgresStorage>>,
     output_root: Option<PathBuf>,
     offline_migration: super::OfflineMigration,
     assembly: Option<Arc<AssemblyProgress>>,
+    startup_progress: Option<ExternalProgress>,
+    migration_fault: Option<fn(&str) -> Result<()>>,
 }
 impl SqliteStoragePlugin {
     pub fn new(path: PathBuf) -> Self {
@@ -2757,7 +2836,17 @@ impl SqliteStoragePlugin {
             output_root: None,
             offline_migration: super::OfflineMigration::Allow,
             assembly: None,
+            startup_progress: None,
+            migration_fault: None,
         }
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_testing_migration_fault(
+        mut self,
+        migration_fault: Option<fn(&str) -> Result<()>>,
+    ) -> Self {
+        self.migration_fault = migration_fault;
+        self
     }
     pub(crate) fn with_offline_migration(
         mut self,
@@ -2781,6 +2870,153 @@ impl SqliteStoragePlugin {
         self.assembly = Some(assembly);
         self
     }
+    pub(crate) fn with_startup_progress(mut self, startup_progress: ExternalProgress) -> Self {
+        self.startup_progress = Some(startup_progress);
+        self
+    }
+
+    async fn apply_with_close_budget(
+        &self,
+        ctx: &Ctx,
+        close_budget: Duration,
+        #[cfg(test)] before_provide: Option<BeforeProvideHook>,
+    ) -> rutis::Result {
+        let path = self.path.clone();
+        let output_root = self.output_root.clone();
+        let session_postgres_store = self.session_postgres_store.clone();
+        let offline_migration = self.offline_migration;
+        let startup_progress = self.startup_progress.clone();
+        let migration_fault = self.migration_fault;
+        let runtime = tokio::runtime::Handle::current();
+        let migration_cancel = super::migrate::MigrationCancel::default();
+        let cancelling = migration_cancel.clone();
+        let (opened, mut rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let pg = session_postgres_store.as_deref();
+            let result = SqliteStorage::open_admitting(
+                path,
+                output_root,
+                pg.map(super::PostgresStorage::store_id),
+                offline_migration,
+                || match pg {
+                    Some(pg) => runtime.block_on(pg.admit()),
+                    None => Ok(()),
+                },
+                migration_fault,
+                super::migrate::MigrationProgress::with_cancel(
+                    startup_progress,
+                    migration_cancel.clone(),
+                ),
+            );
+            let result = match result {
+                Ok(db) if migration_cancel.is_cancelled() => {
+                    let _ = db.close_blocking();
+                    Err(storage("the store open was cancelled during shutdown"))
+                }
+                other => other,
+            };
+            if let Err(Ok(db)) = opened.send(result) {
+                let _ = db.close_blocking();
+            }
+        });
+        struct CancelOnDrop {
+            cancel: super::migrate::MigrationCancel,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.cancel.cancel();
+                }
+            }
+        }
+        let mut cancel_guard = CancelOnDrop {
+            cancel: cancelling.clone(),
+            armed: true,
+        };
+        let db = tokio::select! {
+            biased;
+            () = shutdown_observed(ctx) => {
+                cancel_guard.armed = false;
+                cancelling.cancel();
+                let cancel_deadline = tokio::time::Instant::now() + close_budget;
+                match tokio::time::timeout_at(cancel_deadline, &mut rx).await {
+                    Ok(Ok(Ok(db))) => {
+                        let remaining =
+                            cancel_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        close_storage_within_budget(&self.path, db, remaining).await?;
+                        return Err(open_failed(
+                            "the store open was cancelled during shutdown",
+                        ));
+                    }
+                    Ok(Ok(Err(error))) => {
+                        return Err(open_failed(error));
+                    }
+                    Ok(Err(_)) => {
+                        return Err(open_failed(
+                            "the store open ended without reporting a result",
+                        ));
+                    }
+                    Err(_) => {
+                        let message = format!(
+                            "the store open kept the database locked past the {close_budget:?} cancellation budget; the next startup recovers through the cutover journal",
+                        );
+                        tracing::error!(db_path = %self.path.display(), "{message}");
+                        return Err(open_failed(message));
+                    }
+                }
+            }
+            opened = &mut rx => {
+                cancel_guard.armed = false;
+                opened
+                    .map_err(|_| open_failed("the store open ended without reporting a result"))?
+                    .map_err(open_failed)?
+            }
+        };
+        let instance = ctx.instance();
+        let loading_view = ctx
+            .diagnostics()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.instance == instance)
+            .and_then(|plugin| ctx.view(plugin.id))
+            .and_then(|view| {
+                let (seq, snapshot) = view.sequenced_state();
+                (snapshot.state == FiberState::Loading).then_some((view, snapshot.generation, seq))
+            });
+        let close_path = self.path.clone();
+        let owned = db.clone();
+        if let Err(error) = ctx.effect(move || async move {
+            let activated = loading_view.is_some_and(|(view, generation, loading_seq)| {
+                let (seq, snapshot) = view.sequenced_state();
+                snapshot.generation == generation && seq >= loading_seq.saturating_add(2)
+            });
+            if activated {
+                owned.close().await.map_err(Into::into)
+            } else {
+                close_storage_within_budget(&close_path, owned, close_budget).await
+            }
+        }) {
+            close_storage_within_budget(&self.path, db, close_budget).await?;
+            return Err(error);
+        }
+        #[cfg(test)]
+        if let Some(before_provide) = before_provide {
+            before_provide(&db);
+        }
+        ctx.provide_at(
+            host_key("sqliteStorage"),
+            Arc::new(SqliteFace(db.clone())) as Arc<dyn HostDispatch>,
+        )?;
+        ctx.provide_as::<SqliteStorage>(db)?;
+        if ctx.is_shutting_down() {
+            return Err(open_failed("the store open was cancelled during shutdown"));
+        }
+        if let Some(assembly) = &self.assembly {
+            assembly.store_opened();
+        }
+        Ok(())
+    }
 }
 impl Plugin for SqliteStoragePlugin {
     type Deps = ();
@@ -2788,42 +3024,411 @@ impl Plugin for SqliteStoragePlugin {
         "SqliteStorage"
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-        let path = self.path.clone();
-        let output_root = self.output_root.clone();
-        let session_postgres_store = self.session_postgres_store.clone();
-        let offline_migration = self.offline_migration;
-        let storage = tokio::task::spawn_blocking(move || {
-            let pg = session_postgres_store.as_deref();
-            SqliteStorage::open_admitting(
-                path,
-                output_root,
-                pg.map(super::PostgresStorage::store_id),
-                offline_migration,
-                || match pg {
-                    Some(pg) => tokio::runtime::Handle::current().block_on(pg.admit()),
-                    None => Ok(()),
-                },
-            )
-        })
+        self.apply_with_close_budget(
+            ctx,
+            OPEN_CANCEL_JOIN_BUDGET,
+            #[cfg(test)]
+            None,
+        )
         .await
-        .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))??;
-        if let Some(assembly) = &self.assembly {
-            assembly.store_opened();
-        }
-        let owned = storage.clone();
-        if let Err(error) =
-            ctx.effect(move || async move { owned.close().await.map_err(Into::into) })
-        {
-            storage.close().await?;
-            return Err(error);
-        }
-        ctx.provide_at(
-            host_key("sqliteStorage"),
-            Arc::new(SqliteFace(storage.clone())) as Arc<dyn HostDispatch>,
-        )?;
-        ctx.provide_as::<SqliteStorage>(storage)?;
-        Ok(())
     }
 }
 
 pub(super) use storage as error;
+
+#[cfg(test)]
+#[tokio::test]
+async fn an_ordinary_v64_open_does_not_arm_a_migration_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let existing = SqliteStorage::open(path.clone()).unwrap();
+    existing.close().await.unwrap();
+
+    let external = ExternalProgress::testing();
+    let reopened = SqliteStorage::open_admitting(
+        path,
+        None,
+        None,
+        super::OfflineMigration::Allow,
+        || Ok(()),
+        None,
+        super::migrate::MigrationProgress::new(Some(external.clone())),
+    )
+    .unwrap();
+    assert_eq!(
+        external.last(),
+        None,
+        "opening an existing v64 store must not arm or release a migration lease"
+    );
+    reopened.close().await.unwrap();
+}
+
+#[cfg(test)]
+type BeforeProvideHook = Box<dyn FnOnce(&SqliteStorage) + Send>;
+
+#[cfg(test)]
+type AfterApplyHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+type CloseBlockerGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
+
+#[cfg(test)]
+struct HoldOnDrop(CloseBlockerGate);
+
+#[cfg(test)]
+impl HoldOnDrop {
+    fn keep(&self) -> i64 {
+        1
+    }
+}
+
+#[cfg(test)]
+impl Drop for HoldOnDrop {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut state = lock.lock().unwrap();
+        state.0 = true;
+        cv.notify_all();
+        while !state.1 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+struct ReleaseOnDrop(CloseBlockerGate);
+
+#[cfg(test)]
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn close_blocker_gate() -> (CloseBlockerGate, ReleaseOnDrop) {
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let release = ReleaseOnDrop(gate.clone());
+    (gate, release)
+}
+
+#[cfg(test)]
+fn install_close_blocker(db: &SqliteStorage, gate: CloseBlockerGate) {
+    let hold = HoldOnDrop(gate);
+    let guard = db.connection.lock().unwrap();
+    let connection = guard.as_ref().unwrap();
+    connection
+        .create_scalar_function(
+            "dim_test_hold_close",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            move |_| Ok(hold.keep()),
+        )
+        .unwrap();
+}
+
+#[cfg(test)]
+fn wait_for_close_blocker_entry(gate: &CloseBlockerGate) {
+    let (lock, cv) = gate.as_ref();
+    let mut state = lock.lock().unwrap();
+    while !state.0 {
+        state = cv.wait(state).unwrap();
+    }
+}
+
+#[cfg(test)]
+async fn wait_for_database_unlock(canonical: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Ok(lease)) = try_lock_database(canonical) {
+            drop(lease);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "once the blocked close unblocks, the thread must finish closing and release the lease"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(test)]
+struct HookedSqliteStoragePlugin {
+    inner: SqliteStoragePlugin,
+    close_budget: Duration,
+    before_provide: Mutex<Option<BeforeProvideHook>>,
+    after_apply: Mutex<Option<AfterApplyHook>>,
+}
+
+#[cfg(test)]
+impl Plugin for HookedSqliteStoragePlugin {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "SqliteStorage"
+    }
+    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        let before_provide = self.before_provide.lock().unwrap().take();
+        let outcome = self
+            .inner
+            .apply_with_close_budget(ctx, self.close_budget, before_provide)
+            .await;
+        if outcome.is_ok()
+            && let Some(after_apply) = self.after_apply.lock().unwrap().take()
+        {
+            after_apply();
+        }
+        outcome
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn close_storage_within_budget_times_out_while_keeping_the_lease_locked() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let db = SqliteStorage::open(path.clone()).unwrap();
+    let canonical = db.path.clone();
+
+    let (gate, release) = close_blocker_gate();
+    install_close_blocker(&db, gate.clone());
+
+    let started = Instant::now();
+    let failure = close_storage_within_budget(&canonical, db, Duration::from_millis(200))
+        .await
+        .expect_err("a blocked close must fail once the cancellation budget expires");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bounded close must return near its budget: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        failure.to_string().contains("cancellation budget"),
+        "bounded close timeout must report the cancellation budget: {failure}"
+    );
+    tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || wait_for_close_blocker_entry(&gate)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(try_lock_database(&canonical).unwrap(), Err(())),
+        "the hung close thread must keep the database lease locked until close completes"
+    );
+    drop(release);
+    wait_for_database_unlock(&canonical).await;
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_before_provide_bounds_the_registered_close_effect() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let seed = SqliteStorage::open(path.clone()).unwrap();
+    let canonical = seed.path.clone();
+    seed.close().await.unwrap();
+
+    let captured_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_errors = captured_errors.clone();
+    let root = Ctx::root_with_sink(
+        tokio::runtime::Handle::current(),
+        Arc::new(move |error| {
+            sink_errors.lock().unwrap().push(error.to_string());
+        }),
+    );
+    let (gate, release) = close_blocker_gate();
+    let blocker_gate = gate.clone();
+    let (hook_tx, hook_rx) = tokio::sync::oneshot::channel();
+    let shutdown_root = root.clone();
+    let _plugin = root.plugin(HookedSqliteStoragePlugin {
+        inner: SqliteStoragePlugin::new(path),
+        close_budget: Duration::from_millis(200),
+        before_provide: Mutex::new(Some(Box::new(move |db| {
+            install_close_blocker(db, blocker_gate);
+            let _ = hook_tx.send(shutdown_root.shutdown());
+        }))),
+        after_apply: Mutex::new(None),
+    });
+
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), hook_rx)
+        .await
+        .expect("the storage plugin must reach the post-effect pre-provide point")
+        .expect("the pre-provide hook must run");
+
+    let started = Instant::now();
+    let shutdown_result = match tokio::time::timeout(Duration::from_secs(2), shutdown).await {
+        Ok(result) => result,
+        Err(_) => {
+            drop(release);
+            let _ = root.shutdown().await;
+            panic!(
+                "root shutdown after a failed provide must stay within the cancellation budget instead of waiting unboundedly on close"
+            );
+        }
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "root shutdown must finish near the cancellation budget: {:?}",
+        started.elapsed()
+    );
+    let mut reported = captured_errors.lock().unwrap().clone();
+    if let Err(error) = shutdown_result {
+        reported.push(error.to_string());
+    }
+    assert!(
+        reported
+            .iter()
+            .any(|message| message.contains("cancellation budget")),
+        "a blocked close after a failed provide must report the cancellation budget: {reported:?}"
+    );
+    tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || wait_for_close_blocker_entry(&gate)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(try_lock_database(&canonical).unwrap(), Err(())),
+        "the hung close thread must keep the database lease locked until close completes"
+    );
+    drop(release);
+    wait_for_database_unlock(&canonical).await;
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_published_store_still_uses_unbounded_close_on_normal_shutdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let seed = SqliteStorage::open(path.clone()).unwrap();
+    let canonical = seed.path.clone();
+    seed.close().await.unwrap();
+
+    let root = Ctx::root().unwrap();
+    let (gate, release) = close_blocker_gate();
+    let blocker_gate = gate.clone();
+    let plugin = root.plugin(HookedSqliteStoragePlugin {
+        inner: SqliteStoragePlugin::new(path),
+        close_budget: Duration::from_millis(200),
+        before_provide: Mutex::new(Some(Box::new(move |db| {
+            install_close_blocker(db, blocker_gate);
+        }))),
+        after_apply: Mutex::new(None),
+    });
+    (&plugin)
+        .await
+        .expect("the storage plugin must publish normally when shutdown is not running");
+    assert!(
+        root.get::<SqliteStorage>().is_some(),
+        "a published storage plugin must expose SqliteStorage"
+    );
+
+    let shutdown = tokio::spawn(root.shutdown());
+    tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || wait_for_close_blocker_entry(&gate)
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "normal shutdown of a published store must not abort at the startup cancellation budget"
+    );
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("normal shutdown must finish once the close unblocks")
+        .unwrap()
+        .expect("normal shutdown must succeed cleanly after close finishes");
+    wait_for_database_unlock(&canonical).await;
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_after_apply_before_activation_bounds_the_registered_close_effect() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let seed = SqliteStorage::open(path.clone()).unwrap();
+    let canonical = seed.path.clone();
+    seed.close().await.unwrap();
+
+    let captured_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_errors = captured_errors.clone();
+    let root = Ctx::root_with_sink(
+        tokio::runtime::Handle::current(),
+        Arc::new(move |error| {
+            sink_errors.lock().unwrap().push(error.to_string());
+        }),
+    );
+    let (gate, release) = close_blocker_gate();
+    let blocker_gate = gate.clone();
+    let (hook_tx, hook_rx) = tokio::sync::oneshot::channel();
+    let shutdown_root = root.clone();
+    let plugin = root.plugin(HookedSqliteStoragePlugin {
+        inner: SqliteStoragePlugin::new(path),
+        close_budget: Duration::from_millis(200),
+        before_provide: Mutex::new(Some(Box::new(move |db| {
+            install_close_blocker(db, blocker_gate);
+        }))),
+        after_apply: Mutex::new(Some(Box::new(move || {
+            let _ = hook_tx.send(shutdown_root.shutdown());
+        }))),
+    });
+
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), hook_rx)
+        .await
+        .expect("the storage plugin must reach the post-apply pre-activation point")
+        .expect("the post-apply hook must run");
+
+    let started = Instant::now();
+    let shutdown_result = match tokio::time::timeout(Duration::from_secs(2), shutdown).await {
+        Ok(result) => result,
+        Err(_) => {
+            drop(release);
+            let _ = root.shutdown().await;
+            panic!(
+                "root shutdown after apply returned Ok before activation must stay within the cancellation budget instead of waiting unboundedly on close"
+            );
+        }
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "root shutdown must finish near the cancellation budget: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        plugin.state().state,
+        FiberState::Disposed,
+        "a plugin closed before activation must unload to Disposed"
+    );
+    assert!(
+        root.get::<SqliteStorage>().is_none(),
+        "a plugin closed before activation must not leave SqliteStorage available"
+    );
+    let mut reported = captured_errors.lock().unwrap().clone();
+    if let Err(error) = shutdown_result {
+        reported.push(error.to_string());
+    }
+    assert!(
+        reported
+            .iter()
+            .any(|message| message.contains("cancellation budget")),
+        "a blocked close after post-apply pre-activation shutdown must report the cancellation budget: {reported:?}"
+    );
+    tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || wait_for_close_blocker_entry(&gate)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(try_lock_database(&canonical).unwrap(), Err(())),
+        "the hung close thread must keep the database lease locked until close completes"
+    );
+    drop(release);
+    wait_for_database_unlock(&canonical).await;
+}

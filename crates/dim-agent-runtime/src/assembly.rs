@@ -79,12 +79,49 @@ fn notify_progress(report: &Mutex<Option<ProgressReport>>) {
     }
 }
 
+#[derive(Default)]
+struct ExternalState {
+    reported: Option<tokio::time::Instant>,
+    lease_deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone)]
+pub struct ExternalProgress(Arc<Mutex<ExternalState>>);
+
+impl ExternalProgress {
+    pub fn report(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.reported = Some(tokio::time::Instant::now());
+    }
+
+    pub fn lease(&self, budget: Duration) {
+        let mut state = self.0.lock().unwrap();
+        state.lease_deadline = Some(tokio::time::Instant::now() + budget);
+    }
+
+    pub fn release(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.lease_deadline = None;
+        state.reported = Some(tokio::time::Instant::now());
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn testing() -> Self {
+        Self(Arc::new(Mutex::new(ExternalState::default())))
+    }
+
+    #[cfg(feature = "testing")]
+    pub fn last(&self) -> Option<tokio::time::Instant> {
+        self.0.lock().unwrap().reported
+    }
+}
+
 pub struct StartupProgress {
     ctx: Ctx,
-    started: tokio::time::Instant,
     timeout: Duration,
     active: Arc<Mutex<HashMap<OpeningAdvanced, tokio::time::Instant>>>,
     report: Arc<Mutex<Option<ProgressReport>>>,
+    external: Arc<Mutex<ExternalState>>,
     listeners: Vec<rutis::Disposer>,
 }
 
@@ -94,7 +131,6 @@ impl StartupProgress {
         let changes = active.clone();
         let report = Arc::new(Mutex::new(None));
         let reports = report.clone();
-        let started = tokio::time::Instant::now();
         let listener = ctx.on_sync::<FiberStatusChanged>(move |event, _| {
             if event.to == FiberState::Active {
                 let inserted = {
@@ -115,10 +151,10 @@ impl StartupProgress {
         })?;
         let mut progress = Self {
             ctx: ctx.clone(),
-            started,
             timeout,
             active,
             report,
+            external: Arc::new(Mutex::new(ExternalState::default())),
             listeners: vec![listener],
         };
         let changes = progress.active.clone();
@@ -140,24 +176,31 @@ impl StartupProgress {
         *self.report.lock().unwrap() = Some(Arc::new(report));
     }
 
+    pub fn external(&self) -> ExternalProgress {
+        ExternalProgress(self.external.clone())
+    }
+
     pub async fn wait<F: std::future::Future>(
         &mut self,
         future: F,
         roots: impl Fn() -> Vec<PluginId>,
     ) -> Option<F::Output> {
         tokio::pin!(future);
-        let mut deadline = self.started + self.timeout;
+        let started = tokio::time::Instant::now();
+        let mut deadline = started + self.timeout;
         loop {
+            let wake = deadline.min(tokio::time::Instant::now() + self.timeout);
             tokio::select! {
                 biased;
                 result = &mut future => return Some(result),
-                _ = tokio::time::sleep_until(deadline) => {}
+                _ = tokio::time::sleep_until(wake) => {}
             }
             let snapshot = self.ctx.diagnostics();
             let members: HashSet<_> = roots()
                 .into_iter()
                 .flat_map(|id| subtree(&snapshot, id))
                 .collect();
+            let now = tokio::time::Instant::now();
             let last = {
                 let active = self.active.lock().unwrap();
                 let by_plugin = members
@@ -174,10 +217,18 @@ impl StartupProgress {
                     .chain(by_instance)
                     .copied()
                     .max()
-                    .unwrap_or(self.started)
+                    .unwrap_or(started)
             };
+            let external = self.external.lock().unwrap();
             deadline = last + self.timeout;
-            if deadline <= tokio::time::Instant::now() {
+            if let Some(reported) = external.reported {
+                deadline = deadline.max(reported + self.timeout);
+            }
+            if let Some(lease_deadline) = external.lease_deadline {
+                deadline = deadline.max(lease_deadline);
+            }
+            drop(external);
+            if deadline <= now {
                 return None;
             }
         }
@@ -2195,5 +2246,125 @@ fn without(error: Arc<ErrorKind>, known: &[Arc<ErrorKind>]) -> Option<Arc<ErrorK
         1 => rest.pop(),
         n if n == errors.len() => Some(error),
         _ => Some(Arc::new(ErrorKind::Aggregate { errors: rest })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rutis::Plugin;
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PendingPlugin;
+
+    impl Plugin for PendingPlugin {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "opening.pending"
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            ctx.cancelled().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewal_before_the_deadline_is_not_dropped_when_delayed_past_it() {
+        let root = Ctx::root().unwrap();
+        let view = root.plugin(PendingPlugin);
+        let plugin_id = view.id;
+        let timeout = Duration::from_millis(400);
+        let mut progress = StartupProgress::new(&root, timeout).unwrap();
+        let external = progress.external.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = Mutex::new(Some(done_tx));
+        let holder = Mutex::new(None::<std::thread::JoinHandle<()>>);
+        let calls = AtomicUsize::new(0);
+        let handle = tokio::runtime::Handle::current();
+
+        let root_for_initial = root.clone();
+        let initial = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let _ = root_for_initial.emit(OpeningAdvanced::Plugin(plugin_id));
+        });
+
+        let root_for_renew = root.clone();
+        let outcome = progress
+            .wait(
+                async move {
+                    let _ = done_rx.await;
+                },
+                || {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        let gate = Arc::new((Mutex::new(0u8), Condvar::new()));
+                        let gate_holder = gate.clone();
+                        let gate_timer = gate.clone();
+                        let external_holder = external.clone();
+                        let root_holder = root_for_renew.clone();
+                        let thread = std::thread::spawn(move || {
+                            let _guard = external_holder.lock().unwrap();
+                            {
+                                let (lock, cv) = &*gate_holder;
+                                let mut stage = lock.lock().unwrap();
+                                *stage = 1;
+                                cv.notify_all();
+                                while *stage < 2 {
+                                    stage = cv.wait(stage).unwrap();
+                                }
+                            }
+                            let _ = root_holder.emit(OpeningAdvanced::Plugin(plugin_id));
+                            {
+                                let (lock, cv) = &*gate_holder;
+                                let mut stage = lock.lock().unwrap();
+                                while *stage < 3 {
+                                    stage = cv.wait(stage).unwrap();
+                                }
+                            }
+                        });
+                        *holder.lock().unwrap() = Some(thread);
+                        {
+                            let (lock, cv) = &*gate;
+                            let mut stage = lock.lock().unwrap();
+                            while *stage < 1 {
+                                stage = cv.wait(stage).unwrap();
+                            }
+                        }
+                        handle.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            {
+                                let (lock, cv) = &*gate_timer;
+                                *lock.lock().unwrap() = 2;
+                                cv.notify_all();
+                            }
+                            tokio::time::sleep(Duration::from_millis(160)).await;
+                            {
+                                let (lock, cv) = &*gate_timer;
+                                *lock.lock().unwrap() = 3;
+                                cv.notify_all();
+                            }
+                        });
+                    } else if let Some(tx) = done_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    vec![plugin_id]
+                },
+            )
+            .await;
+
+        initial.await.unwrap();
+        if let Some(thread) = holder.lock().unwrap().take() {
+            thread.join().unwrap();
+        }
+        root.shutdown().await.unwrap();
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "the watchdog must re-read active progress after a delayed wake instead of timing out on the stale deadline"
+        );
+        assert!(
+            outcome.is_some(),
+            "a renewal written before the old deadline must survive when the check resumes past it"
+        );
     }
 }

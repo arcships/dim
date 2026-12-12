@@ -16,6 +16,8 @@ mod property_queries;
 
 #[path = "fixtures/content_encoding.rs"]
 mod content_encoding;
+#[path = "fixtures/launch_server.rs"]
+mod launch_server;
 #[path = "storage_flow/output_coalescing.rs"]
 mod output_coalescing;
 #[path = "fixtures/timeline_identity.rs"]
@@ -26,9 +28,9 @@ use dim_agent_capabilities::history::HistoryRenderer;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::{chain_events, timeline_events};
 use dim_agent_runtime::{
-    AgentBuilder, AgentConfig, AgentError, BranchOptions, Feature, MemoryTimelineStore,
-    SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineLifecycle, TimelineQueryScope,
-    TimelineStore, TimelineTrace, TraceStep, testing::MinimalHost,
+    AgentBuilder, AgentConfig, AgentError, BranchOptions, ExternalProgress, Feature,
+    MemoryTimelineStore, SessionConfig, StoredEvent, Timeline, TimelineKey, TimelineLifecycle,
+    TimelineQueryScope, TimelineStore, TimelineTrace, TraceStep, testing::MinimalHost,
 };
 use dim_agent_types::{
     grant::{GrantKind, GrantMode, SessionGrant},
@@ -36,7 +38,8 @@ use dim_agent_types::{
 };
 use dim_app_server::protocol::SessionOrigin;
 use dim_app_server::storage::{
-    NodeLoads, STORE_FORMAT, SqliteStorage, SqliteTimelineStore, vacuum_store,
+    NodeLoads, STORE_FORMAT, SqliteStorage, SqliteTimelineStore, migrate_store_prepare_with_fault,
+    vacuum_store,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use rutis::host::{CtxHost, FiberState};
@@ -11112,6 +11115,292 @@ async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
         SqliteStorage::open(newer.0.clone()).is_err(),
         "a store a newer daemon wrote is refused"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_format_57_migration_still_hands_a_full_budget_to_modality() {
+    struct QuickCheckGate {
+        state: std::sync::Mutex<bool>,
+        condvar: std::sync::Condvar,
+    }
+    fn gate() -> &'static QuickCheckGate {
+        static GATE: std::sync::OnceLock<QuickCheckGate> = std::sync::OnceLock::new();
+        GATE.get_or_init(|| QuickCheckGate {
+            state: std::sync::Mutex::new(false),
+            condvar: std::sync::Condvar::new(),
+        })
+    }
+    fn stall_before_quick_check(stage: &str) -> dim_agent_runtime::Result<()> {
+        if stage == "before_quick_check" {
+            let gate = gate();
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            let mut entered = gate.state.lock().unwrap();
+            *entered = true;
+            while Instant::now() < deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let (next, _) = gate.condvar.wait_timeout(entered, remaining).unwrap();
+                entered = next;
+            }
+        }
+        Ok(())
+    }
+    struct SlowAfterModality {
+        ran: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl rutis::host::DynPlugin for SlowAfterModality {
+        fn name(&self) -> &str {
+            "SlowAfterModality"
+        }
+        fn injects(&self) -> Vec<rutis::host::TypeKey> {
+            vec![rutis::host::Key::<dim_modality::ModalityTasks>::of().erase()]
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+            Box::pin(async move {
+                let _ = ctx.require_at(&rutis::host::Key::<dim_modality::ModalityTasks>::of())?;
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                self.ran.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(rutis::host::Effect::Done)
+            })
+        }
+    }
+
+    *gate().state.lock().unwrap() = false;
+    let source = Database::new();
+    let source_wal = PathBuf::from(format!("{}-wal", source.0.display()));
+    let (db_bytes, wal_bytes) = {
+        let connection = Connection::open(&source.0).unwrap();
+        let mut statements = schema_of(57);
+        statements.sort_by_key(|sql| {
+            !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+        });
+        for sql in statements {
+            connection.execute_batch(&sql).unwrap();
+        }
+        connection
+            .execute("INSERT INTO agent_store_format VALUES (57)", [])
+            .unwrap();
+        insert_documented_records(&connection, BUSINESS_TABLES);
+        write_documented_context_switches(&connection);
+        let session: String = connection
+            .query_row("SELECT session_id FROM agent_sessions LIMIT 1", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        for index in 0..32u32 {
+            connection
+                .execute(
+                    "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, 'delta', ?3)",
+                    params![
+                        session,
+                        format!("{:064x}", 0xffff_0000 + index),
+                        "x".repeat(4 * 1024 * 1024)
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, 'delta', ?3)",
+                params![session, format!("{:064x}", 0xffff_1000u32), "v57-wal-frame"],
+            )
+            .unwrap();
+        let db = std::fs::read(&source.0).unwrap();
+        let wal = std::fs::read(&source_wal).expect("v57 source must carry an active WAL");
+        (db, wal)
+    };
+    assert!(
+        !wal_bytes.is_empty(),
+        "the v57 source WAL must hold committed frames before migration"
+    );
+
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    std::fs::write(&database, &db_bytes).unwrap();
+    std::fs::write(format!("{}-wal", database.display()), &wal_bytes).unwrap();
+    let socket_dir = directory.path().join("sock");
+    std::fs::create_dir_all(&socket_dir).unwrap();
+
+    let downstream_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let config = dim_app_server::ServerConfig {
+        database_path: Some(database.clone()),
+        product_home: Some(directory.path().join("product")),
+        startup_timeout: Duration::from_secs(1),
+        testing_migration_fault: Some(stall_before_quick_check),
+        ..Default::default()
+    };
+    let ran = downstream_ran.clone();
+    let server = tokio::time::timeout(
+        Duration::from_secs(120),
+        launch_server::try_launch_server_with(
+            launch_server::socket_dir_in(&socket_dir),
+            config,
+            move |builder| {
+                builder.plugin(move |_| {
+                    Ok(Box::new(SlowAfterModality { ran: ran.clone() })
+                        as Box<dyn rutis::host::DynPlugin>)
+                });
+            },
+        ),
+    )
+    .await
+    .expect("the daemon did not finish starting in time")
+    .unwrap();
+    assert!(
+        *gate().state.lock().unwrap(),
+        "the v57 startup must pass through the leased installed-database quick_check"
+    );
+    assert!(
+        downstream_ran.load(std::sync::atomic::Ordering::SeqCst),
+        "Modality and its downstream plugin must activate with a full startup budget after the v57 migration"
+    );
+    assert!(
+        server.unix_path.as_ref().is_some_and(|path| path.exists()),
+        "the daemon must bind its socket after the v57 migration and downstream handoff"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let connection = Connection::open(&database).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    let wal_preserved: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_content WHERE body = 'v57-wal-frame'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        wal_preserved, 1,
+        "frames committed in the v57 WAL must survive the migration"
+    );
+}
+
+#[tokio::test]
+async fn a_large_format_57_migration_reports_progress_until_it_finishes() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(57);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (57)", [])
+        .unwrap();
+    insert_documented_records(&connection, BUSINESS_TABLES);
+    write_documented_context_switches(&connection);
+    let session: String = connection
+        .query_row("SELECT session_id FROM agent_sessions LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    for index in 0..32u32 {
+        connection
+            .execute(
+                "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, 'delta', ?3)",
+                params![
+                    session,
+                    format!("{:064x}", 0xffff_0000 + index),
+                    "x".repeat(4 * 1024 * 1024)
+                ],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let external = ExternalProgress::testing();
+    let probe = external.clone();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    let sampler = std::thread::spawn(move || {
+        let mut samples: Vec<Option<tokio::time::Instant>> = Vec::new();
+        loop {
+            samples.push(probe.last());
+            match stop_rx.recv_timeout(Duration::from_millis(100)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        samples
+    });
+    struct SamplerJoin(
+        std::sync::mpsc::Sender<()>,
+        Option<std::thread::JoinHandle<Vec<Option<tokio::time::Instant>>>>,
+    );
+    impl SamplerJoin {
+        fn finish(mut self) -> Vec<Option<tokio::time::Instant>> {
+            let _ = self.0.send(());
+            self.1.take().unwrap().join().unwrap()
+        }
+    }
+    impl Drop for SamplerJoin {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+            if let Some(sampler) = self.1.take() {
+                let _ = sampler.join();
+            }
+        }
+    }
+    let sampler = SamplerJoin(stop_tx, Some(sampler));
+    migrate_store_prepare_with_fault(database.0.clone(), None, Some(external)).unwrap();
+    let finished = tokio::time::Instant::now();
+    let samples = sampler.finish();
+
+    let distinct: Vec<tokio::time::Instant> = samples
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert!(
+        distinct.len() > 1,
+        "a migrating format-57 store must keep reporting new progress"
+    );
+    let mut worst_gap = std::time::Duration::ZERO;
+    let mut last: Option<tokio::time::Instant> = None;
+    for sample in &distinct {
+        if let Some(before) = last {
+            worst_gap = worst_gap.max(sample.duration_since(before));
+        }
+        last = Some(*sample);
+    }
+    assert!(
+        worst_gap < std::time::Duration::from_millis(1500),
+        "no v57 migration phase may stay silent past the watchdog window; worst gap {worst_gap:?}"
+    );
+    let final_report = last.expect("the migration reported progress");
+    assert!(
+        finished.duration_since(final_report) < std::time::Duration::from_millis(1500),
+        "the v57 migration tail must still renew the watchdog; finished {finished:?} last report {final_report:?}"
+    );
+
+    let connection = Connection::open(&database.0).unwrap();
+    assert_eq!(marker(&connection), [i64::from(STORE_FORMAT)]);
+    assert_eq!(schema(&connection), schema_of(STORE_FORMAT));
+    let contents: i64 = connection
+        .query_row(
+            "SELECT count(*) FROM timeline_content WHERE length(body) = 4194304",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(contents, 32, "the v57 content rows survive the migration");
+    drop(connection);
 }
 
 #[tokio::test]
