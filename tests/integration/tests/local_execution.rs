@@ -1142,11 +1142,18 @@ async fn ag_refuses_only_the_directories_its_words_scan() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn commands_see_the_service_environment_with_forced_variables() {
-    let harness = Harness::new(
-        platform(&[("FORCE_COLOR", "1"), ("DIM_SERVICE_MARK", "kept")]).await,
-        Hook::None,
-    )
+    let mut facts = platform(&[
+        ("FORCE_COLOR", "1"),
+        ("DIM_SERVICE_MARK", "kept"),
+        ("DIM_HIDDEN_MARK", "synthetic-hidden"),
+    ])
     .await;
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
+        sandbox: false,
+        network: false,
+        env: vec!["DIM_SERVICE_MARK".into()],
+    })));
+    let harness = Harness::new(facts, Hook::None).await;
     let session = harness.session().await;
     harness
         .run(
@@ -1181,7 +1188,8 @@ async fn commands_see_the_service_environment_with_forced_variables() {
                 "{forced}: {output}"
             );
         }
-        assert!(output.contains("DIM_SERVICE_MARK="));
+        assert!(output.contains("DIM_SERVICE_MARK=kept"), "{output}");
+        assert!(!output.contains("DIM_HIDDEN_MARK"), "{output}");
         assert!(!output.contains("FORCE_COLOR"));
     }
     session.close().await.unwrap();

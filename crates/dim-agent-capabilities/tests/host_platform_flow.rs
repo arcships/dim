@@ -4291,7 +4291,7 @@ async fn agent_exec_filters_host_environment_unless_opted_in_with_sandbox_off() 
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("HOME".into(), dir.as_os_str().to_os_string()),
         ("LANG".into(), "C.UTF-8".into()),
-        ("CARGO_HOME".into(), "/tmp/synthetic-cargo-home".into()),
+        ("VIRTUAL_ENV".into(), "/tmp/synthetic-venv".into()),
         ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
         (
             "HTTPS_PROXY".into(),
@@ -4370,7 +4370,7 @@ async fn agent_exec_filters_host_environment_unless_opted_in_with_sandbox_off() 
         "{output}"
     );
     assert!(
-        output.contains("CARGO_HOME=/tmp/synthetic-cargo-home"),
+        output.contains("VIRTUAL_ENV=/tmp/synthetic-venv"),
         "{output}"
     );
     assert!(
