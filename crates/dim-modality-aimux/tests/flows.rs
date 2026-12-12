@@ -180,20 +180,40 @@ fn json_reply(status: StatusCode, value: Value) -> Response {
         .into_response()
 }
 
+struct CleanupDir(PathBuf);
+impl Drop for CleanupDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn private_socket_dir() -> CleanupDir {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = PathBuf::from("/tmp").join(format!("dim-c5b-flow-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    CleanupDir(dir)
+}
+
+fn hold_cleanup_dir(dir: CleanupDir) {
+    tokio::spawn(async move {
+        let _dir = dir;
+        std::future::pending::<()>().await;
+    });
+}
+
 fn home(prefix: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!("dim-c5b-flow-{prefix}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    hold_cleanup_dir(CleanupDir(home.clone()));
     home
 }
 
 async fn start_in(home: PathBuf) -> RunningServer {
+    let socket_dir = private_socket_dir();
     let config = ServerConfig {
         product_home: Some(home.clone()),
         target_home: Some(home.join("native")),
-        unix_path: Some(
-            std::path::PathBuf::from("/tmp")
-                .join(format!("dim-c5b-flow-{}/server.sock", uuid::Uuid::new_v4())),
-        ),
+        unix_path: Some(socket_dir.0.join("server.sock")),
         ..Default::default()
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -206,7 +226,9 @@ async fn start_in(home: PathBuf) -> RunningServer {
     dim_app_server::collaboration::install(&mut builder);
     dim_modality_aimux::install(&mut builder);
     dim_modality::install(&mut builder);
-    serve(builder, config).await.unwrap()
+    let server = serve(builder, config).await.unwrap();
+    hold_cleanup_dir(socket_dir);
+    server
 }
 
 struct Specialized(Arc<dyn dim_modality::ModalityAdapter>);
@@ -226,13 +248,11 @@ impl rutis::Plugin for Specialized {
 }
 
 async fn start_with_specialized(home: PathBuf) -> RunningServer {
+    let socket_dir = private_socket_dir();
     let config = ServerConfig {
         product_home: Some(home.clone()),
         target_home: Some(home.join("native")),
-        unix_path: Some(
-            std::path::PathBuf::from("/tmp")
-                .join(format!("dim-c5b-flow-{}/server.sock", uuid::Uuid::new_v4())),
-        ),
+        unix_path: Some(socket_dir.0.join("server.sock")),
         ..Default::default()
     };
     let mut builder = AgentBuilder::new(AgentConfig::default());
@@ -248,7 +268,9 @@ async fn start_with_specialized(home: PathBuf) -> RunningServer {
         Arc::new(dim_modality_aimux::MediaAdapter::new());
     builder.plugin(move |_| Ok(Box::new(Specialized(adapter.clone()))));
     dim_modality::install(&mut builder);
-    serve(builder, config).await.unwrap()
+    let server = serve(builder, config).await.unwrap();
+    hold_cleanup_dir(socket_dir);
+    server
 }
 
 struct Client {
@@ -2178,13 +2200,11 @@ async fn start_in_relay(home: PathBuf, base_url: &str) -> RunningServer {
         watch: watch::channel(Some(true)).0,
     });
     let provider = fixture.clone();
+    let socket_dir = private_socket_dir();
     let config = ServerConfig {
         product_home: Some(home.clone()),
         target_home: Some(home.join("native")),
-        unix_path: Some(
-            std::path::PathBuf::from("/tmp")
-                .join(format!("dim-c5b-flow-{}/server.sock", uuid::Uuid::new_v4())),
-        ),
+        unix_path: Some(socket_dir.0.join("server.sock")),
         managed_provider: Some(ManagedProviderRow(Arc::new(move |builtins, _| {
             let provider = provider.clone();
             builtins
@@ -2206,7 +2226,9 @@ async fn start_in_relay(home: PathBuf, base_url: &str) -> RunningServer {
     dim_app_server::collaboration::install(&mut builder);
     dim_modality_aimux::install(&mut builder);
     dim_modality::install(&mut builder);
-    serve(builder, config).await.unwrap()
+    let server = serve(builder, config).await.unwrap();
+    hold_cleanup_dir(socket_dir);
+    server
 }
 
 fn ark_shape_assertions(body: &Value, first: &[u8], last: &[u8]) {
