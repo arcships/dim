@@ -349,6 +349,140 @@ describe("branch title UI", () => {
     expect(document.body.querySelector(".rw-conversation-action")?.textContent).toContain("Fork session")
   })
 
+  it("guards branch title Enter during IME composition and modified Enter while still submitting plain Enter", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+    const openedBranches: string[] = []
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      rpcCalls.push({ method, params })
+      if (method === "session.branch_create") {
+        const reply = { branch: { branchId: "b-ime", parentBranchId: params.parentBranchId, branchPoint: params.at, ...(params.title === undefined ? {} : { title: params.title }) } }
+        return read ? read(reply) : reply
+      }
+      if (method === "schedule.list") return read ? read({ jobs: [] }) : { jobs: [] }
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      throw new Error(`Unexpected RPC: ${method}`)
+    })
+
+    const rawPrompt = "Inspect IME submit path"
+    const view: SessionView = {
+      sessionId: "s-1",
+      status: "ready",
+      error: "",
+      defaultBranchId: ROOT_BRANCH_ID,
+      running: false,
+      stopping: false,
+      sessionRunning: false,
+      model: undefined,
+      permission: undefined,
+      permissionVersion: undefined,
+      toolMode: undefined,
+      goal: undefined,
+      retry: undefined,
+      lastTurnEnd: 2,
+      historyError: undefined,
+      rows: [
+        {
+          kind: "user",
+          key: "user-1",
+          text: rawPrompt,
+          at: 1000,
+          sequence: 1,
+          cut: 0,
+          inputId: "in-1",
+          settled: true,
+        },
+      ],
+      queued: [],
+      earlier: false,
+      loadingEarlier: false,
+      lines: [
+        { id: ROOT_BRANCH_ID, parentId: null, purpose: "", rawPurpose: false, state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
+      ],
+      branches: {},
+      approvals: [],
+      questions: [],
+      methods: [],
+      delegationRevision: 0,
+    }
+    chat.views["s-1"] = view
+    vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+
+    await render(createElement(SessionPane, {
+      id: "s-1",
+      active: true,
+      readOnly: false,
+      sessionDirectoryError: "",
+      connected: true,
+      openSession: () => {},
+      openMember: () => {},
+      openBranch: (branchId: string) => { openedBranches.push(branchId) },
+      newSession: () => {},
+      scheduled: () => {},
+      openSettings: () => {},
+    }))
+
+    const branchTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Start a line from this message"]')!
+    expect(branchTrigger).not.toBeNull()
+    await act(async () => {
+      branchTrigger.click()
+    })
+
+    const titleInput = document.body.querySelector<HTMLInputElement>('.rw-conversation-action input[type="text"]')!
+    expect(titleInput).not.toBeNull()
+    await act(async () => {
+      setInputValue(titleInput, "  IME title  ")
+    })
+    const submitBtn = document.body.querySelector<HTMLButtonElement>('.rw-conversation-action button[type="submit"]')!
+    expect(submitBtn.disabled).toBe(false)
+
+    const nonEnter = new KeyboardEvent("keydown", { key: "a", bubbles: true, cancelable: true })
+    await act(async () => {
+      titleInput.dispatchEvent(nonEnter)
+    })
+    expect(nonEnter.defaultPrevented).toBe(false)
+
+    const composingEnter = new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true })
+    expect(composingEnter.isComposing).toBe(true)
+    await act(async () => {
+      titleInput.dispatchEvent(composingEnter)
+    })
+    expect(composingEnter.defaultPrevented).toBe(true)
+
+    const legacyImeEnter = new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true, cancelable: true })
+    expect(legacyImeEnter.keyCode).toBe(229)
+    await act(async () => {
+      titleInput.dispatchEvent(legacyImeEnter)
+    })
+    expect(legacyImeEnter.defaultPrevented).toBe(true)
+
+    for (const modifier of [{ shiftKey: true }, { altKey: true }]) {
+      const modifiedEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, ...modifier })
+      await act(async () => {
+        titleInput.dispatchEvent(modifiedEnter)
+      })
+      expect(modifiedEnter.defaultPrevented).toBe(true)
+    }
+    expect(rpcCalls.filter((call) => call.method === "session.branch_create")).toHaveLength(0)
+    expect(openedBranches).toEqual([])
+
+    const plainEnter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })
+    await act(async () => {
+      titleInput.dispatchEvent(plainEnter)
+    })
+    expect(plainEnter.defaultPrevented).toBe(true)
+    const branchCalls = rpcCalls.filter((call) => call.method === "session.branch_create")
+    expect(branchCalls).toHaveLength(1)
+    expect(branchCalls[0]!.params).toEqual({
+      sessionId: "s-1",
+      parentBranchId: ROOT_BRANCH_ID,
+      at: 0,
+      prompt: rawPrompt,
+      title: "IME title",
+    })
+    expect(openedBranches).toEqual(["b-ime"])
+    expect(document.body.querySelector(".rw-conversation-action")).toBeNull()
+  })
+
   it("loads sidebar branch details via readSidebar, lets raw creation events override prior trimmed details, and handles failures", async () => {
     const branchGetCalls: string[] = []
     const okReadDone = deferred()
