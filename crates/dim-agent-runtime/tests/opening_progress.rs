@@ -100,33 +100,22 @@ async fn an_opening_without_external_progress_still_times_out() {
     root.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn reports_around_the_deadline_renew_without_a_race() {
     let root = Ctx::root().unwrap();
     let mut progress = StartupProgress::new(&root, Duration::from_millis(500)).unwrap();
-    let between = Duration::from_millis(300);
     let external = progress.external();
-    let reports = tokio::spawn(async move {
-        for _ in 0..5 {
-            tokio::time::sleep(between).await;
+    let work = async move {
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(499)).await;
             external.report();
         }
-    });
-    let slow = tokio::spawn(async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-    });
-    let done = progress
-        .wait(
-            async move {
-                reports.await.unwrap();
-                slow.await.unwrap();
-            },
-            Vec::new,
-        )
-        .await;
+        tokio::time::sleep(Duration::from_millis(499)).await;
+    };
+    let done = progress.wait(work, Vec::new).await;
     assert!(
         done.is_some(),
-        "a report just before the deadline must not be misjudged as a timeout"
+        "a report right before the deadline must not be misjudged as a timeout"
     );
     root.shutdown().await.unwrap();
 }
@@ -230,17 +219,40 @@ async fn a_released_lease_lets_the_watchdog_measure_from_the_release() {
     let mut progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
     let external = progress.external();
     external.lease(Duration::from_secs(30));
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    external.release();
-    let slow = tokio::spawn(async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    });
-    let done = progress
-        .wait(async move { slow.await.unwrap() }, Vec::new)
-        .await;
+    let work = async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        external.release();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let done = progress.wait(work, Vec::new).await;
     assert!(
         done.is_some(),
         "with the lease released into a report, work completing within one budget of the release must survive"
+    );
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_stalled_stage_after_a_released_lease_times_out_within_one_budget() {
+    let root = Ctx::root().unwrap();
+    let mut progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
+    let external = progress.external();
+    external.lease(Duration::from_secs(30));
+    let started = tokio::time::Instant::now();
+    let stalled = async move {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        external.release();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    let done = progress.wait(stalled, Vec::new).await;
+    assert!(
+        done.is_none(),
+        "stalling after a released lease must time out instead of inheriting the old lease"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "sliced waiting must notice the released lease near one progress timeout: {:?}",
+        started.elapsed()
     );
     root.shutdown().await.unwrap();
 }

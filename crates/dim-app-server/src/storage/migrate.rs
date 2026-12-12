@@ -66,10 +66,12 @@ impl MigrationCancel {
     }
 
     fn register(&self, connection: &Connection) {
-        self.interrupts
-            .lock()
-            .unwrap()
-            .push(connection.get_interrupt_handle());
+        let handle = connection.get_interrupt_handle();
+        let mut interrupts = self.interrupts.lock().unwrap();
+        if self.is_cancelled() {
+            handle.interrupt();
+        }
+        interrupts.push(handle);
     }
 }
 
@@ -105,6 +107,7 @@ impl MigrationProgress {
     }
 
     pub(crate) fn watch(&self, connection: &mut Connection) -> Result<()> {
+        self.cancel.checkpoint()?;
         self.cancel.register(connection);
         let external = self.external.clone();
         let cancel = self.cancel.clone();
@@ -122,6 +125,7 @@ impl MigrationProgress {
                 }),
             )
             .map_err(error)?;
+        self.cancel.checkpoint()?;
         Ok(())
     }
 
@@ -300,14 +304,29 @@ fn write_pending_cutover(
     let target = commit_path(path);
     let temp = sibling_with_suffix(path, ".migrate-commit.tmp");
     let encoded = serde_json::to_vec(cutover).map_err(error)?;
-    {
+    let write_outcome = (|| -> Result<()> {
         let mut file = File::create(&temp).map_err(error)?;
         file.write_all(&encoded).map_err(error)?;
-        file.sync_all().map_err(error)?;
+        {
+            let _lease = progress.lease(0);
+            file.sync_all().map_err(error)?;
+        }
+        Ok(())
+    })();
+    if let Err(failure) = write_outcome {
+        let _ = std::fs::remove_file(&temp);
+        return Err(failure);
+    }
+    if let Err(failure) = progress.cancel().checkpoint() {
+        let _ = std::fs::remove_file(&temp);
+        return Err(failure);
     }
     #[cfg(windows)]
     let _ = std::fs::remove_file(&target);
-    std::fs::rename(&temp, &target).map_err(error)?;
+    if let Err(failure) = std::fs::rename(&temp, &target).map_err(error) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(failure);
+    }
     sync_parent_dir(&target, progress)
 }
 
@@ -478,8 +497,40 @@ fn create_with_source_permissions(destination: &Path, source: &std::fs::Metadata
     options.open(destination).map_err(error)
 }
 
+#[cfg(windows)]
 fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress) -> Result<()> {
     let outcome = copy_and_sync_inner(source, destination, progress);
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(destination);
+    }
+    outcome
+}
+
+#[cfg(not(windows))]
+fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress) -> Result<()> {
+    let mut input = File::open(source).map_err(error)?;
+    let metadata = input.metadata().map_err(error)?;
+    progress.cancel().checkpoint()?;
+    let mut output = create_with_source_permissions(destination, &metadata)?;
+    let outcome = (|| -> Result<()> {
+        let mut buffer = vec![0u8; COPY_CHUNK_BYTES];
+        loop {
+            progress.cancel().checkpoint()?;
+            let count = input.read(&mut buffer).map_err(error)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count]).map_err(error)?;
+            progress.report();
+        }
+        {
+            let _lease = progress.lease(metadata.len());
+            output.sync_all().map_err(error)?;
+        }
+        std::fs::set_permissions(destination, metadata.permissions()).map_err(error)?;
+        Ok(())
+    })();
+    drop(output);
     if outcome.is_err() {
         let _ = std::fs::remove_file(destination);
     }
@@ -505,33 +556,6 @@ fn copy_and_sync_inner(
             .sync_all()
             .map_err(error)?;
     }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn copy_and_sync_inner(
-    source: &Path,
-    destination: &Path,
-    progress: &MigrationProgress,
-) -> Result<()> {
-    let mut input = File::open(source).map_err(error)?;
-    let metadata = input.metadata().map_err(error)?;
-    let mut output = create_with_source_permissions(destination, &metadata)?;
-    let mut buffer = vec![0u8; COPY_CHUNK_BYTES];
-    loop {
-        progress.cancel().checkpoint()?;
-        let count = input.read(&mut buffer).map_err(error)?;
-        if count == 0 {
-            break;
-        }
-        output.write_all(&buffer[..count]).map_err(error)?;
-        progress.report();
-    }
-    {
-        let _lease = progress.lease(metadata.len());
-        output.sync_all().map_err(error)?;
-    }
-    std::fs::set_permissions(destination, metadata.permissions()).map_err(error)?;
     Ok(())
 }
 
@@ -1102,7 +1126,10 @@ fn migrate_store_run(
             .map_err(error)?;
         upgraded.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
         upgrade_additive_format_in_place(&upgraded, from)?;
-        upgraded.execute_batch("COMMIT").map_err(error)?;
+        {
+            let _lease = progress.lease(store_bytes(path));
+            upgraded.execute_batch("COMMIT").map_err(error)?;
+        }
         if known_format(&schema(&upgraded)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
             return Err(error(
                 "in-place migrated native store has an unexpected schema",
@@ -1140,7 +1167,7 @@ fn migrate_store_run(
 
     let v61_source_path = if from < LEGACY_V61_FORMAT {
         copy_and_sync(path, &staging_v61, progress)?;
-        let source_wal = wal_path(&path);
+        let source_wal = wal_path(path);
         if source_wal.is_file() {
             copy_and_sync(&source_wal, &wal_path(&staging_v61), progress)?;
         }
@@ -1165,7 +1192,7 @@ fn migrate_store_run(
         staged.close().map_err(|(_, failure)| error(failure))?;
         staging_v61.as_path()
     } else {
-        path.as_path()
+        path
     };
 
     let mut dest = Connection::open(&staging_v62).map_err(error)?;
@@ -1240,6 +1267,7 @@ fn migrate_store_run(
     };
 
     migration_fault_point(fault, "after_copy")?;
+    progress.cancel().checkpoint()?;
 
     dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
     for (_, sql) in all_schema
@@ -1341,8 +1369,11 @@ fn migrate_store_run(
     }
 
     dest.flush_prepared_statement_cache();
-    dest.pragma_update(None, "journal_mode", "WAL")
-        .map_err(error)?;
+    {
+        let _lease = progress.lease(verify_bytes);
+        dest.pragma_update(None, "journal_mode", "WAL")
+            .map_err(error)?;
+    }
     dest.pragma_update(None, "synchronous", "FULL")
         .map_err(error)?;
     dest.pragma_update(None, "wal_autocheckpoint", 0)
@@ -1367,14 +1398,24 @@ fn migrate_store_run(
     let staging_sha256 = file_sha256(&staging_v62, progress)?;
 
     migration_fault_point(fault, "before_swap")?;
+    progress.cancel().checkpoint()?;
 
     let backup_path = choose_backup_path(path, from);
-    copy_and_sync(path, &backup_path, progress)?;
-    let source_wal = wal_path(path);
-    if source_wal.is_file() {
-        copy_and_sync(&source_wal, &wal_path(&backup_path), progress)?;
+    let backup_wal = wal_path(&backup_path);
+    let backup_outcome = (|| -> Result<()> {
+        copy_and_sync(path, &backup_path, progress)?;
+        let source_wal = wal_path(path);
+        if source_wal.is_file() {
+            copy_and_sync(&source_wal, &backup_wal, progress)?;
+        }
+        sync_parent_dir(&backup_path, progress)?;
+        Ok(())
+    })();
+    if let Err(failure) = backup_outcome {
+        let _ = std::fs::remove_file(&backup_wal);
+        let _ = std::fs::remove_file(&backup_path);
+        return Err(failure);
     }
-    sync_parent_dir(&backup_path, progress)?;
 
     let pending = PendingCutover {
         from,
@@ -1446,6 +1487,7 @@ fn the_migration_heartbeat_reports_progress_until_the_migration_finishes() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+#[cfg(test)]
 #[test]
 fn a_watched_connection_reports_progress_while_sqlite_works() {
     let external = ExternalProgress::testing();
@@ -1458,11 +1500,8 @@ fn a_watched_connection_reports_progress_while_sqlite_works() {
         "a connection that has not run anything must not report progress"
     );
 
-    connection
-        .execute_batch(
-            "WITH RECURSIVE count(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM count WHERE x < 200000)              SELECT count(*) FROM count;",
-        )
-        .unwrap();
+    let heavy_query = "WITH RECURSIVE count(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM count WHERE x < 200000) SELECT count(*) FROM count;";
+    connection.execute_batch(heavy_query).unwrap();
     assert!(
         external.last().is_some(),
         "a long running statement must renew the watchdog through the progress handler"
@@ -1470,7 +1509,7 @@ fn a_watched_connection_reports_progress_while_sqlite_works() {
 
     progress.unwatch(&mut connection).unwrap();
     let settled = external.last();
-    connection.execute_batch("SELECT 1").unwrap();
+    connection.execute_batch(heavy_query).unwrap();
     assert_eq!(
         external.last(),
         settled,
@@ -1478,6 +1517,7 @@ fn a_watched_connection_reports_progress_while_sqlite_works() {
     );
 }
 
+#[cfg(test)]
 #[test]
 fn copy_and_sync_reports_progress_and_preserves_the_copy() {
     let directory = tempfile::tempdir().unwrap();
@@ -1503,7 +1543,7 @@ fn copy_and_sync_reports_progress_and_preserves_the_copy() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(test, unix))]
 #[test]
 fn copy_and_sync_never_widens_the_copy_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -1567,6 +1607,7 @@ fn copy_and_sync_never_widens_the_copy_permissions() {
     }
 }
 
+#[cfg(test)]
 #[test]
 fn a_cancelled_migration_aborts_watched_statements_at_once() {
     let progress = MigrationProgress::with_cancel(
@@ -1588,5 +1629,27 @@ fn a_cancelled_migration_aborts_watched_statements_at_once() {
     assert!(
         progress.cancel().checkpoint().is_err(),
         "a latched cancellation must keep failing later checkpoints"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn copy_and_sync_removes_the_partial_destination_on_cancellation() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.bin");
+    std::fs::write(&source, vec![7u8; COPY_CHUNK_BYTES + 1024]).unwrap();
+    let destination = directory.path().join("destination.bin");
+    let cancel = MigrationCancel::default();
+    cancel.cancel();
+    let progress = MigrationProgress::with_cancel(None, cancel);
+
+    let outcome = copy_and_sync(&source, &destination, &progress);
+    assert!(
+        outcome.is_err(),
+        "a cancelled copy must fail instead of returning a truncated copy"
+    );
+    assert!(
+        !destination.exists(),
+        "a failed copy must not leave a partial destination behind"
     );
 }

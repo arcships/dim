@@ -339,63 +339,68 @@ async fn a_store_that_needs_no_migration_starts_within_the_same_budget() {
     let socket_dir = tempfile::tempdir().unwrap();
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("dimcode.sqlite");
+    let existing = SqliteStorage::open(database.clone()).unwrap();
+    existing.close().await.unwrap();
+    assert_eq!(stored_format(&database), Some(64));
 
     let mut config = ServerConfig::default();
-    config.database_path = Some(database);
+    config.database_path = Some(database.clone());
+    config.startup_timeout = Duration::from_secs(5);
+    let started = std::time::Instant::now();
     let server = tokio::time::timeout(
-        Duration::from_secs(120),
+        Duration::from_secs(30),
         try_launch_server(socket_dir_in(socket_dir.path()), config),
     )
     .await
     .expect("the daemon did not finish starting in time")
     .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "opening an existing v64 store must stay well inside the startup timeout: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        server.unix_path.as_ref().is_some_and(|path| path.exists()),
+        "the daemon must bind its socket"
+    );
     server.shutdown();
     server.join().await.unwrap();
+    assert_eq!(stored_format(&database), Some(64));
 }
 
 struct StallGate {
-    state: std::sync::Mutex<(bool, bool)>,
+    entered: std::sync::Mutex<bool>,
     release: std::sync::Condvar,
 }
 
 impl StallGate {
     fn new() -> Self {
         Self {
-            state: std::sync::Mutex::new((false, false)),
+            entered: std::sync::Mutex::new(false),
             release: std::sync::Condvar::new(),
         }
     }
 
     fn reset(&self) {
-        *self.state.lock().unwrap() = (false, false);
+        *self.entered.lock().unwrap() = false;
     }
 
     fn entered(&self) -> bool {
-        self.state.lock().unwrap().0
+        *self.entered.lock().unwrap()
     }
 
-    fn open(&self) {
-        let mut state = self.state.lock().unwrap();
-        state.1 = true;
+    fn block(&self, hold: Duration) {
+        let deadline = std::time::Instant::now() + hold;
+        let mut entered = self.entered.lock().unwrap();
+        *entered = true;
         self.release.notify_all();
-    }
-
-    fn block(&self, hold: Option<Duration>) {
-        let deadline = hold.map(|hold| std::time::Instant::now() + hold);
-        let mut state = self.state.lock().unwrap();
-        state.0 = true;
-        self.release.notify_all();
-        while !state.1 {
-            if let Some(deadline) = deadline {
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let (next, _) = self.release.wait_timeout(state, remaining).unwrap();
-                state = next;
-            } else {
-                state = self.release.wait(state).unwrap();
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
             }
+            let (next, _) = self.release.wait_timeout(entered, remaining).unwrap();
+            entered = next;
         }
     }
 }
@@ -407,14 +412,14 @@ fn after_copy_gate() -> &'static StallGate {
 
 fn stalls_after_copy(stage: &str) -> dim_agent_runtime::Result<()> {
     if stage == "after_copy" {
-        after_copy_gate().block(None);
+        after_copy_gate().block(Duration::from_millis(1500));
     }
     Ok(())
 }
 
 fn stalls_before_quick_check(stage: &str) -> dim_agent_runtime::Result<()> {
     if stage == "before_quick_check" {
-        quick_check_gate().block(Some(Duration::from_millis(2500)));
+        quick_check_gate().block(Duration::from_millis(2500));
     }
     Ok(())
 }
@@ -428,8 +433,8 @@ struct KillOnDrop(std::process::Child);
 
 impl KillOnDrop {
     fn spawn(mut command: std::process::Command) -> (Self, std::process::ChildStderr) {
-        let stderr = command.stderr.take().expect("stderr must be piped");
-        let child = command.spawn().expect("the daemon binary must spawn");
+        let mut child = command.spawn().expect("the daemon binary must spawn");
+        let stderr = child.stderr.take().expect("stderr must be piped");
         (Self(child), stderr)
     }
 }
@@ -468,7 +473,7 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
     let mut config = ServerConfig::default();
     config.database_path = Some(database.clone());
     config.output_root = Some(directory.path().join("output"));
-    config.startup_timeout = Duration::from_secs(1);
+    config.startup_timeout = Duration::from_millis(500);
     config.testing_migration_fault = Some(stalls_after_copy);
     let started = std::time::Instant::now();
     let failure = match try_launch_server(socket_dir_in(socket_dir.path()), config).await {
@@ -488,33 +493,31 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
         "the migration must reach the after_copy fault point before the watchdog fires"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(30),
-        "the startup must fail fast instead of hanging on the parked migration: {:?}",
+        started.elapsed() < Duration::from_secs(8),
+        "the cooperative cancellation must unwind before the 10s cancellation join budget: {:?}",
         started.elapsed()
     );
     assert_eq!(
         stored_format(&database),
         Some(61),
-        "the cancelled migration must not have cut over while it was stalled"
+        "the cancelled migration must not have cut over to v64"
     );
-    after_copy_gate().open();
+    let staging = std::path::PathBuf::from(format!("{}.migrate-staging", database.display()));
+    assert!(
+        !staging.exists(),
+        "the cancelled migration must clean its staging database before releasing the lease"
+    );
 
     let mut restart = ServerConfig::default();
     restart.database_path = Some(database.clone());
     restart.output_root = Some(directory.path().join("output"));
-    let retry_deadline = std::time::Instant::now() + Duration::from_secs(20);
-    let server = loop {
-        match try_launch_server(socket_dir_in(socket_dir.path()), restart.clone()).await {
-            Ok(server) => break server,
-            Err(failure) => {
-                assert!(
-                    std::time::Instant::now() < retry_deadline,
-                    "the store never recovered after the cancelled migration: {failure}"
-                );
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-    };
+    let server = tokio::time::timeout(
+        Duration::from_secs(30),
+        try_launch_server(socket_dir_in(socket_dir.path()), restart),
+    )
+    .await
+    .expect("the recovered daemon did not start in time")
+    .expect("the store must reopen immediately once the cancelled migration has unwound");
     assert!(
         server.unix_path.as_ref().is_some_and(|path| path.exists()),
         "the recovered daemon must bind its socket"
@@ -551,9 +554,12 @@ async fn a_progressing_migration_reports_until_it_finishes() {
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let sampler = std::thread::spawn(move || {
         let mut samples: Vec<Option<tokio::time::Instant>> = Vec::new();
-        while stop_rx.try_recv().is_err() {
+        loop {
             samples.push(probe.last());
-            std::thread::sleep(Duration::from_millis(100));
+            match stop_rx.recv_timeout(Duration::from_millis(100)) {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         }
         samples
     });
@@ -722,24 +728,26 @@ async fn the_daemon_exits_within_a_bounded_time_when_startup_times_out() {
         let _ = stderr.read_to_string(&mut collected);
         collected
     });
-    let exited = tokio::task::spawn_blocking(move || {
+    let (status, daemon) = tokio::task::spawn_blocking(move || {
         let deadline = std::time::Instant::now() + Duration::from_secs(25);
         loop {
             if let Some(status) = daemon.try_wait().unwrap() {
-                return (status, daemon);
+                return (Some(status), daemon);
             }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the daemon never exited after its startup timed out"
-            );
+            if std::time::Instant::now() >= deadline {
+                return (None, daemon);
+            }
             std::thread::sleep(Duration::from_millis(50));
         }
     })
     .await
     .unwrap();
-    let (status, _daemon) = exited;
+    drop(daemon);
     let stderr = draining.join().expect("the stderr drain thread panicked");
     let elapsed = started.elapsed();
+    let status = status.unwrap_or_else(|| {
+        panic!("the daemon never exited after its startup timed out; stderr:\n{stderr}");
+    });
     assert!(
         elapsed < Duration::from_secs(25),
         "the daemon must exit in bounded time once startup fails: {elapsed:?}"
@@ -755,6 +763,15 @@ async fn the_daemon_exits_within_a_bounded_time_when_startup_times_out() {
     assert!(
         stderr.contains("timed out"),
         "the daemon must report the startup watchdog firing: {stderr}"
+    );
+    assert!(
+        stderr.contains("cancellation budget"),
+        "a parked migration thread must trigger the bounded cancellation join error: {stderr}"
+    );
+    assert_eq!(
+        stored_format(&database),
+        Some(61),
+        "the timed-out daemon must not have upgraded the store before exiting"
     );
 
     let (mut daemon, mut stderr_pipe) = spawn(false);

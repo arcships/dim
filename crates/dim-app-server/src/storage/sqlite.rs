@@ -1714,6 +1714,7 @@ impl SqliteStorage {
                 path.display()
             )));
         }
+        migration_progress.cancel().checkpoint()?;
         let mut connection = Connection::open(&path).map_err(storage)?;
         let opening_progress = &migration_progress;
         opening_progress.watch(&mut connection)?;
@@ -1795,6 +1796,7 @@ impl SqliteStorage {
         }
         migration_progress.cancel().checkpoint()?;
         admit_target()?;
+        migration_progress.cancel().checkpoint()?;
         {
             let _lease = migration_progress.lease(store_bytes(&path));
             connection.execute_batch("COMMIT").map_err(storage)?;
@@ -2876,29 +2878,50 @@ impl Plugin for SqliteStoragePlugin {
             );
             let _ = opened.send(result);
         });
-        let storage = loop {
-            tokio::select! {
-                opened = &mut rx => {
-                    break opened
-                        .map_err(|_| open_failed("the store open ended without reporting a result"))?
-                        .map_err(open_failed)?;
+        struct CancelOnDrop {
+            cancel: super::migrate::MigrationCancel,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.cancel.cancel();
                 }
-                () = shutdown_observed(ctx) => {
-                    cancelling.cancel();
-                    match tokio::time::timeout(OPEN_CANCEL_JOIN_BUDGET, &mut rx).await {
-                        Ok(Ok(result)) => {
-                            break result.map_err(open_failed)?;
-                        }
-                        Ok(Err(_)) => {
-                            return Err(open_failed(
-                                "the store open ended without reporting a result",
-                            ));
-                        }
-                        Err(_) => {
-                            return Err(open_failed(format!(
-                                "the store open kept the database locked past the {OPEN_CANCEL_JOIN_BUDGET:?} cancellation budget; the next startup recovers through the cutover journal",
-                            )));
-                        }
+            }
+        }
+        let mut cancel_guard = CancelOnDrop {
+            cancel: cancelling.clone(),
+            armed: true,
+        };
+        let storage = tokio::select! {
+            opened = &mut rx => {
+                cancel_guard.armed = false;
+                opened
+                    .map_err(|_| open_failed("the store open ended without reporting a result"))?
+                    .map_err(open_failed)?
+            }
+            () = shutdown_observed(ctx) => {
+                cancel_guard.armed = false;
+                cancelling.cancel();
+                match tokio::time::timeout(OPEN_CANCEL_JOIN_BUDGET, &mut rx).await {
+                    Ok(Ok(Ok(storage))) => {
+                        let _ = storage.close().await;
+                        return Err(open_failed(
+                            "the store open was cancelled during shutdown",
+                        ));
+                    }
+                    Ok(Ok(Err(error))) => {
+                        return Err(open_failed(error));
+                    }
+                    Ok(Err(_)) => {
+                        return Err(open_failed(
+                            "the store open ended without reporting a result",
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(open_failed(format!(
+                            "the store open kept the database locked past the {OPEN_CANCEL_JOIN_BUDGET:?} cancellation budget; the next startup recovers through the cutover journal",
+                        )));
                     }
                 }
             }

@@ -25,7 +25,19 @@ pub(crate) fn socket_dir_in(directory: &std::path::Path) -> std::path::PathBuf {
 )]
 pub(crate) async fn try_launch_server(
     socket_dir: std::path::PathBuf,
+    config: ServerConfig,
+) -> dim_app_server::Result<RunningServer> {
+    try_launch_server_with(socket_dir, config, |_| {}).await
+}
+
+#[allow(
+    dead_code,
+    reason = "not every test target that includes this fixture customizes the builder"
+)]
+pub(crate) async fn try_launch_server_with(
+    socket_dir: std::path::PathBuf,
     mut config: ServerConfig,
+    configure: impl FnOnce(&mut AgentBuilder),
 ) -> dim_app_server::Result<RunningServer> {
     if config.startup_timeout == ServerConfig::default().startup_timeout {
         config.startup_timeout = Duration::from_secs(30);
@@ -45,5 +57,6 @@ pub(crate) async fn try_launch_server(
         dim_modality::install(&mut builder);
     }
     dim_app_server::collaboration::install(&mut builder);
+    configure(&mut builder);
     serve(builder, config).await
 }
