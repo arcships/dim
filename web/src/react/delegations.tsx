@@ -3,7 +3,7 @@ import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, Terminal } fr
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { lineDisplayName } from "../lines"
 import { ROOT_BRANCH_ID, type Delegation } from "../rpc/protocol"
-import { readBranchDetail, readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
+import { readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
 import { readScheduledJobs, type ScheduledJob } from "../rpc/scheduler"
 import type { SessionView } from "../stores/chat"
 import { useToastStore } from "../stores/toast"
@@ -36,15 +36,10 @@ async function readBranchInventory<T>(sessionId: string, directory: Promise<Retu
   pending: (value: unknown) => { through: number; next: unknown; tasks: T[] }, finished: (value: unknown) => T[]): Promise<Inventory<T>> {
   const { branches } = await directory
   const inventory: Inventory<T> = { tasks: [], errors: [] }
-  const known = new Map((chat.views[sessionId]?.lines ?? []).map((entry) => [entry.id, entry]))
   for (const branch of branches) {
     if (cancelled()) break
     const { branchId } = branch
     const params = { sessionId, branchId }
-    const knownLine = known.get(branchId)
-    let resolved = branchId === ROOT_BRANCH_ID
-      ? undefined
-      : lineDisplayName(branch) || (knownLine ? lineDisplayName(knownLine) : "")
     const branchTasks: T[] = []
     let branchError: string | undefined
     try {
@@ -64,14 +59,14 @@ async function readBranchInventory<T>(sessionId: string, directory: Promise<Retu
     } catch (cause) {
       branchError = cause instanceof Error ? cause.message : String(cause)
     }
+    const knownLine = branchId === ROOT_BRANCH_ID ? undefined : chat.views[sessionId]?.lines.find(({ id }) => id === branchId)
+    let resolved = branchId === ROOT_BRANCH_ID
+      ? undefined
+      : lineDisplayName(branch) || (knownLine ? lineDisplayName(knownLine) : "")
     if (branchId !== ROOT_BRANCH_ID && !resolved && (branchTasks.length > 0 || branchError !== undefined)
-      && branch.state !== "creation_failed" && connection.supports("session.branch.get") && !cancelled()) {
-      const detail = await connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail).catch(() => undefined)
+      && branch.state !== "creation_failed" && !cancelled()) {
+      resolved = await chat.readBranchName(sessionId, branchId)
       if (cancelled()) break
-      if (detail !== undefined) {
-        chat.recordBranchDetail(sessionId, detail)
-        resolved = lineDisplayName(detail)
-      }
     }
     const line = branchId === ROOT_BRANCH_ID ? undefined : resolved || branchId
     inventory.tasks.push(...branchTasks.map((task) => ({ ...task, branchId, line })))

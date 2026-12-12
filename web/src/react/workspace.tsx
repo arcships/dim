@@ -34,7 +34,7 @@ import { ProviderSettings } from "./provider-settings"
 import { archive, chat, connection, errorMessage, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
 import { SessionDirectory, titleFor, type BranchDirectory } from "./sidebar"
 import { BRANCH_TITLE_LIMIT, lineDisplayName, Lines, prepareBranchTitle } from "../lines"
-import { readBranchDetail, readBranches, readDisplayHistory } from "../rpc/read"
+import { readBranches, readDisplayHistory } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
 import { Timeline, type TimelineHandle } from "./timeline"
@@ -156,7 +156,6 @@ export function WorkspaceApp() {
   const [forkedSessions, setForkedSessions] = useState<ReadonlySet<string>>(() => new Set())
   const checkedForkMarkers = useRef(new Set<string>())
   const loadingBranches = useRef(new Set<string>())
-  const loadingBranchNames = useRef(new Set<string>())
   const sidebarReads = useRef({ active: 0, waiting: [] as (() => void)[] })
   const attachedBranches = useStoreValue(readAttachedBranches)
   const branchDirectories = new Map([...discoveredBranches, ...attachedBranches])
@@ -316,20 +315,13 @@ export function WorkspaceApp() {
   }, [readSidebar])
 
   const loadBranchName = useCallback(async (sessionId: string, branchId: string) => {
-    if (!connection.supports("session.branch.get") || attachedBranchesRef.current.has(sessionId) || branchNamesRef.current.get(sessionId)?.has(branchId)) return
-    const key = JSON.stringify([sessionId, branchId])
-    if (loadingBranchNames.current.has(key)) return
-    loadingBranchNames.current.add(key)
-    try {
-      const detail = await readSidebar(() => connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail))
-        .catch(() => undefined)
-      if (detail !== undefined) chat.recordBranchDetail(sessionId, detail)
-      const name = detail === undefined ? "" : lineDisplayName(detail)
-      setBranchNames((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, name)))
-    } finally {
-      loadingBranchNames.current.delete(key)
-    }
-  }, [readSidebar])
+    if (!connection.supports("session.branch.get") || branchNamesRef.current.get(sessionId)?.has(branchId)) return
+    const name = await chat.readBranchName(sessionId, branchId)
+    setBranchNames((previous) => {
+      if (previous.get(sessionId)?.get(branchId) === name) return previous
+      return new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, name))
+    })
+  }, [])
 
   const loadForkMarker = useCallback(async (sessionId: string) => {
     if (!connection.supports("session.history.display.tail") || checkedForkMarkers.current.has(sessionId)) return

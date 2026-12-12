@@ -3,14 +3,14 @@ import { defineStore } from "#workspace-store"
 import { alwaysCommand, alwaysRule, fileGrant, sameRule } from "../approvals"
 import { Projection, ThinkingDeltaDecoder, type TimelineRow } from "../projection"
 import { HistoryWindow } from "../history-window"
-import { BRANCH_TITLE_LIMIT, lineDisplayName, Lines, prepareBranchTitle, type LineView } from "../lines"
+import { BRANCH_TITLE_LIMIT, branchPurposeSummary, lineDisplayName, Lines, prepareBranchTitle, type LineView } from "../lines"
 import { ConnectionLost, RpcError } from "../rpc/client"
 import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
 import { readSubmit, readUploadedImage } from "../rpc/read"
 import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
 import { readRevision, readRules } from "../rpc/general-settings"
-import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, type BranchEntry, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
+import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
 import { useConnectionStore } from "./connection"
 import { useSessionsStore } from "./sessions"
 import { useUiStore } from "./ui"
@@ -120,7 +120,6 @@ type Channel = {
   main: BranchStream
   branches: Map<string, BranchStream>
   lines: Lines
-  hydratedLineNames: Set<string>
   states: Map<string, { running: boolean; stopping: boolean }>
   thinkingWires: Map<string, ThinkingDeltaDecoder>
   /** The newest move the server accepted; a completion older than it is stale. */
@@ -146,6 +145,15 @@ type Channel = {
 const HISTORY_TIMEOUT_MS = 60_000
 /** Snapshots go out one frame after the first change, however fast events arrive. */
 const PUBLISH_INTERVAL_MS = 16
+const NAME_READ_CONCURRENCY = 2
+
+type KnownBranchName = { title?: string; purpose?: string }
+type QueuedNameRead = {
+  sessionId: string
+  branchId: string
+  background: boolean
+  resolve: (name: string) => void
+}
 
 function stream(): BranchStream {
   return { projection: new Projection(), opened: false, before: undefined, through: 0, loadingEarlier: false, historyError: undefined, liveTask: undefined, progress: undefined, syncing: false, done: false, error: "", queued: [] }
@@ -173,6 +181,12 @@ function setStatus(channel: Channel, status: SessionView["status"]): void {
 export const useChatStore = defineStore("chat", () => {
   const views = shallowReactive<Record<string, SessionView>>({})
   const channels = new Map<string, Channel>()
+  const knownNames = new Map<string, Map<string, KnownBranchName>>()
+  const skippedNames = new Map<string, Set<string>>()
+  const inFlightNames = new Map<string, Promise<string>>()
+  const nameQueue: QueuedNameRead[] = []
+  const activeNameSessions = new Set<string>()
+  let resyncing = 0
   let activeSession = ""
   let refreshTimer: ReturnType<typeof setTimeout> | undefined
 
@@ -216,7 +230,6 @@ export const useChatStore = defineStore("chat", () => {
       main: stream(),
       branches: new Map(),
       lines: new Lines(),
-      hydratedLineNames: new Set(),
       states: new Map(),
       thinkingWires: new Map(),
       moves: 0,
@@ -241,21 +254,32 @@ export const useChatStore = defineStore("chat", () => {
    * all, and a tab that has opened many Sessions must not meet its limit.
    */
   async function resync(): Promise<void> {
-    const open = [...channels.values()].filter(channel => channel.view.status !== "closed")
-    const viewing = open.findIndex(channel => channel.view.sessionId === activeSession)
-    if (viewing > 0) open.unshift(...open.splice(viewing, 1))
-    const first = open[0]
-    const rest = open.slice(1)
-    const worker = async () => {
-      for (let next = rest.shift(); next !== undefined; next = rest.shift()) await sync(next)
+    resyncing++
+    skippedNames.clear()
+    dropQueuedNameReads(item => item.background)
+    try {
+      const open = [...channels.values()].filter(channel => channel.view.status !== "closed")
+      const viewing = open.findIndex(channel => channel.view.sessionId === activeSession)
+      if (viewing > 0) open.unshift(...open.splice(viewing, 1))
+      const first = open[0]
+      const rest = open.slice(1)
+      const worker = async () => {
+        for (let next = rest.shift(); next !== undefined; next = rest.shift()) await sync(next)
+      }
+      await Promise.all([...(first === undefined ? [] : [sync(first)]),
+        ...Array.from({ length: Math.min(3, rest.length) }, worker)])
+    } finally {
+      resyncing--
+      drainNameReads()
     }
-    await Promise.all([...(first === undefined ? [] : [sync(first)]),
-      ...Array.from({ length: Math.min(3, rest.length) }, worker)])
   }
 
   /** Names the Session the page shows, which a reconnect reads first. */
   function markActive(sessionId: string): void {
     activeSession = sessionId
+    if (sessionId !== "") dropQueuedNameReads(item => item.background && item.sessionId !== sessionId)
+    const channel = channels.get(sessionId)
+    if (channel !== undefined) queueMissingLineNames(channel)
   }
 
   async function sync(channel: Channel): Promise<void> {
@@ -299,7 +323,12 @@ export const useChatStore = defineStore("chat", () => {
       }
       const directory = await client().call("session.branches", { sessionId: view.sessionId }, readBranches)
       channel.lines.directory(directory.branches)
-      channel.hydratedLineNames.clear()
+      for (const entry of directory.branches) {
+        if (entry.branchId !== ROOT_BRANCH_ID && (entry.title !== undefined || entry.purpose !== undefined)) {
+          rememberName(view.sessionId, entry.branchId, entry.title, entry.purpose)
+        }
+      }
+      applyKnownNames(channel)
       // The centre is the default branch the directory reports: a resync that
       // discovers a move hands the stream over once, as a local move does. An
       // answer read before a move was accepted describes the centre that move
@@ -373,7 +402,7 @@ export const useChatStore = defineStore("chat", () => {
       publish(channel)
       if (view.status === "ready") {
         pumpHistory(channel)
-        void hydrateLineNames(channel)
+        queueMissingLineNames(channel)
       }
     }
   }
@@ -433,6 +462,7 @@ export const useChatStore = defineStore("chat", () => {
       })
       publish(channel)
       pumpHistory(channel)
+      queueMissingLineNames(channel)
     } catch (error) {
       if (error instanceof RpcError && error.appError === "session_closed") setStatus(channel, "closed")
       else if (!(error instanceof ConnectionLost)) {
@@ -504,7 +534,7 @@ export const useChatStore = defineStore("chat", () => {
         }
         const stream = ensureBranch(channel, branchId)
         if (stream.syncing) {
-          channel.lines.apply(branchId, notification.event)
+          applyLineEvent(channel, branchId, notification.event)
           stream.queued.push({ kind: "event", event: notification.event })
         } else if (!stream.opened) {
           applyEvent(channel, branchId, notification.event)
@@ -569,6 +599,7 @@ export const useChatStore = defineStore("chat", () => {
         channel.publishTimer = undefined
         channel.states.clear()
         channel.queued = []
+        clearSessionNames(view.sessionId)
         dropUploadedPastes(notification.sessionId)
         setStatus(channel, "closed")
         view.running = false
@@ -583,7 +614,7 @@ export const useChatStore = defineStore("chat", () => {
   }
 
   function applyEvent(channel: Channel, branchId: string, event: SessionEvent): void {
-    channel.lines.apply(branchId, event)
+    applyLineEvent(channel, branchId, event)
     const stream = ensureBranch(channel, branchId)
     if (!stream.opened) {
       stream.projection.applyControl(event)
@@ -921,7 +952,11 @@ export const useChatStore = defineStore("chat", () => {
         // describes anything.
         const through = loaded.window.through!
         await restoreControls(channel, branchId, loaded.projection, through)
-        if (branchId !== ROOT_BRANCH_ID) channel.lines.detail(await client().call("session.branch.get", { sessionId: channel.view.sessionId, branchId }, readBranchDetail))
+        if (branchId !== ROOT_BRANCH_ID) {
+          const detail = await client().call("session.branch.get", { sessionId: channel.view.sessionId, branchId }, readBranchDetail)
+          channel.lines.detail(detail)
+          rememberName(channel.view.sessionId, detail.branchId, detail.title, detail.purpose)
+        }
         await branch.liveTask?.catch(() => {})
         applyLineEvents(channel, branchId, loaded.events)
         loaded.projection.cursor = through
@@ -999,44 +1034,195 @@ export const useChatStore = defineStore("chat", () => {
       && (error.appError === "branch_missing" || error.appError === "unknown_branch" || error.message.startsWith("unknown branch"))
   }
 
+  function applyLineEvent(channel: Channel, branchId: string, event: SessionEvent): void {
+    channel.lines.apply(branchId, event)
+    if (event.content.kind === "branch-create") {
+      rememberName(channel.view.sessionId, event.content.branchId, event.content.title, event.content.prompt)
+    }
+  }
+
   function applyLineEvents(channel: Channel, branchId: string, events: readonly SessionEvent[]): void {
     for (const event of events) {
       if (event.content.kind === "branch-create" || event.content.kind === "branch-create-failed") {
-        channel.lines.apply(branchId, event)
+        applyLineEvent(channel, branchId, event)
       }
     }
   }
 
-  async function hydrateLineNames(channel: Channel): Promise<void> {
-    if (!useConnectionStore().supports("session.branch.get")) return
-    const sessionId = channel.view.sessionId
-    const missing = channel.lines.views().filter((line) =>
-      line.id !== ROOT_BRANCH_ID && !lineDisplayName(line) && line.state.kind !== "creation-failed" && !channel.hydratedLineNames.has(line.id))
-    for (const line of missing) {
-      if (channels.get(sessionId) !== channel || closed(channel.view)) return
-      if (channel.hydratedLineNames.has(line.id)) continue
-      channel.hydratedLineNames.add(line.id)
-      try {
-        const detail = await client().call("session.branch.get", { sessionId, branchId: line.id }, readBranchDetail)
-        if (channels.get(sessionId) !== channel || closed(channel.view) || channel.syncing) return
-        channel.lines.detail(detail)
-        changed(channel)
-      } catch (error) {
-        if (error instanceof ConnectionLost) {
-          channel.hydratedLineNames.delete(line.id)
-          return
+  function rememberName(sessionId: string, branchId: string, title: string | undefined, purpose: string | undefined): void {
+    if (branchId === ROOT_BRANCH_ID) return
+    const nextTitle = title?.trim() ? title.trim() : undefined
+    const nextPurpose = purpose === undefined ? undefined : branchPurposeSummary(purpose) || undefined
+    if (nextTitle !== undefined || nextPurpose !== undefined) {
+      let sessionNames = knownNames.get(sessionId)
+      if (sessionNames === undefined) {
+        sessionNames = new Map()
+        knownNames.set(sessionId, sessionNames)
+      }
+      const existing = sessionNames.get(branchId)
+      const mergedTitle = existing?.title ?? nextTitle
+      const mergedPurpose = existing?.purpose ?? nextPurpose
+      sessionNames.set(branchId, {
+        ...(mergedTitle === undefined ? {} : { title: mergedTitle }),
+        ...(mergedPurpose === undefined ? {} : { purpose: mergedPurpose }),
+      })
+    }
+    const channel = channels.get(sessionId)
+    if (channel !== undefined && !closed(channel.view)) {
+      if (channel.lines.name(branchId, title, purpose) && !channel.syncing) {
+        channel.view.lines = channel.lines.views()
+      }
+    }
+  }
+
+  function applyKnownNames(channel: Channel): void {
+    const cached = knownNames.get(channel.view.sessionId)
+    if (cached === undefined) return
+    for (const [branchId, entry] of cached) channel.lines.name(branchId, entry.title, entry.purpose)
+  }
+
+  function currentKnownName(sessionId: string, branchId: string): string {
+    const live = channels.get(sessionId)?.lines.displayName(branchId) ?? ""
+    if (live !== "") return live
+    const cached = knownNames.get(sessionId)?.get(branchId)
+    return cached === undefined ? "" : lineDisplayName(cached)
+  }
+
+  function dropQueuedNameReads(match: (item: QueuedNameRead) => boolean): void {
+    for (let index = nameQueue.length - 1; index >= 0; index--) {
+      const item = nameQueue[index]!
+      if (!match(item)) continue
+      nameQueue.splice(index, 1)
+      inFlightNames.delete(JSON.stringify([item.sessionId, item.branchId]))
+      item.resolve("")
+    }
+  }
+
+  function clearSessionNames(sessionId: string): void {
+    knownNames.delete(sessionId)
+    skippedNames.delete(sessionId)
+    dropQueuedNameReads(item => item.sessionId === sessionId)
+  }
+
+  function skipName(sessionId: string, branchId: string): void {
+    let skipped = skippedNames.get(sessionId)
+    if (skipped === undefined) {
+      skipped = new Set()
+      skippedNames.set(sessionId, skipped)
+    }
+    skipped.add(branchId)
+  }
+
+  function insertNameRead(entry: QueuedNameRead): void {
+    if (entry.background) {
+      nameQueue.push(entry)
+      return
+    }
+    const firstBackground = nameQueue.findIndex(item => item.background)
+    if (firstBackground === -1) nameQueue.push(entry)
+    else nameQueue.splice(firstBackground, 0, entry)
+  }
+
+  function drainNameReads(): void {
+    while (activeNameSessions.size < NAME_READ_CONCURRENCY) {
+      const index = nameQueue.findIndex(item =>
+        (!item.background || resyncing === 0) && !activeNameSessions.has(item.sessionId))
+      if (index === -1) return
+      const item = nameQueue.splice(index, 1)[0]!
+      const key = JSON.stringify([item.sessionId, item.branchId])
+      const channel = channels.get(item.sessionId)
+      if (item.background && (channel === undefined || closed(channel.view) || channel.syncing)) {
+        inFlightNames.delete(key)
+        item.resolve("")
+        continue
+      }
+      const existing = currentKnownName(item.sessionId, item.branchId)
+      if (existing !== "") {
+        inFlightNames.delete(key)
+        item.resolve(existing)
+        continue
+      }
+      if (!useConnectionStore().supports("session.branch.get")) {
+        inFlightNames.delete(key)
+        item.resolve("")
+        continue
+      }
+      activeNameSessions.add(item.sessionId)
+      void runNameRead(item, key)
+    }
+  }
+
+  async function runNameRead(item: QueuedNameRead, key: string): Promise<void> {
+    let lost = false
+    let resolved = ""
+    try {
+      const detail = await client().call("session.branch.get", { sessionId: item.sessionId, branchId: item.branchId }, readBranchDetail)
+      const channel = channels.get(item.sessionId)
+      if (channel !== undefined ? !closed(channel.view) : !item.background) {
+        rememberName(item.sessionId, detail.branchId, detail.title, detail.purpose)
+      }
+      resolved = lineDisplayName(detail)
+      if (resolved === "" && (channel !== undefined ? !closed(channel.view) : !item.background)) {
+        skipName(item.sessionId, item.branchId)
+      }
+    } catch (error) {
+      if (error instanceof ConnectionLost) {
+        lost = true
+        dropQueuedNameReads(() => true)
+      } else if (item.background) {
+        skipName(item.sessionId, item.branchId)
+      }
+    } finally {
+      activeNameSessions.delete(item.sessionId)
+      inFlightNames.delete(key)
+      item.resolve(resolved)
+      if (!lost) drainNameReads()
+    }
+  }
+
+  function readBranchName(sessionId: string, branchId: string, options?: { background?: boolean }): Promise<string> {
+    if (branchId === ROOT_BRANCH_ID) return Promise.resolve("")
+    const live = channels.get(sessionId)?.lines.displayName(branchId) ?? ""
+    if (live !== "") return Promise.resolve(live)
+    const cached = knownNames.get(sessionId)?.get(branchId)
+    const known = cached === undefined ? "" : lineDisplayName(cached)
+    if (known !== "") {
+      rememberName(sessionId, branchId, cached!.title, cached!.purpose)
+      return Promise.resolve(known)
+    }
+    if (!useConnectionStore().supports("session.branch.get")) return Promise.resolve("")
+    const background = options?.background === true
+    const key = JSON.stringify([sessionId, branchId])
+    const existing = inFlightNames.get(key)
+    if (existing !== undefined) {
+      if (!background) {
+        const queuedIndex = nameQueue.findIndex(item => item.sessionId === sessionId && item.branchId === branchId)
+        if (queuedIndex !== -1) {
+          const entry = nameQueue.splice(queuedIndex, 1)[0]!
+          entry.background = false
+          insertNameRead(entry)
+          drainNameReads()
         }
       }
+      return existing
     }
+    if (background && skippedNames.get(sessionId)?.has(branchId)) return Promise.resolve("")
+    let resolve!: (name: string) => void
+    const task = new Promise<string>(done => { resolve = done })
+    inFlightNames.set(key, task)
+    insertNameRead({ sessionId, branchId, background, resolve })
+    drainNameReads()
+    return task
   }
 
-  function recordBranchDetail(sessionId: string, detail: BranchEntry): void {
-    if (detail.branchId === ROOT_BRANCH_ID) return
-    const channel = channels.get(sessionId)
-    if (channel === undefined || closed(channel.view)) return
-    channel.hydratedLineNames.add(detail.branchId)
-    channel.lines.detail(detail)
-    changed(channel)
+  function queueMissingLineNames(channel: Channel): void {
+    if (channel.view.status !== "ready" || channel.syncing || !useConnectionStore().supports("session.branch.get")) return
+    const sessionId = channel.view.sessionId
+    if (activeSession !== "" && sessionId !== activeSession) return
+    for (const line of channel.lines.views()) {
+      if (line.id === ROOT_BRANCH_ID || lineDisplayName(line) !== "" || line.state.kind === "creation-failed") continue
+      void readBranchName(sessionId, line.id, { background: true })
+    }
   }
 
   function pumpHistory(channel: Channel): void {
@@ -1166,6 +1352,7 @@ export const useChatStore = defineStore("chat", () => {
       channels.delete(sessionId)
     }
     delete views[sessionId]
+    clearSessionNames(sessionId)
     dropUploadedPastes(sessionId)
   }
 
@@ -1512,7 +1699,10 @@ function uploadReason(body: string): string {
       view.error = ""
     }
     publish(channel)
-    if (view.status === "ready") pumpHistory(channel)
+    if (view.status === "ready") {
+      pumpHistory(channel)
+      queueMissingLineNames(channel)
+    }
   }
 
   /**
@@ -1638,5 +1828,5 @@ function uploadReason(body: string): string {
     publish(channel)
   }
 
-  return { views, open, forget, resync, markActive, receive, ensureLine, recordBranchDetail, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
+  return { views, open, forget, resync, markActive, receive, ensureLine, readBranchName, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
 })

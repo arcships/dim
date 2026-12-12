@@ -635,7 +635,7 @@ test("a branch-create event keeps its title on the line row and omits it when un
   assert.equal(untitled.purpose, "review docs")
 })
 
-test("an untitled branch-create row caps its first-line purpose at 120 Unicode scalar values", () => {
+test("an untitled branch-create row caps its raw first-line purpose at 120 Unicode scalar values", () => {
   const projection = new Projection()
   projection.apply(event(2, {
     kind: "branch-create",
@@ -644,8 +644,17 @@ test("an untitled branch-create row caps its first-line purpose at 120 Unicode s
     prompt: `${"🎉".repeat(121)}\nbody`,
     source: { kind: "user", operationId: "op-long" },
   }))
-  const [row] = projection.rows
-  assert.equal(row.kind, "line")
-  assert.equal(row.title, undefined)
-  assert.equal(row.purpose, "🎉".repeat(120))
+  projection.apply(event(3, {
+    kind: "branch-create",
+    branchId: "b-indent",
+    at: 2,
+    prompt: `    ${"🎉".repeat(116)}TAIL\nbody`,
+    source: { kind: "user", operationId: "op-indent" },
+  }))
+  const [longRow, indentRow] = projection.rows
+  assert.equal(longRow.kind, "line")
+  assert.equal(longRow.title, undefined)
+  assert.equal(longRow.purpose, "🎉".repeat(120))
+  assert.equal(indentRow.kind, "line")
+  assert.equal(indentRow.purpose, "🎉".repeat(116))
 })

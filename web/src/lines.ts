@@ -15,20 +15,9 @@ export type LineState =
 export const BRANCH_TITLE_LIMIT = 120
 const BRANCH_TITLE_LINE_BREAK = /[\r\n\u0085\u2028\u2029]/
 
-export type BranchTitleProblem = "empty" | "line-break" | "too-long"
+export type BranchTitleProblem = "line-break" | "too-long"
 
-export function branchTitleProblem(title: string): BranchTitleProblem | undefined {
-  if (BRANCH_TITLE_LINE_BREAK.test(title)) return "line-break"
-  if (title.trim() === "") return "empty"
-  if ([...title].length > BRANCH_TITLE_LIMIT) return "too-long"
-  return undefined
-}
-
-export function isValidBranchTitle(title: string): boolean {
-  return branchTitleProblem(title) === undefined
-}
-
-export function prepareBranchTitle(raw: string | undefined): { title?: string; problem?: Exclude<BranchTitleProblem, "empty"> } {
+export function prepareBranchTitle(raw: string | undefined): { title?: string; problem?: BranchTitleProblem } {
   if (raw === undefined) return {}
   if (BRANCH_TITLE_LINE_BREAK.test(raw)) return { problem: "line-break" }
   const trimmed = raw.trim()
@@ -38,8 +27,8 @@ export function prepareBranchTitle(raw: string | undefined): { title?: string; p
 }
 
 export function branchPurposeSummary(text: string): string {
-  const line = text.split(/\r?\n/, 1)[0]?.trim() ?? ""
-  return [...line].slice(0, BRANCH_TITLE_LIMIT).join("")
+  const first = text.split(/\r?\n/, 1)[0] ?? ""
+  return [...first].slice(0, BRANCH_TITLE_LIMIT).join("").trim()
 }
 
 export function lineDisplayName(line: { title?: string; purpose?: string }): string {
@@ -82,10 +71,15 @@ export class Lines {
 
   /** Replaces the tree with the directory's own lines: what ran before says nothing about them. */
   directory(entries: readonly BranchEntry[]): void {
+    const prior = new Map(this.nodes)
     this.nodes.clear()
     this.running.clear()
     this.snapshot = undefined
-    for (const entry of entries) this.detail(entry)
+    for (const entry of entries) {
+      this.detail(entry)
+      const previous = prior.get(entry.branchId)
+      if (previous !== undefined) this.name(entry.branchId, previous.title, previous.purpose)
+    }
   }
 
   detail(entry: BranchEntry): void {
@@ -93,14 +87,44 @@ export class Lines {
     this.snapshot = undefined
     const previous = this.nodes.get(entry.branchId)
     const title = nonEmptyTitle(entry.title) ?? previous?.title
+    const previousTerminal = previous?.ended !== undefined && previous.ended.kind !== "ending" ? previous.ended : undefined
+    const ended = entry.end !== undefined
+      ? endedState(entry.end.source, entry.end.ancestor)
+      : entry.state === "ended"
+        ? (previousTerminal ?? { kind: "ended" as const })
+        : previousTerminal ?? (entry.state === "ending" ? { kind: "ending" as const } : previous?.ended)
     this.nodes.set(entry.branchId, {
       id: entry.branchId, parentId: entry.parentBranchId!, at: entry.branchPoint!,
       ...(title === undefined ? {} : { title }),
       purpose: entry.purpose === undefined ? previous?.purpose ?? "" : branchPurposeSummary(entry.purpose),
       cutMessages: entry.cutMessages ?? previous?.cutMessages,
       order: previous?.order ?? this.nodes.size, failed: entry.state === "creation_failed",
-      ended: entry.state === "ending" ? { kind: "ending" } : entry.end === undefined ? (entry.state === "ended" ? { kind: "ended" } : previous?.ended) : endedState(entry.end.source, entry.end.ancestor),
+      ended,
     })
+  }
+
+  name(branchId: string, title: string | undefined, purpose: string | undefined): boolean {
+    if (branchId === ROOT_BRANCH_ID) return false
+    const node = this.nodes.get(branchId)
+    if (node === undefined) return false
+    let updated = false
+    const nextTitle = nonEmptyTitle(title)
+    if (node.title === undefined && nextTitle !== undefined) {
+      node.title = nextTitle
+      updated = true
+    }
+    const nextPurpose = purpose === undefined ? "" : branchPurposeSummary(purpose)
+    if (node.purpose === "" && nextPurpose !== "") {
+      node.purpose = nextPurpose
+      updated = true
+    }
+    if (updated) this.snapshot = undefined
+    return updated
+  }
+
+  displayName(branchId: string): string {
+    const node = this.nodes.get(branchId)
+    return node === undefined ? "" : lineDisplayName(node)
   }
 
   /** Folds one event of `branchId` into the tree. Repeated facts are idempotent. */
@@ -108,22 +132,12 @@ export class Lines {
     const content = event.content
     switch (content.kind) {
       case "branch-create": {
-        const title = nonEmptyTitle(content.title)
-        const purpose = branchPurposeSummary(content.prompt)
-        const existing = this.nodes.get(content.branchId)
-        if (existing !== undefined) {
-          let updated = false
-          if (existing.title === undefined && title !== undefined) {
-            existing.title = title
-            updated = true
-          }
-          if (existing.purpose === "" && purpose !== "") {
-            existing.purpose = purpose
-            updated = true
-          }
-          if (updated) this.snapshot = undefined
+        if (this.nodes.has(content.branchId)) {
+          this.name(content.branchId, content.title, content.prompt)
           return
         }
+        const title = nonEmptyTitle(content.title)
+        const purpose = branchPurposeSummary(content.prompt)
         this.snapshot = undefined
         this.nodes.set(content.branchId, {
           id: content.branchId,

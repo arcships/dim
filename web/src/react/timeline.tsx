@@ -966,7 +966,7 @@ function TranscriptRow({ row, sessionId, lineNames, actions, expanded, toggle, p
     </>
     case "stopped": return <p className="rw-notice">Stopped</p>
     case "line": {
-      const name = lineDisplayName(row) || lineNames?.get(row.branchId) || translate("lines.untitledBranch")
+      const name = lineDisplayName({ title: row.title }) || lineNames?.get(row.branchId) || lineDisplayName(row) || translate("lines.untitledBranch")
       const openLine = row.failed ? undefined : actions?.openLine
       return <><p className="rw-notice">{row.failed ? "Line failed" : "Line opened"} · {openLine
         ? <button className="rw-line-link" type="button" onClick={() => openLine(row.branchId)}>{name}</button>

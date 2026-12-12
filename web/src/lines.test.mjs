@@ -155,20 +155,19 @@ test("lines keep titles from directory, detail and creation events, and fall bac
   assert.equal(lineDisplayName({ title: "   ", purpose: "first line\nsecond line" }), "first line")
 })
 
-test("branch title validation enforces non-empty single-line titles up to 120 Unicode scalar values", async () => {
-  const { BRANCH_TITLE_LIMIT, branchTitleProblem, isValidBranchTitle } = await import("./lines.ts")
+test("prepareBranchTitle enforces non-empty single-line titles up to 120 Unicode scalar values and rejects boundary separators", async () => {
+  const { BRANCH_TITLE_LIMIT, prepareBranchTitle } = await import("./lines.ts")
   assert.equal(BRANCH_TITLE_LIMIT, 120)
-  assert.equal(branchTitleProblem(""), "empty")
-  assert.equal(branchTitleProblem("   \t  "), "empty")
-  assert.equal(branchTitleProblem("Check tests"), undefined)
-  assert.equal(isValidBranchTitle("a".repeat(120)), true)
-  assert.equal(isValidBranchTitle("🎉".repeat(120)), true)
-  assert.equal(branchTitleProblem("a".repeat(121)), "too-long")
-  assert.equal(branchTitleProblem("🎉".repeat(121)), "too-long")
-  assert.equal(isValidBranchTitle("a".repeat(121)), false)
-  for (const sep of ["\n", "\r", "\u0085", "\u2028", "\u2029"]) {
-    assert.equal(branchTitleProblem(`first${sep}second`), "line-break")
-    assert.equal(isValidBranchTitle(`first${sep}second`), false)
+  assert.deepEqual(prepareBranchTitle(undefined), {})
+  assert.deepEqual(prepareBranchTitle(""), {})
+  assert.deepEqual(prepareBranchTitle("   \t  "), {})
+  assert.deepEqual(prepareBranchTitle("  CI watch  "), { title: "CI watch" })
+  assert.deepEqual(prepareBranchTitle("a".repeat(120)), { title: "a".repeat(120) })
+  assert.deepEqual(prepareBranchTitle("🎉".repeat(120)), { title: "🎉".repeat(120) })
+  assert.deepEqual(prepareBranchTitle("a".repeat(121)), { problem: "too-long" })
+  assert.deepEqual(prepareBranchTitle("🎉".repeat(121)), { problem: "too-long" })
+  for (const raw of ["first\nsecond", "first\rsecond", "first\u0085second", "first\u2028second", "first\u2029second", "\u2028CI", "CI\u2029", "CI\u0085", "\n", "\u2028", "\rCI", "CI\n"]) {
+    assert.deepEqual(prepareBranchTitle(raw), { problem: "line-break" })
   }
 })
 
@@ -196,7 +195,7 @@ test("updating a cached orphan branch invalidates the views snapshot and exposes
   assert.equal(lineDisplayName(lines.views()[1]), "Review")
 })
 
-test("untitled purpose fallback caps at 120 Unicode scalar values across live, directory, and legacy paths", async () => {
+test("untitled purpose fallback slices the raw first line to 120 Unicode scalar values before trimming", async () => {
   const { lineDisplayName } = await import("./lines.ts")
   const prompt = `${"🎉".repeat(121)}\nbody`
   const expected = "🎉".repeat(120)
@@ -211,22 +210,44 @@ test("untitled purpose fallback caps at 120 Unicode scalar values across live, d
   assert.equal(lines.views()[1].purpose, expected)
   assert.equal([...lineDisplayName(lines.views()[1])].length, 120)
 
-  lines.directory([{ branchId: "b-legacy", parentBranchId: "main", branchPoint: 1, state: "open", head: 3, purpose: prompt }])
-  assert.equal(lines.views()[1].purpose, expected)
-  assert.equal([...lineDisplayName(lines.views()[1])].length, 120)
-  assert.equal([...lineDisplayName({ purpose: prompt })].length, 120)
+  const indented = `    ${"🎉".repeat(116)}TAIL\nbody`
+  const serverTitle = `    ${"🎉".repeat(116)}`
+  lines.apply("main", event(3, {
+    kind: "branch-create",
+    branchId: "b-indent",
+    at: 2,
+    prompt: indented,
+    source: { kind: "user", operationId: "op-indent" },
+  }))
+  const liveName = lineDisplayName(lines.views().find((line) => line.id === "b-indent"))
+  lines.directory([{ branchId: "b-indent", parentBranchId: "main", branchPoint: 2, state: "open", head: 3, title: serverTitle }])
+  const directoryName = lineDisplayName(lines.views()[1])
+  lines.directory([{ branchId: "b-indent", parentBranchId: "main", branchPoint: 2, state: "open", head: 3, purpose: indented }])
+  const legacyName = lineDisplayName(lines.views()[1])
+
+  assert.equal(liveName, "🎉".repeat(116))
+  assert.equal(directoryName, "🎉".repeat(116))
+  assert.equal(legacyName, "🎉".repeat(116))
+  assert.equal(liveName.endsWith("TAIL"), false)
 })
 
-test("prepareBranchTitle rejects boundary line separators and omits only horizontal whitespace", async () => {
-  const { branchTitleProblem, prepareBranchTitle } = await import("./lines.ts")
-  assert.deepEqual(prepareBranchTitle(undefined), {})
-  assert.deepEqual(prepareBranchTitle(""), {})
-  assert.deepEqual(prepareBranchTitle("   \t  "), {})
-  assert.deepEqual(prepareBranchTitle("  CI watch  "), { title: "CI watch" })
-  for (const raw of ["\u2028CI", "CI\u2029", "CI\u0085", "CI\u2028tags", "\n", "\u2028", "\rCI", "CI\n"]) {
-    assert.equal(branchTitleProblem(raw), "line-break")
-    assert.deepEqual(prepareBranchTitle(raw), { problem: "line-break" })
-  }
-  assert.deepEqual(prepareBranchTitle("🎉".repeat(121)), { problem: "too-long" })
-  assert.deepEqual(prepareBranchTitle("🎉".repeat(120)), { title: "🎉".repeat(120) })
+test("name updates keep terminal states intact and directory reloads retain previously learned names", async () => {
+  const lines = new Lines()
+  lines.directory([{ branchId: "worker", parentBranchId: "main", branchPoint: 1, state: "ending", head: 2 }])
+  lines.apply("main", event(3, {
+    kind: "branch-ended",
+    branchId: "worker",
+    source: { kind: "host", operationId: "end" },
+  }))
+  assert.deepEqual(lines.views()[1].state, { kind: "ended-by-operation" })
+
+  assert.equal(lines.name("worker", undefined, "Review docs\nmore"), true)
+  assert.equal(lines.views()[1].purpose, "Review docs")
+  assert.deepEqual(lines.views()[1].state, { kind: "ended-by-operation" })
+
+  lines.detail({ branchId: "worker", parentBranchId: "main", branchPoint: 1, state: "ending", head: 2, purpose: "Review docs" })
+  assert.deepEqual(lines.views()[1].state, { kind: "ended-by-operation" })
+
+  lines.directory([{ branchId: "worker", parentBranchId: "main", branchPoint: 1, state: "ended", head: 2 }])
+  assert.equal(lines.views()[1].purpose, "Review docs")
 })

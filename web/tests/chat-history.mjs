@@ -2593,3 +2593,216 @@ test("legacy directory names come from parent history or branch.get without open
   assert.equal(lineDisplayName(chat.views.session.lines.find(line => line.id === "older")), "Old branch task")
   assert.deepEqual(branchGetCalls, ["older"])
 })
+
+test("retryCentre loads legacy directory names after an initial history failure", async t => {
+  const calls = []
+  let failed = false
+  const chat = session(t, () => {
+    if (!failed) {
+      failed = true
+      throw new Error("history unavailable")
+    }
+    return page([], 0)
+  }, {
+    "session.branch.get": ({ branchId }) => {
+      calls.push(branchId)
+      return { branchId, parentBranchId: "main", branchPoint: 0, head: 0, state: "open", purpose: "Review docs" }
+    },
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.status === "failed")
+  chat.retryCentre("session")
+  await until(() => chat.views.session.status === "ready" && !chat.views.session.retryingCentre)
+  await until(() => chat.views.session.lines[1]?.purpose === "Review docs")
+  assert.equal(chat.views.session.lines[1].purpose, "Review docs")
+  assert.deepEqual(calls, ["worker"])
+})
+
+test("known legacy line names survive reconnect failures and pre-open reads share names without re-fetching", async t => {
+  let gets = 0
+  const chat = session(t, () => page([], 0), {
+    "session.branch.get": ({ branchId }) => {
+      if (++gets > 1) throw new Error("detail unavailable")
+      return { branchId, parentBranchId: "main", branchPoint: 0, head: 0, state: "open", purpose: "Review docs" }
+    },
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.lines[1]?.purpose === "Review docs")
+  assert.equal(chat.views.session.lines[1].purpose, "Review docs")
+  await chat.resync()
+  assert.equal(chat.views.session.status, "ready")
+  assert.equal(chat.views.session.lines[1].purpose, "Review docs")
+
+  const preOpenGets = []
+  const preOpen = session(t, () => page([], 0), {
+    "session.branches": ({ sessionId }) => ({
+      branches: sessionId === "other" ? [{ branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 0, state: "open" }] : [],
+      defaultBranchId: "main",
+    }),
+    "session.branch.get": ({ sessionId, branchId }) => {
+      preOpenGets.push(`${sessionId}:${branchId}`)
+      return { branchId, parentBranchId: "main", branchPoint: 0, head: 0, state: "open", purpose: "Learned in sidebar" }
+    },
+  })
+  assert.equal(await preOpen.readBranchName("other", "worker"), "Learned in sidebar")
+  assert.deepEqual(preOpenGets, ["other:worker"])
+  preOpen.open("other")
+  await until(() => preOpen.views.other.status === "ready")
+  assert.equal(preOpen.views.other.lines[1].purpose, "Learned in sidebar")
+  assert.deepEqual(preOpenGets, ["other:worker"])
+})
+
+test("loadEarlier populates legacy child names from paginated parent history without branch.get", async t => {
+  const earlierFact = event(1, { kind: "branch-create", branchId: "worker", at: 0, prompt: "Earlier branch\nmore", source: { kind: "user", operationId: "op" } })
+  let detailCalls = 0
+  const chat = session(t, params => {
+    if (params.before === undefined) return { ...page([input(10, "recent")], 10), nextBefore: 10, done: false }
+    return { ...page([earlierFact], 10), nextBefore: 1, done: true }
+  }, {
+    "session.branches": () => ({
+      branches: [{ branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }],
+      defaultBranchId: "main",
+    }),
+    "session.branch.get": () => {
+      detailCalls++
+      throw new Error("should not call branch.get")
+    },
+  }, true, true, true)
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch.get" && key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.status === "ready")
+  assert.equal(chat.views.session.earlier, true)
+  assert.equal(chat.views.session.lines[1].purpose, "")
+  await chat.loadEarlier("session", "main")
+  assert.equal(chat.views.session.lines[1].purpose, "Earlier branch")
+  assert.equal(detailCalls, 0)
+})
+
+test("disconnect stops background name hydration and resync retries remaining branches", async t => {
+  const branches = ["a", "b"].map(branchId => ({ branchId, parentBranchId: "main", branchPoint: 1, head: 0, state: "open" }))
+  const calls = []
+  const chat = session(t, () => page([], 0), {
+    "session.branches": () => ({ branches, defaultBranchId: "main" }),
+    "session.branch.get": ({ branchId }) => {
+      calls.push(branchId)
+      if (calls.length === 1) throw new ConnectionLost()
+      return { ...branches.find(line => line.branchId === branchId), purpose: `Task ${branchId}` }
+    },
+  })
+  await until(() => chat.views.session.status === "ready")
+  await until(() => calls.length === 1)
+  assert.deepEqual(calls, ["a"])
+
+  await chat.resync()
+  await until(() => chat.views.session.lines[2]?.purpose === "Task b")
+  assert.deepEqual(calls, ["a", "a", "b"])
+  assert.equal(chat.views.session.lines[1].purpose, "Task a")
+  assert.equal(chat.views.session.lines[2].purpose, "Task b")
+})
+
+test("background name hydration stays bounded across reconnecting sessions and never starves attach", async t => {
+  const worker = { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 0, state: "open" }
+  const late = { branchId: "late", parentBranchId: "main", branchPoint: 1, head: 0, state: "open" }
+  let reconnecting = false
+  const chat = session(t, () => page([], 0), {
+    "session.branches": () => ({ branches: reconnecting ? [worker, late] : [worker], defaultBranchId: "main" }),
+    "session.branch.get": ({ branchId }) => ({ ...(branchId === "late" ? late : worker), purpose: `Task ${branchId}` }),
+  })
+  const { connection } = globalThis.historyStores
+  const supports = connection.supports
+  connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  const ids = ["session", ...Array.from({ length: 69 }, (_, i) => `s${i}`)]
+  for (const id of ids) {
+    chat.open(id)
+    await until(() => chat.views[id]?.status === "ready")
+  }
+  reconnecting = true
+  const release = deferred()
+  const call = connection.client.call
+  const refused = []
+  let waiting = 0
+  let peak = 0
+  let attaches = 0
+  let peakBeforeAllAttached = 0
+  connection.client.call = async (method, params) => {
+    if (waiting >= 64) {
+      refused.push(method)
+      throw new RpcError(-32000, "Connection request limit reached", "connection_busy")
+    }
+    if (method === "session.attach") attaches++
+    if (method === "session.branch.get") {
+      waiting++
+      peak = Math.max(peak, waiting)
+      if (attaches < ids.length) peakBeforeAllAttached = Math.max(peakBeforeAllAttached, waiting)
+      try { await release.promise } finally { waiting-- }
+    }
+    return call(method, params)
+  }
+  try {
+    await chat.resync()
+    const failed = ids.filter(id => chat.views[id].status === "failed")
+    assert.equal(failed.length, 0)
+    assert.deepEqual(refused, [])
+    assert.equal(attaches, ids.length)
+    assert.equal(peakBeforeAllAttached, 0)
+    await until(() => peak === 2)
+    assert.equal(peak, 2)
+  } finally {
+    release.resolve()
+    for (const id of ids) chat.forget(id)
+  }
+})
+
+test("opening a child while another name read is in flight does not request the opened child twice", async t => {
+  const held = deferred()
+  const calls = []
+  const branches = ["a", "b"].map((branchId, i) => ({ branchId, parentBranchId: "main", branchPoint: i, head: 0, state: "open" }))
+  const chat = session(t, () => page([], 0), {
+    "session.branches": () => ({ branches, defaultBranchId: "main" }),
+    "session.branch.get": ({ branchId }) => {
+      calls.push(branchId)
+      return branchId === "a" ? held.promise : { ...branches[1], purpose: "Task B" }
+    },
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.status === "ready")
+  await until(() => calls.length === 1)
+  assert.deepEqual(calls, ["a"])
+
+  chat.ensureLine("session", "b")
+  await until(() => chat.views.session.lines[2]?.purpose === "Task B")
+  held.resolve({ ...branches[0], purpose: "Task A" })
+  await until(() => chat.views.session.lines[1]?.purpose === "Task A")
+  assert.deepEqual(calls, ["a", "b"])
+})
+
+test("a late branch name response does not overwrite a newer terminal line state or revive sessionRunning", async t => {
+  const held = deferred()
+  const branch = { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 2, state: "ending" }
+  const chat = session(t, () => page([], 0), {
+    "session.branches": () => ({ branches: [branch], defaultBranchId: "main" }),
+    "session.branch.get": () => held.promise,
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.status === "ready")
+  const line = () => chat.views.session.lines.find(entry => entry.id === "worker")
+  chat.receive({ method: "session.state", sessionId: "session", branchId: "worker", running: false, stopping: true })
+  receive(chat, "main", event(1, { kind: "branch-ended", branchId: "worker", source: { kind: "host", operationId: "end" } }))
+  await until(() => line()?.state.kind === "ended-by-operation")
+  assert.equal(chat.views.session.sessionRunning, false)
+
+  held.resolve({ ...branch, purpose: "Review docs", end: { source: { kind: "host", operationId: "end" } } })
+  await until(() => line()?.purpose === "Review docs")
+  assert.equal(line().state.kind, "ended-by-operation")
+  assert.equal(chat.views.session.sessionRunning, false)
+})
