@@ -4205,6 +4205,59 @@ mod tests {
         }
     }
 
+    fn assert_normal_scrollbar(edge: &[EdgeCell], mode: ColorMode, label: &str) {
+        assert!(
+            edge.iter().all(|cell| !cell.has_bg),
+            "{label}: rightmost column must not paint background"
+        );
+        assert!(
+            edge.iter().all(|cell| matches!(cell.ch, '│' | '┃')),
+            "{label}: {:?}",
+            edge.iter().map(|c| c.ch).collect::<String>()
+        );
+        assert_eq!(edge[0].ch, '│', "{label}: expected track at top");
+        assert_eq!(edge[5].ch, '┃', "{label}: expected thumb at bottom");
+        match mode {
+            ColorMode::TrueColor => {
+                for (y, cell) in edge.iter().enumerate() {
+                    assert!(
+                        cell.fg.as_deref().is_some_and(|fg| fg.starts_with("38;2;")),
+                        "{label} row {y}: expected RGB foreground, got {:?}",
+                        cell.fg
+                    );
+                    assert!(
+                        !cell.faint,
+                        "{label} row {y}: normal TrueColor scrollbar must not be faint"
+                    );
+                    let expected = if cell.ch == '│' {
+                        &edge[0].fg
+                    } else {
+                        &edge[5].fg
+                    };
+                    assert_eq!(&cell.fg, expected, "{label} row {y}: inconsistent fg");
+                }
+                assert_ne!(
+                    edge[0].fg, edge[5].fg,
+                    "{label}: track and thumb fg must differ"
+                );
+            }
+            ColorMode::Ansi256 | ColorMode::Ansi16 => {
+                for (y, cell) in edge.iter().enumerate() {
+                    assert!(
+                        cell.fg.is_none(),
+                        "{label} row {y}: unexpected fg {:?}",
+                        cell.fg
+                    );
+                    assert_eq!(
+                        cell.faint,
+                        cell.ch == '│',
+                        "{label} row {y}: only low-color track should be faint"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn scrollbar_renders_foreground_thin_lines_without_right_edge_background() {
         let mut doc = Doc::new();
@@ -4223,39 +4276,11 @@ mod tests {
                     assert!(screen.pinned.is_none());
                     let mut emu = EdgeScreen::new(SIZE);
                     emu.feed(&bytes);
-                    let edge = &emu.edge[..6];
-                    assert!(
-                        edge.iter().all(|cell| !cell.has_bg),
-                        "{id} {mode:?} {appearance:?}: rightmost column must not paint background"
+                    assert_normal_scrollbar(
+                        &emu.edge[..6],
+                        mode,
+                        &format!("{id} {mode:?} {appearance:?}"),
                     );
-                    assert!(
-                        edge.iter().all(|cell| matches!(cell.ch, '│' | '┃')),
-                        "{id} {mode:?} {appearance:?}: {:?}",
-                        edge.iter().map(|c| c.ch).collect::<String>()
-                    );
-                    assert_eq!(edge[0].ch, '│');
-                    assert_eq!(edge[5].ch, '┃');
-                    match mode {
-                        ColorMode::TrueColor => {
-                            assert!(
-                                edge.iter().all(|cell| {
-                                    cell.fg.as_deref().is_some_and(|fg| fg.starts_with("38;2;"))
-                                }),
-                                "{id} {appearance:?}: expected RGB foreground"
-                            );
-                            assert_ne!(edge[0].fg, edge[5].fg);
-                        }
-                        ColorMode::Ansi256 | ColorMode::Ansi16 => {
-                            for cell in edge {
-                                assert!(
-                                    cell.fg.is_none(),
-                                    "{id} {mode:?} {appearance:?}: unexpected fg {:?}",
-                                    cell.fg
-                                );
-                                assert_eq!(cell.faint, cell.ch == '│');
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -4299,11 +4324,8 @@ mod tests {
             let before = screen.render(&f, SIZE, &theme.palette, &doc);
             emu.feed(&before);
             let baseline = emu.edge[..6].to_vec();
-            assert_eq!(baseline[0].ch, '│');
-            assert_eq!(baseline[5].ch, '┃');
-            if mode == ColorMode::TrueColor {
-                assert_ne!(baseline[0].fg, baseline[5].fg);
-            }
+            let label = format!("{mode:?} {appearance:?}");
+            assert_normal_scrollbar(&baseline, mode, &format!("{label} before"));
             f.overlay = Some(overlay.clone());
             let bytes = screen.render(&f, SIZE, &theme.palette, &doc);
             emu.feed(&bytes);
@@ -4317,15 +4339,111 @@ mod tests {
             );
             assert!(emu.emu.row(1).starts_with("row 7"));
             for (y, (cell, base)) in overlaid.iter().zip(&baseline).enumerate() {
-                assert_eq!(cell.ch, base.ch, "{mode:?} {appearance:?} row {y}");
-                assert_eq!(cell.fg, base.fg, "{mode:?} {appearance:?} row {y} fg");
-                assert!(cell.faint, "{mode:?} {appearance:?} row {y} faint");
-                assert!(!cell.has_bg, "{mode:?} {appearance:?} row {y} bg");
+                assert_eq!(cell.ch, base.ch, "{label} row {y}");
+                assert_eq!(cell.fg, base.fg, "{label} row {y} fg");
+                assert!(cell.faint, "{label} row {y} faint");
+                assert!(!cell.has_bg, "{label} row {y} bg");
             }
             f.overlay = None;
             let after = screen.render(&f, SIZE, &theme.palette, &doc);
             emu.feed(&after);
-            assert_eq!(emu.edge[..6], baseline[..], "{mode:?} {appearance:?}");
+            assert_normal_scrollbar(&emu.edge[..6], mode, &format!("{label} after"));
+            assert_eq!(emu.edge[..6], baseline[..], "{label}");
+        }
+    }
+
+    #[test]
+    fn a_full_width_overlay_hides_the_scrollbar_on_covered_rows() {
+        let mut doc = Doc::new();
+        for i in 0..10 {
+            doc.say(&[&format!("row {i}               right")]);
+        }
+        let border = format!("+{}+", "-".repeat(SIZE.0 as usize - 2));
+        let full_width = Overlay {
+            rows: vec![
+                border.clone(),
+                format!("|{:^28}|", "login url"),
+                format!("|{:^28}|", "copy"),
+                border,
+            ],
+            cursor: None,
+        };
+        for (mode, appearance, id, bg) in [
+            (
+                ColorMode::TrueColor,
+                Appearance::Light,
+                "system",
+                Some("#ffffff"),
+            ),
+            (
+                ColorMode::TrueColor,
+                Appearance::Dark,
+                "dim-dark",
+                Some("#1e1e1e"),
+            ),
+            (
+                ColorMode::Ansi256,
+                Appearance::Light,
+                "system",
+                Some("#ffffff"),
+            ),
+            (ColorMode::Ansi16, Appearance::Dark, "system", None),
+        ] {
+            let theme = crate::ui::theme::Theme::named(id, mode, appearance, bg);
+            let mut screen = FullScreen::new(SIZE, false);
+            let mut emu = EdgeScreen::new(SIZE);
+            let mut f = frame(&[], &DOCK);
+            let before = screen.render(&f, SIZE, &theme.palette, &doc);
+            emu.feed(&before);
+            let baseline = emu.edge[..6].to_vec();
+            let label = format!("{mode:?} {appearance:?}");
+            assert_normal_scrollbar(&baseline, mode, &format!("{label} before"));
+            assert!(baseline[1..5].iter().any(|cell| cell.ch == '│'));
+            assert!(baseline[1..5].iter().any(|cell| cell.ch == '┃'));
+            f.overlay = Some(full_width.clone());
+            let bytes = screen.render(&f, SIZE, &theme.palette, &doc);
+            emu.feed(&bytes);
+            let output = String::from_utf8(bytes).unwrap();
+            let occluded = output
+                .split_once("\x1b[2;1H")
+                .and_then(|(_, rest)| rest.split_once("\x1b[6;1H"))
+                .expect("full-width overlay rows 1..5 painted")
+                .0;
+            assert!(
+                !occluded.contains('│') && !occluded.contains('┃'),
+                "{label}: full-width overlay rows must not emit scrollbar: {occluded:?}"
+            );
+            if mode == ColorMode::TrueColor {
+                assert!(
+                    !occluded.contains("38;2;"),
+                    "{label}: full-width overlay rows must not emit scrollbar RGB: {occluded:?}"
+                );
+            }
+            for (y, expected_row) in (1..5).zip(&full_width.rows) {
+                assert_eq!(emu.emu.row(y), *expected_row, "{label} row {y}");
+                let expected_ch = expected_row.chars().last().unwrap();
+                assert_eq!(
+                    emu.edge[y],
+                    EdgeCell {
+                        ch: expected_ch,
+                        fg: None,
+                        has_bg: false,
+                        faint: false,
+                    },
+                    "{label} row {y} rightmost cell belongs to overlay"
+                );
+            }
+            for y in [0, 5] {
+                assert_eq!(emu.edge[y].ch, baseline[y].ch, "{label} row {y}");
+                assert_eq!(emu.edge[y].fg, baseline[y].fg, "{label} row {y} fg");
+                assert!(emu.edge[y].faint, "{label} row {y} faint");
+                assert!(!emu.edge[y].has_bg, "{label} row {y} bg");
+            }
+            f.overlay = None;
+            let after = screen.render(&f, SIZE, &theme.palette, &doc);
+            emu.feed(&after);
+            assert_normal_scrollbar(&emu.edge[..6], mode, &format!("{label} after"));
+            assert_eq!(emu.edge[..6], baseline[..], "{label}");
         }
     }
 
