@@ -77,6 +77,56 @@ func TestMobileModelSettingsReportTheAdoptedBranchAndRejectIneligibleChanges(t *
 	expectSelection("second", "", "")
 }
 
+func TestMobileEffortUsesAdoptedOptionsAndAConditionalPreferenceUpdate(t *testing.T) {
+	requested := []string{mobileModelSelectCapability, mobileEffortCapability}
+	features := []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}
+	controls := negotiateMobileControls(requested, features, nil, true)
+	if slices.Contains(controls, mobileEffortCapability) {
+		t.Fatal("unconditional native update cannot safely change effort")
+	}
+	b := inputTestBusiness(t, mobileInputStore{}, func(request mobileInputTestRequest) string {
+		switch request.Method {
+		case mobileModelQuery:
+			return `{"models":[{"providerId":"p","providerName":"Dim","model":{"id":"m","name":"M"}}]}`
+		case mobileNativeModelGet:
+			return `{"branchId":"real-branch","through":32,"configuration":{"model":{"providerId":"p","modelId":"m"},"modelPreferences":{"reasoningEffort":"low","serviceTier":"priority"},"capabilitySnapshot":{"capabilities":{"reasoning":true},"reasoning":{"supported":true,"effortOptions":["low","high"]}}}}`
+		case mobileNativeModelUpdate:
+			if string(request.Params) != `{"sessionId":"s","branchId":"real-branch","expectedModel":{"providerId":"p","modelId":"m","through":32},"modelPreferences":{"reasoningEffort":"high"}}` {
+				t.Errorf("unexpected preference operation: %s", request.Params)
+			}
+			return `{"code":-32000,"data":{"appError":"configuration_superseded"}}`
+		}
+		t.Errorf("unexpected method: %s", request.Method)
+		return ""
+	})
+	b.controls, b.modelQuery = controls, true
+	const method = "session.set_reasoning_effort"
+	const params = `{"sessionId":"s","branchId":"real-branch","providerId":"p","modelId":"m","expectedThrough":32,"effort":"high"}`
+	if reply := callMobileControl(t, b, method, params); reply.Error == nil || reply.Error.Code != -32601 {
+		t.Fatal("old backend allowed a preference update")
+	}
+	b.controls = negotiateMobileControls(requested, append(features, "session.model.update.expectedModel"), nil, true)
+	b.eligibility = &accountIOSEligibility{ProviderID: "p", AllowedModels: []string{"m"}}
+	reply := callMobileControl(t, b, "model.list", `{"sessionId":"s"}`)
+	model := reply.Result.(mobileModelList).Selection
+	if model.EffortControl == nil || model.EffortControl.Through != 32 || !slices.Equal(model.EffortControl.Options, []string{"low", "high"}) {
+		t.Fatalf("missing branch snapshot: %+v", model)
+	}
+	for _, request := range []string{
+		`{"sessionId":"s","branchId":"wrong","providerId":"p","modelId":"m","expectedThrough":32,"effort":"high"}`,
+		`{"sessionId":"s","branchId":"real-branch","providerId":"other","modelId":"m","expectedThrough":32,"effort":"high"}`,
+		`{"sessionId":"s","branchId":"real-branch","providerId":"p","modelId":"m","expectedThrough":31,"effort":"high"}`,
+		`{"sessionId":"s","branchId":"real-branch","providerId":"p","modelId":"m","expectedThrough":32,"effort":"xhigh"}`,
+	} {
+		if callMobileControl(t, b, method, request).Error == nil {
+			t.Fatal("invalid effort target accepted")
+		}
+	}
+	if reply := callMobileControl(t, b, method, params); reply.Error == nil || reply.Error.Message != errMobileModelChanged.Error() {
+		t.Fatalf("concurrent native change was not reported: %+v", reply)
+	}
+}
+
 func TestMobilePermissionPresetUsesTheAttachedBranchAndRechecksReadAccess(t *testing.T) {
 	reads := 0
 	b := inputTestBusiness(t, mobileInputStore{}, func(request mobileInputTestRequest) string {
