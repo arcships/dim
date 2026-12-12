@@ -2874,13 +2874,13 @@ impl SqliteStoragePlugin {
         self.startup_progress = Some(startup_progress);
         self
     }
-}
-impl Plugin for SqliteStoragePlugin {
-    type Deps = ();
-    fn name(&self) -> &str {
-        "SqliteStorage"
-    }
-    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+
+    async fn apply_with_close_budget(
+        &self,
+        ctx: &Ctx,
+        close_budget: Duration,
+        #[cfg(test)] before_provide: Option<BeforeProvideHook>,
+    ) -> rutis::Result {
         let path = self.path.clone();
         let output_root = self.output_root.clone();
         let session_postgres_store = self.session_postgres_store.clone();
@@ -2939,7 +2939,7 @@ impl Plugin for SqliteStoragePlugin {
             () = shutdown_observed(ctx) => {
                 cancel_guard.armed = false;
                 cancelling.cancel();
-                let cancel_deadline = tokio::time::Instant::now() + OPEN_CANCEL_JOIN_BUDGET;
+                let cancel_deadline = tokio::time::Instant::now() + close_budget;
                 match tokio::time::timeout_at(cancel_deadline, &mut rx).await {
                     Ok(Ok(Ok(db))) => {
                         let remaining =
@@ -2959,7 +2959,7 @@ impl Plugin for SqliteStoragePlugin {
                     }
                     Err(_) => {
                         let message = format!(
-                            "the store open kept the database locked past the {OPEN_CANCEL_JOIN_BUDGET:?} cancellation budget; the next startup recovers through the cutover journal",
+                            "the store open kept the database locked past the {close_budget:?} cancellation budget; the next startup recovers through the cutover journal",
                         );
                         tracing::error!(db_path = %self.path.display(), "{message}");
                         return Err(open_failed(message));
@@ -2977,8 +2977,12 @@ impl Plugin for SqliteStoragePlugin {
         if let Err(error) =
             ctx.effect(move || async move { owned.close().await.map_err(Into::into) })
         {
-            close_storage_within_budget(&self.path, db, OPEN_CANCEL_JOIN_BUDGET).await?;
+            close_storage_within_budget(&self.path, db, close_budget).await?;
             return Err(error);
+        }
+        #[cfg(test)]
+        if let Some(before_provide) = before_provide {
+            before_provide(&db);
         }
         if let Some(assembly) = &self.assembly {
             assembly.store_opened();
@@ -2989,6 +2993,21 @@ impl Plugin for SqliteStoragePlugin {
         )?;
         ctx.provide_as::<SqliteStorage>(db)?;
         Ok(())
+    }
+}
+impl Plugin for SqliteStoragePlugin {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "SqliteStorage"
+    }
+    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        self.apply_with_close_budget(
+            ctx,
+            OPEN_CANCEL_JOIN_BUDGET,
+            #[cfg(test)]
+            None,
+        )
+        .await
     }
 }
 
@@ -3022,6 +3041,116 @@ async fn an_ordinary_v64_open_does_not_arm_a_migration_lease() {
 }
 
 #[cfg(test)]
+type BeforeProvideHook = Box<dyn FnOnce(&SqliteStorage) + Send>;
+
+#[cfg(test)]
+type CloseBlockerGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
+
+#[cfg(test)]
+struct HoldOnDrop(CloseBlockerGate);
+
+#[cfg(test)]
+impl HoldOnDrop {
+    fn keep(&self) -> i64 {
+        1
+    }
+}
+
+#[cfg(test)]
+impl Drop for HoldOnDrop {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut state = lock.lock().unwrap();
+        state.0 = true;
+        cv.notify_all();
+        while !state.1 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+struct ReleaseOnDrop(CloseBlockerGate);
+
+#[cfg(test)]
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.0;
+        let mut state = lock.lock().unwrap();
+        state.1 = true;
+        cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn close_blocker_gate() -> (CloseBlockerGate, ReleaseOnDrop) {
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let release = ReleaseOnDrop(gate.clone());
+    (gate, release)
+}
+
+#[cfg(test)]
+fn install_close_blocker(db: &SqliteStorage, gate: CloseBlockerGate) {
+    let hold = HoldOnDrop(gate);
+    let guard = db.connection.lock().unwrap();
+    let connection = guard.as_ref().unwrap();
+    connection
+        .create_scalar_function(
+            "dim_test_hold_close",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            move |_| Ok(hold.keep()),
+        )
+        .unwrap();
+}
+
+#[cfg(test)]
+fn wait_for_close_blocker_entry(gate: &CloseBlockerGate) {
+    let (lock, cv) = gate.as_ref();
+    let mut state = lock.lock().unwrap();
+    while !state.0 {
+        state = cv.wait(state).unwrap();
+    }
+}
+
+#[cfg(test)]
+async fn wait_for_database_unlock(canonical: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(Ok(lease)) = try_lock_database(canonical) {
+            drop(lease);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "once the blocked close unblocks, the thread must finish closing and release the lease"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(test)]
+struct HookedSqliteStoragePlugin {
+    inner: SqliteStoragePlugin,
+    close_budget: Duration,
+    before_provide: Mutex<Option<BeforeProvideHook>>,
+}
+
+#[cfg(test)]
+impl Plugin for HookedSqliteStoragePlugin {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "SqliteStorage"
+    }
+    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        let before_provide = self.before_provide.lock().unwrap().take();
+        self.inner
+            .apply_with_close_budget(ctx, self.close_budget, before_provide)
+            .await
+    }
+}
+
+#[cfg(test)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_storage_within_budget_times_out_while_keeping_the_lease_locked() {
     let directory = tempfile::tempdir().unwrap();
@@ -3029,47 +3158,8 @@ async fn close_storage_within_budget_times_out_while_keeping_the_lease_locked() 
     let db = SqliteStorage::open(path.clone()).unwrap();
     let canonical = db.path.clone();
 
-    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
-    struct HoldOnDrop(Arc<(Mutex<(bool, bool)>, Condvar)>);
-    impl HoldOnDrop {
-        fn keep(&self) -> i64 {
-            1
-        }
-    }
-    impl Drop for HoldOnDrop {
-        fn drop(&mut self) {
-            let (lock, cv) = &*self.0;
-            let mut state = lock.lock().unwrap();
-            state.0 = true;
-            cv.notify_all();
-            while !state.1 {
-                state = cv.wait(state).unwrap();
-            }
-        }
-    }
-    struct ReleaseOnDrop(Arc<(Mutex<(bool, bool)>, Condvar)>);
-    impl Drop for ReleaseOnDrop {
-        fn drop(&mut self) {
-            let (lock, cv) = &*self.0;
-            let mut state = lock.lock().unwrap();
-            state.1 = true;
-            cv.notify_all();
-        }
-    }
-    let release = ReleaseOnDrop(gate.clone());
-    let hold = HoldOnDrop(gate.clone());
-    {
-        let guard = db.connection.lock().unwrap();
-        let connection = guard.as_ref().unwrap();
-        connection
-            .create_scalar_function(
-                "dim_test_hold_close",
-                0,
-                rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-                move |_| Ok(hold.keep()),
-            )
-            .unwrap();
-    }
+    let (gate, release) = close_blocker_gate();
+    install_close_blocker(&db, gate.clone());
 
     let started = Instant::now();
     let failure = close_storage_within_budget(&canonical, db, Duration::from_millis(200))
@@ -3084,28 +3174,141 @@ async fn close_storage_within_budget_times_out_while_keeping_the_lease_locked() 
         failure.to_string().contains("cancellation budget"),
         "bounded close timeout must report the cancellation budget: {failure}"
     );
-    {
-        let (lock, cv) = &*gate;
-        let mut state = lock.lock().unwrap();
-        while !state.0 {
-            state = cv.wait(state).unwrap();
-        }
-    }
+    tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || wait_for_close_blocker_entry(&gate)
+    })
+    .await
+    .unwrap();
     assert!(
         matches!(try_lock_database(&canonical).unwrap(), Err(())),
         "the hung close thread must keep the database lease locked until close completes"
     );
     drop(release);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Ok(Ok(lease)) = try_lock_database(&canonical) {
-            drop(lease);
-            break;
+    wait_for_database_unlock(&canonical).await;
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_before_provide_bounds_the_registered_close_effect() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let seed = SqliteStorage::open(path.clone()).unwrap();
+    let canonical = seed.path.clone();
+    seed.close().await.unwrap();
+
+    let captured_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_errors = captured_errors.clone();
+    let root = Ctx::root_with_sink(
+        tokio::runtime::Handle::current(),
+        Arc::new(move |error| {
+            sink_errors.lock().unwrap().push(error.to_string());
+        }),
+    );
+    let (gate, release) = close_blocker_gate();
+    let blocker_gate = gate.clone();
+    let (hook_tx, hook_rx) = tokio::sync::oneshot::channel();
+    let shutdown_root = root.clone();
+    let _plugin = root.plugin(HookedSqliteStoragePlugin {
+        inner: SqliteStoragePlugin::new(path),
+        close_budget: Duration::from_millis(200),
+        before_provide: Mutex::new(Some(Box::new(move |db| {
+            install_close_blocker(db, blocker_gate);
+            let _ = shutdown_root.shutdown();
+            let _ = hook_tx.send(());
+        }))),
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), hook_rx)
+        .await
+        .expect("the storage plugin must reach the post-effect pre-provide point")
+        .expect("the pre-provide hook must run");
+
+    let started = Instant::now();
+    let shutdown_result = match tokio::time::timeout(Duration::from_secs(2), root.shutdown()).await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            drop(release);
+            let _ = root.shutdown().await;
+            panic!(
+                "root shutdown after a failed provide must stay within the cancellation budget instead of waiting unboundedly on close"
+            );
         }
-        assert!(
-            Instant::now() < deadline,
-            "once the blocked close unblocks, the thread must finish closing and release the lease"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "root shutdown must finish near the cancellation budget: {:?}",
+        started.elapsed()
+    );
+    let mut reported = captured_errors.lock().unwrap().clone();
+    if let Err(error) = shutdown_result {
+        reported.push(error.to_string());
     }
+    assert!(
+        reported
+            .iter()
+            .any(|message| message.contains("cancellation budget")),
+        "a blocked close after a failed provide must report the cancellation budget: {reported:?}"
+    );
+    tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || wait_for_close_blocker_entry(&gate)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(try_lock_database(&canonical).unwrap(), Err(())),
+        "the hung close thread must keep the database lease locked until close completes"
+    );
+    drop(release);
+    wait_for_database_unlock(&canonical).await;
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_published_store_still_uses_unbounded_close_on_normal_shutdown() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let seed = SqliteStorage::open(path.clone()).unwrap();
+    let canonical = seed.path.clone();
+    seed.close().await.unwrap();
+
+    let root = Ctx::root().unwrap();
+    let (gate, release) = close_blocker_gate();
+    let blocker_gate = gate.clone();
+    let plugin = root.plugin(HookedSqliteStoragePlugin {
+        inner: SqliteStoragePlugin::new(path),
+        close_budget: Duration::from_millis(200),
+        before_provide: Mutex::new(Some(Box::new(move |db| {
+            install_close_blocker(db, blocker_gate);
+        }))),
+    });
+    (&plugin)
+        .await
+        .expect("the storage plugin must publish normally when shutdown is not running");
+    assert!(
+        root.get::<SqliteStorage>().is_some(),
+        "a published storage plugin must expose SqliteStorage"
+    );
+
+    let shutdown = tokio::spawn(root.shutdown());
+    tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || wait_for_close_blocker_entry(&gate)
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !shutdown.is_finished(),
+        "normal shutdown of a published store must not abort at the startup cancellation budget"
+    );
+    drop(release);
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .expect("normal shutdown must finish once the close unblocks")
+        .unwrap()
+        .expect("normal shutdown must succeed cleanly after close finishes");
+    wait_for_database_unlock(&canonical).await;
 }

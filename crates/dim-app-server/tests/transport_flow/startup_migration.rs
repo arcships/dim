@@ -994,3 +994,143 @@ async fn a_migration_with_a_preexisting_backup_wal_preserves_it_and_succeeds() {
         "frames committed in the v61 WAL must survive the migration"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cutover_failure_reports_the_actual_backup_path_from_the_journal() {
+    fn fail_after_rename(stage: &str) -> dim_agent_runtime::Result<()> {
+        if stage == "after_rename" {
+            return Err(dim_agent_runtime::AgentError::Storage(
+                "injected after_rename".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn fail_before_swap(stage: &str) -> dim_agent_runtime::Result<()> {
+        if stage == "before_swap" {
+            return Err(dim_agent_runtime::AgentError::Storage(
+                "injected before_swap".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    let read_journal_backup = |database: &std::path::Path| -> std::path::PathBuf {
+        let journal_path =
+            std::path::PathBuf::from(format!("{}.migrate-commit", database.display()));
+        let journal: Value = serde_json::from_slice(
+            &std::fs::read(&journal_path)
+                .expect("cutover failure must leave the cutover journal on disk"),
+        )
+        .expect("cutover journal must be valid json");
+        std::path::PathBuf::from(
+            journal
+                .get("backup")
+                .and_then(Value::as_str)
+                .expect("cutover journal must record the backup path"),
+        )
+    };
+
+    for occupy_with_dir in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("dimcode.sqlite");
+        make_v61_store(&database, 32).await;
+        let canonical = database.canonicalize().unwrap();
+        let default_backup = std::path::PathBuf::from(format!("{}.v61.bak", canonical.display()));
+        if occupy_with_dir {
+            std::fs::create_dir(&default_backup).unwrap();
+        } else {
+            std::fs::write(&default_backup, b"older-backup").unwrap();
+        }
+
+        if !occupy_with_dir {
+            assert!(
+                dim_app_server::storage::migrate_store_prepare_with_fault(
+                    database.clone(),
+                    Some(fail_before_swap),
+                    None,
+                )
+                .is_err(),
+                "before_swap fault must fail before creating a cutover journal"
+            );
+            let pre_swap_note = std::fs::read_to_string(format!("{}.startup", canonical.display()))
+                .expect("failed migration must write a startup failure note");
+            assert!(
+                pre_swap_note.contains(&format!(
+                    "The store at {} was left exactly as it was.",
+                    canonical.display()
+                )),
+                "failure before cutover must report the store untouched even when an older .bak exists: {pre_swap_note}"
+            );
+        }
+
+        assert!(
+            dim_app_server::storage::migrate_store_prepare_with_fault(
+                database.clone(),
+                Some(fail_after_rename),
+                None,
+            )
+            .is_err(),
+            "after_rename fault must fail after cutover journal creation"
+        );
+        let actual_backup = read_journal_backup(&canonical);
+        assert_ne!(
+            actual_backup, default_backup,
+            "an occupied default backup slot must cause migration to pick a timestamped backup"
+        );
+        assert!(
+            actual_backup.is_file(),
+            "the actual backup recorded in PendingCutover must exist on disk"
+        );
+
+        let note = std::fs::read_to_string(format!("{}.startup", canonical.display()))
+            .expect("failed cutover must write a startup failure note");
+        assert!(
+            note.contains(&format!(
+                "The pre-migration copy is kept at {}.",
+                actual_backup.display()
+            )),
+            "failure note must point to PendingCutover.backup ({}) instead of default slot: {note}",
+            actual_backup.display()
+        );
+        assert!(
+            !note.contains("was left exactly as it was"),
+            "failure after rename must never claim the canonical store was left untouched: {note}"
+        );
+
+        assert!(
+            dim_app_server::storage::migrate_store_prepare_with_fault(
+                database.clone(),
+                Some(fail_after_rename),
+                None,
+            )
+            .is_err(),
+            "retrying a pending cutover with after_rename fault must fail again"
+        );
+        let retry_note = std::fs::read_to_string(format!("{}.startup", canonical.display()))
+            .expect("retried cutover failure must write a startup failure note");
+        assert!(
+            retry_note.contains(&format!(
+                "The pre-migration copy is kept at {}.",
+                actual_backup.display()
+            )),
+            "retrying a pending cutover must still report PendingCutover.backup: {retry_note}"
+        );
+
+        let recovered = SqliteStorage::open(database.clone())
+            .expect("subsequent startup must recover from the pending cutover journal");
+        recovered.close().await.unwrap();
+        assert_eq!(stored_format(&canonical), Some(64));
+        assert!(
+            actual_backup.is_file(),
+            "recovery must preserve the timestamped backup"
+        );
+        if !occupy_with_dir {
+            assert_eq!(
+                std::fs::read(&default_backup).unwrap(),
+                b"older-backup",
+                "the pre-existing default backup file must remain untouched"
+            );
+        }
+    }
+}
