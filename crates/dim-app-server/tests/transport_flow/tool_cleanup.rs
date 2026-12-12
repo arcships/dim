@@ -94,11 +94,9 @@ async fn closed_notification_waits_for_session_resources_and_registry_removal() 
                 )?))
             },
         ));
+        let socket_dir = private_temp_dir("dim-close-test-");
         let config = ServerConfig {
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-close-test-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             ..ServerConfig::default()
         };
         let server = serve(builder, config).await.unwrap();

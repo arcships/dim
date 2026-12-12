@@ -566,11 +566,9 @@ async fn a_late_answer_from_another_client_never_reaches_a_reused_call_id() {
         );
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_agent_questions::install(&mut builder);
+    let socket_dir = private_temp_dir("dim-questions-test-");
     let mut config = store.config();
-    config.unix_path = Some(std::path::PathBuf::from("/tmp").join(format!(
-        "dim-questions-test-{}/server.sock",
-        uuid::Uuid::new_v4()
-    )));
+    config.unix_path = Some(socket_dir.path().join("server.sock"));
     let server = serve(builder, config).await.unwrap();
     let mut a = Client::new_version(&server, false, 3).await;
     let sid = session(&mut a, true).await;

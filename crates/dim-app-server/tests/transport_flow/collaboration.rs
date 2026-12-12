@@ -835,13 +835,11 @@ async fn large_report_readback_survives_member_close_and_is_branch_local() {
                 }
             },
         ));
+        let socket_dir = private_temp_dir("dim-report-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(std::path::PathBuf::from(format!(
-                    "/tmp/dim-report-{}/s",
-                    uuid::Uuid::new_v4()
-                ))),
+                unix_path: Some(socket_dir.path().join("s")),
                 ..Default::default()
             },
         )
@@ -1059,11 +1057,9 @@ async fn plugin_tools_off_removes_the_plugin_tool_from_every_session() {
     }
     for plugin_tools in [true, false] {
         tokio::time::timeout(Duration::from_secs(60), async {
-            let home =
-                std::env::temp_dir().join(format!("dim-plugin-tools-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&home).unwrap();
+            let home = temp_dir("dim-plugin-tools-");
             let mut config = ServerConfig {
-                target_home: Some(home.clone()),
+                target_home: Some(home.path().to_path_buf()),
                 plugin_tools,
                 ..Default::default()
             };
@@ -6868,11 +6864,11 @@ async fn collaboration_facts_publish_to_tree_protocols_only() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stored_member_read_acquires_it_and_it_can_unload_and_work_again() {
-    let directory = std::env::temp_dir().join(format!("dim-team-store-{}", uuid::Uuid::new_v4()));
+    let directory = temp_dir("dim-team-store-");
     let (server, agent) = launch_with_agent(
         Arc::new(MockTools),
         ServerConfig {
-            database_path: Some(directory.join("dimcode.sqlite")),
+            database_path: Some(directory.path().join("dimcode.sqlite")),
             ..Default::default()
         },
     )
@@ -7037,7 +7033,6 @@ async fn stored_member_read_acquires_it_and_it_can_unload_and_work_again() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
-    tokio::fs::remove_dir_all(directory).await.unwrap();
 }
 
 type Hold = Arc<
@@ -7436,12 +7431,12 @@ async fn a_cancel_before_the_result_reports_cancelled_however_late_it_is_deliver
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_operation_of_a_turn_interrupted_before_a_reload_is_refused() {
-    let directory = std::env::temp_dir().join(format!("dim-team-store-{}", uuid::Uuid::new_v4()));
+    let directory = temp_dir("dim-team-store-");
     let gate = DispatchGate::new(Arc::new(|_, _| Box::pin(async {})));
     let (server, agent) = launch_gated(
         gate.clone(),
         ServerConfig {
-            database_path: Some(directory.join("dimcode.sqlite")),
+            database_path: Some(directory.path().join("dimcode.sqlite")),
             ..Default::default()
         },
     )
@@ -7612,7 +7607,8 @@ async fn launch_holding_team_unloading(
     Arc<tokio::sync::Semaphore>,
     std::path::PathBuf,
 ) {
-    let directory = std::env::temp_dir().join(format!("dim-team-store-{}", uuid::Uuid::new_v4()));
+    let directory_dir = temp_dir("dim-team-store-");
+    let directory = directory_dir.path().to_path_buf();
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     let mut config = ServerConfig {
         database_path: Some(directory.join("dimcode.sqlite")),
@@ -7625,6 +7621,7 @@ async fn launch_holding_team_unloading(
         .get_or_insert_default()
         .push("hold".into());
     let (server, agent) = launch_with(Arc::new(GateTools(gate.clone())), config, extra).await;
+    hold_temp_dir(directory_dir);
     (server, agent, gate, directory)
 }
 

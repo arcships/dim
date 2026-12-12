@@ -666,9 +666,8 @@ async fn tool_turn(
 async fn web_search_is_declared_only_while_a_search_service_is_usable() {
     disable_system_proxy();
     let (base, stop, http) = brave_fixture().await;
-    let home = std::fs::canonicalize("/tmp")
-        .unwrap()
-        .join(format!("dws-{}", uuid::Uuid::new_v4()));
+    let home_dir = private_temp_dir("dws-");
+    let home = home_dir.path().canonicalize().unwrap();
     let signed_in = watch::Sender::new(Some(false));
     let transition = signed_in.clone();
     let reads = Arc::new(AtomicUsize::new(0));
@@ -779,7 +778,6 @@ async fn web_search_is_declared_only_while_a_search_service_is_usable() {
     drop(client);
     server.shutdown();
     server.join().await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
 }
 
 async fn brave_fixture() -> (String, CancellationToken, tokio::task::JoinHandle<()>) {
@@ -1660,9 +1658,8 @@ async fn web_settings_permission_cancellation_and_restore() {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     });
-    let home = std::fs::canonicalize("/tmp")
-        .unwrap()
-        .join(format!("dw-{}", uuid::Uuid::new_v4()));
+    let home_dir = private_temp_dir("dw-");
+    let home = home_dir.path().canonicalize().unwrap();
     let signed_in = watch::Sender::new(Some(false));
     let transition = signed_in.clone();
     let reads = Arc::new(AtomicUsize::new(0));
@@ -2060,7 +2057,6 @@ async fn web_settings_permission_cancellation_and_restore() {
     }
     stop.cancel();
     http.await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
 }
 
 async fn boot_web() -> (

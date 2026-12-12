@@ -250,14 +250,14 @@ where
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
     let name = new().name().to_owned();
     builder.require_feature(Feature::new(name.clone()).session(name, move |_| Ok(Box::new(new()))));
+    let socket_dir = private_temp_dir("dim-agent-agents-test-");
     let config = ServerConfig {
-        unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-            "dim-agent-agents-test-{}/server.sock",
-            uuid::Uuid::new_v4()
-        ))),
+        unix_path: Some(socket_dir.path().join("server.sock")),
         ..ServerConfig::default()
     };
-    serve(builder, config).await.unwrap()
+    let server = serve(builder, config).await.unwrap();
+    hold_temp_dir(socket_dir);
+    server
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -511,11 +511,9 @@ async fn agent_profile_supplies_session_defaults() {
             }),
         );
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
+    let socket_dir = private_temp_dir("dim-agent-profile-test-");
     let config = ServerConfig {
-        unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-            "dim-agent-profile-test-{}/server.sock",
-            uuid::Uuid::new_v4()
-        ))),
+        unix_path: Some(socket_dir.path().join("server.sock")),
         ..ServerConfig::default()
     };
     let server = serve(builder, config).await.unwrap();

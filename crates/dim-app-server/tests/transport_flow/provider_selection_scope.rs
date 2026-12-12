@@ -13,9 +13,8 @@ fn models() -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn provider_selection_reads_only_the_scope_it_names() {
-    let home = std::path::PathBuf::from("/tmp").join(format!("dp-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&home).unwrap();
-    let home = home.canonicalize().unwrap();
+    let home_dir = private_temp_dir("dp-");
+    let home = home_dir.path().canonicalize().unwrap();
     let native = home.join("rust");
     let folder = home.join("workspace");
     let other = home.join("elsewhere");
@@ -131,5 +130,4 @@ async fn provider_selection_reads_only_the_scope_it_names() {
     }
     server.shutdown();
     server.join().await.unwrap();
-    let _ = std::fs::remove_dir_all(&home);
 }

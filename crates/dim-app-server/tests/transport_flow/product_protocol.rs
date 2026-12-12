@@ -306,7 +306,8 @@ async fn mcp_editor_preserves_redacts_and_removes_credentials_with_source_cas() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn project_entry_edits_keep_the_declared_configuration() {
-    let home = std::path::PathBuf::from("/tmp").join(format!("dp-{}", uuid::Uuid::new_v4()));
+    let home_dir = private_temp_dir("dp-");
+    let home = home_dir.path().to_path_buf();
     let project = home.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let project = std::fs::canonicalize(&project).unwrap();
@@ -410,7 +411,6 @@ async fn project_entry_edits_keep_the_declared_configuration() {
     assert!(stored["mcpServers"]["local"].get("enabled").is_none());
     server.shutdown();
     server.join().await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1778,7 +1778,7 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     use dim_agent_runtime::SessionConfig;
     use dim_agent_types::{PermissionPolicy, PermissionPreset};
     use dim_app_server::mcp::McpSession;
-    use std::os::unix::{ffi::OsStringExt, fs::DirBuilderExt};
+    use std::os::unix::ffi::OsStringExt;
 
     async fn skills_posted(session: &dim_agent_runtime::Session, enabled: bool) {
         let mut observed = None;
@@ -1818,12 +1818,8 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
         .unwrap_or_else(|_| panic!("expected enabled={enabled}; (list length, fixture enabled, exact adoption)={observed:?}"));
     }
 
-    let home = std::path::PathBuf::from("/tmp").join(format!("dp-{}", uuid::Uuid::new_v4()));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&home)
-        .unwrap();
+    let home_dir = private_temp_dir("dp-");
+    let home = home_dir.path().to_path_buf();
     std::fs::create_dir_all(home.join("user/.agents/skills")).unwrap();
     let native = home.join("rust");
     let work = home.join("work");
@@ -2576,7 +2572,6 @@ async fn local_product_operations_use_real_tools_and_survive_rpc_reload() {
     );
     server.shutdown();
     server.join().await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3372,13 +3367,11 @@ async fn model_progress_follows_a_reloaded_provider() {
                 Ok(Box::new(ProgressCapture::new(names, captured.clone())?))
             }),
     );
+    let socket_dir = private_temp_dir("dim-progress-reload-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(
-                std::path::PathBuf::from("/tmp")
-                    .join(format!("dim-progress-reload-{}/s", uuid::Uuid::new_v4())),
-            ),
+            unix_path: Some(socket_dir.path().join("s")),
             websocket_address: None,
             ..Default::default()
         },

@@ -299,8 +299,8 @@ fn process_initialization_is_covered_by_the_startup_deadline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dropping_serve_during_startup_releases_the_listener() {
-    let path = std::path::PathBuf::from("/tmp")
-        .join(format!("dim-startup-{}/server.sock", uuid::Uuid::new_v4()));
+    let socket_dir = private_temp_dir("dim-startup-");
+    let path = socket_dir.path().join("server.sock");
     let config = ServerConfig {
         unix_path: Some(path.clone()),
         websocket_address: None,
@@ -422,13 +422,11 @@ async fn reloaded_loop_fails_the_unfinished_turn_and_later_turns_run() {
         );
     let tools = ToolReload::default();
     tools.install(&mut builder, Arc::new(MockTools));
+    let socket_dir = private_temp_dir("dim-loop-reload-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(
-                std::path::PathBuf::from("/tmp")
-                    .join(format!("dim-loop-reload-{}/s", uuid::Uuid::new_v4())),
-            ),
+            unix_path: Some(socket_dir.path().join("s")),
             websocket_address: None,
             ..Default::default()
         },
@@ -617,13 +615,11 @@ async fn contributed_tools_follow_session_config_and_survive_tool_host_reload() 
         }));
     let tools = ToolReload::default();
     tools.install(&mut builder, Arc::new(MockTools));
+    let socket_dir = private_temp_dir("dim-contrib-reload-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(
-                std::path::PathBuf::from("/tmp")
-                    .join(format!("dim-contrib-reload-{}/s", uuid::Uuid::new_v4())),
-            ),
+            unix_path: Some(socket_dir.path().join("s")),
             websocket_address: None,
             ..Default::default()
         },
@@ -735,13 +731,11 @@ async fn a_stop_while_loop_reloads_waits_for_its_successor() {
         );
     let tools = ToolReload::default();
     tools.install(&mut builder, Arc::new(MockTools));
+    let socket_dir = private_temp_dir("dim-stop-reload-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(
-                std::path::PathBuf::from("/tmp")
-                    .join(format!("dim-stop-reload-{}/s", uuid::Uuid::new_v4())),
-            ),
+            unix_path: Some(socket_dir.path().join("s")),
             websocket_address: None,
             ..Default::default()
         },
@@ -838,13 +832,11 @@ async fn state_notifications_follow_a_loop_reload() {
         );
     let tools = ToolReload::default();
     tools.install(&mut builder, Arc::new(MockTools));
+    let socket_dir = private_temp_dir("dim-state-reload-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(
-                std::path::PathBuf::from("/tmp")
-                    .join(format!("dim-state-reload-{}/s", uuid::Uuid::new_v4())),
-            ),
+            unix_path: Some(socket_dir.path().join("s")),
             websocket_address: None,
             ..Default::default()
         },

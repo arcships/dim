@@ -1384,21 +1384,13 @@ pub(super) async fn launch_configured(
     );
     dim_app_server::permission_rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
+    let socket_dir = private_temp_dir("ds5c-");
     let server = serve(
         builder,
         ServerConfig {
             target_home: Some(store.0.clone()),
             model_catalog: Some(models.clone()),
-            unix_path: Some({
-                use std::os::unix::fs::DirBuilderExt;
-                let directory = std::path::PathBuf::from("/tmp")
-                    .join(format!("ds5c-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&directory)
-                    .unwrap();
-                directory.join("server.sock")
-            }),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             file_roots: vec![work.to_path_buf()],
             session_defaults: dim_agent_runtime::SessionConfig {
                 cwd: work.to_str().unwrap().into(),
@@ -1417,6 +1409,7 @@ pub(super) async fn launch_configured(
     )
     .await
     .unwrap();
+    hold_temp_dir(socket_dir);
     let agent = server.agent().unwrap();
     (server, agent)
 }
