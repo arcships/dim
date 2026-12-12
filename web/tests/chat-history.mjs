@@ -2542,3 +2542,54 @@ test("createLine sends title only when advertised, omits blank titles, and rejec
   await chat.createLine("session", "main", 4, "check cold start", "CI watch")
   assert.equal("title" in calls[3], false)
 })
+
+test("createLine rejects titles with leading or trailing line separators without sending RPC", async t => {
+  const calls = []
+  const chat = session(t, () => page([], 0), {
+    "session.branch_create": params => {
+      calls.push(params)
+      return { branch: { branchId: "b-1", parentBranchId: params.parentBranchId, branchPoint: params.at, title: params.title } }
+    },
+  })
+  const baseSupports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = name =>
+    name === "session.branch_create.title" ? true : baseSupports(name)
+
+  for (const raw of ["\u2028CI", "CI\u2029", "CI\u0085", "CI\u2028tags", "\nCI", "CI\r"]) {
+    await assert.rejects(() => chat.createLine("session", "main", 4, "work", raw))
+  }
+  assert.deepEqual(calls, [])
+})
+
+test("legacy directory names come from parent history or branch.get without opening the child, while titled directories skip branch.get", async t => {
+  const { lineDisplayName } = await import("../src/lines.ts")
+  const branchGetCalls = []
+  const fact = event(1, { kind: "branch-create", branchId: "worker", at: 0, prompt: "Review docs\nmore", source: { kind: "user", operationId: "op" } })
+  const chat = session(t, () => page([fact], 1), {
+    "session.branches": () => ({
+      branches: [
+        { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" },
+        { branchId: "older", parentBranchId: "main", branchPoint: 0, head: 2, state: "open" },
+        { branchId: "titled", parentBranchId: "main", branchPoint: 0, head: 3, state: "open", title: "CI watch" },
+      ],
+      defaultBranchId: "main",
+    }),
+    "session.branch.get": params => {
+      branchGetCalls.push(params.branchId)
+      if (params.branchId === "older") {
+        return { branchId: "older", parentBranchId: "main", branchPoint: 0, head: 2, state: "open", purpose: "Old branch task\nmore" }
+      }
+      return { ...params, parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }
+    },
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.status === "ready")
+  assert.equal(lineDisplayName(chat.views.session.lines.find(line => line.id === "worker")), "Review docs")
+  assert.equal(lineDisplayName(chat.views.session.lines.find(line => line.id === "titled")), "CI watch")
+
+  await until(() => lineDisplayName(chat.views.session.lines.find(line => line.id === "older")) === "Old branch task")
+  assert.equal(lineDisplayName(chat.views.session.lines.find(line => line.id === "older")), "Old branch task")
+  assert.deepEqual(branchGetCalls, ["older"])
+})

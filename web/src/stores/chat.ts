@@ -3,14 +3,14 @@ import { defineStore } from "#workspace-store"
 import { alwaysCommand, alwaysRule, fileGrant, sameRule } from "../approvals"
 import { Projection, ThinkingDeltaDecoder, type TimelineRow } from "../projection"
 import { HistoryWindow } from "../history-window"
-import { BRANCH_TITLE_LIMIT, isValidBranchTitle, Lines, type LineView } from "../lines"
+import { BRANCH_TITLE_LIMIT, lineDisplayName, Lines, prepareBranchTitle, type LineView } from "../lines"
 import { ConnectionLost, RpcError } from "../rpc/client"
 import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
 import { readSubmit, readUploadedImage } from "../rpc/read"
 import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
 import { readRevision, readRules } from "../rpc/general-settings"
-import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
+import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, type BranchEntry, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
 import { useConnectionStore } from "./connection"
 import { useSessionsStore } from "./sessions"
 import { useUiStore } from "./ui"
@@ -120,6 +120,7 @@ type Channel = {
   main: BranchStream
   branches: Map<string, BranchStream>
   lines: Lines
+  hydratedLineNames: Set<string>
   states: Map<string, { running: boolean; stopping: boolean }>
   thinkingWires: Map<string, ThinkingDeltaDecoder>
   /** The newest move the server accepted; a completion older than it is stale. */
@@ -215,6 +216,7 @@ export const useChatStore = defineStore("chat", () => {
       main: stream(),
       branches: new Map(),
       lines: new Lines(),
+      hydratedLineNames: new Set(),
       states: new Map(),
       thinkingWires: new Map(),
       moves: 0,
@@ -297,6 +299,7 @@ export const useChatStore = defineStore("chat", () => {
       }
       const directory = await client().call("session.branches", { sessionId: view.sessionId }, readBranches)
       channel.lines.directory(directory.branches)
+      channel.hydratedLineNames.clear()
       // The centre is the default branch the directory reports: a resync that
       // discovers a move hands the stream over once, as a local move does. An
       // answer read before a move was accepted describes the centre that move
@@ -368,7 +371,10 @@ export const useChatStore = defineStore("chat", () => {
       channel.main.syncing = !channel.main.done || channel.main.error !== ""
       drainQueued(channel)
       publish(channel)
-      if (view.status === "ready") pumpHistory(channel)
+      if (view.status === "ready") {
+        pumpHistory(channel)
+        void hydrateLineNames(channel)
+      }
     }
   }
 
@@ -917,6 +923,7 @@ export const useChatStore = defineStore("chat", () => {
         await restoreControls(channel, branchId, loaded.projection, through)
         if (branchId !== ROOT_BRANCH_ID) channel.lines.detail(await client().call("session.branch.get", { sessionId: channel.view.sessionId, branchId }, readBranchDetail))
         await branch.liveTask?.catch(() => {})
+        applyLineEvents(channel, branchId, loaded.events)
         loaded.projection.cursor = through
         branch.projection = loaded.projection
         branch.before = loaded.window.before
@@ -970,6 +977,7 @@ export const useChatStore = defineStore("chat", () => {
     try {
       const loaded = await window(channel, branchId, before, branch.through)
       if (branch.projection !== projection) return false
+      applyLineEvents(channel, branchId, loaded.events)
       projection.prepend(loaded.projection, `before-${before}`)
       branch.before = loaded.window.before
       return branch.before !== before
@@ -989,6 +997,46 @@ export const useChatStore = defineStore("chat", () => {
   function transientBranch(error: unknown): boolean {
     return error instanceof RpcError
       && (error.appError === "branch_missing" || error.appError === "unknown_branch" || error.message.startsWith("unknown branch"))
+  }
+
+  function applyLineEvents(channel: Channel, branchId: string, events: readonly SessionEvent[]): void {
+    for (const event of events) {
+      if (event.content.kind === "branch-create" || event.content.kind === "branch-create-failed") {
+        channel.lines.apply(branchId, event)
+      }
+    }
+  }
+
+  async function hydrateLineNames(channel: Channel): Promise<void> {
+    if (!useConnectionStore().supports("session.branch.get")) return
+    const sessionId = channel.view.sessionId
+    const missing = channel.lines.views().filter((line) =>
+      line.id !== ROOT_BRANCH_ID && !lineDisplayName(line) && line.state.kind !== "creation-failed" && !channel.hydratedLineNames.has(line.id))
+    for (const line of missing) {
+      if (channels.get(sessionId) !== channel || closed(channel.view)) return
+      if (channel.hydratedLineNames.has(line.id)) continue
+      channel.hydratedLineNames.add(line.id)
+      try {
+        const detail = await client().call("session.branch.get", { sessionId, branchId: line.id }, readBranchDetail)
+        if (channels.get(sessionId) !== channel || closed(channel.view) || channel.syncing) return
+        channel.lines.detail(detail)
+        changed(channel)
+      } catch (error) {
+        if (error instanceof ConnectionLost) {
+          channel.hydratedLineNames.delete(line.id)
+          return
+        }
+      }
+    }
+  }
+
+  function recordBranchDetail(sessionId: string, detail: BranchEntry): void {
+    if (detail.branchId === ROOT_BRANCH_ID) return
+    const channel = channels.get(sessionId)
+    if (channel === undefined || closed(channel.view)) return
+    channel.hydratedLineNames.add(detail.branchId)
+    channel.lines.detail(detail)
+    changed(channel)
   }
 
   function pumpHistory(channel: Channel): void {
@@ -1249,9 +1297,9 @@ function uploadReason(body: string): string {
   }
 
   async function createLine(sessionId: string, parentBranchId: string, at: number, prompt: string, title?: string): Promise<string> {
-    const trimmedTitle = title?.trim()
-    const includeTitle = trimmedTitle !== undefined && trimmedTitle !== "" && useConnectionStore().supports(BRANCH_CREATE_TITLE_FEATURE)
-    if (includeTitle && !isValidBranchTitle(trimmedTitle)) {
+    const supportsTitle = useConnectionStore().supports(BRANCH_CREATE_TITLE_FEATURE)
+    const prepared = supportsTitle ? prepareBranchTitle(title) : {}
+    if (prepared.problem !== undefined) {
       throw new Error(`Branch title must be a single non-empty line of at most ${BRANCH_TITLE_LIMIT} characters`)
     }
     const opened = await client().call("session.branch_create", {
@@ -1259,7 +1307,7 @@ function uploadReason(body: string): string {
       parentBranchId,
       at,
       prompt,
-      ...(includeTitle ? { title: trimmedTitle } : {}),
+      ...(prepared.title === undefined ? {} : { title: prepared.title }),
     }, readBranchCreate)
     return opened.branchId
   }
@@ -1590,5 +1638,5 @@ function uploadReason(body: string): string {
     publish(channel)
   }
 
-  return { views, open, forget, resync, markActive, receive, ensureLine, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
+  return { views, open, forget, resync, markActive, receive, ensureLine, recordBranchDetail, loadEarlier, retryLine, retryCentre, submit, stop, createLine, endLine, setDefaultBranch, respond, allowAlways, allowForSession, answerQuestion, compact, usage, fork, readLineGoal, writeGoal, startLoop, readLoops, stopLoop, setEffort, setPermission, loadToolMode, setToolMode, withdrawInput, searchFiles, sessionSkills, memberApproval, setModel }
 })

@@ -171,3 +171,62 @@ test("branch title validation enforces non-empty single-line titles up to 120 Un
     assert.equal(isValidBranchTitle(`first${sep}second`), false)
   }
 })
+
+test("updating a cached orphan branch invalidates the views snapshot and exposes its title", async () => {
+  const { lineDisplayName } = await import("./lines.ts")
+  const lines = new Lines()
+  lines.directory([
+    { branchId: "orphan", parentBranchId: "missing-parent", branchPoint: 1, state: "open", head: 3 },
+  ])
+  assert.equal(lineDisplayName(lines.views()[1]), "")
+  const fact = event(2, {
+    kind: "branch-create",
+    branchId: "orphan",
+    at: 1,
+    prompt: "test\nbody",
+    title: "Review",
+    source: { kind: "user", operationId: "op-orphan" },
+  })
+  lines.apply("missing-parent", fact)
+  const after = lines.views()[1]
+  assert.equal(after.title, "Review")
+  assert.equal(after.purpose, "test")
+  assert.equal(lineDisplayName(after), "Review")
+  lines.apply("missing-parent", fact)
+  assert.equal(lineDisplayName(lines.views()[1]), "Review")
+})
+
+test("untitled purpose fallback caps at 120 Unicode scalar values across live, directory, and legacy paths", async () => {
+  const { lineDisplayName } = await import("./lines.ts")
+  const prompt = `${"🎉".repeat(121)}\nbody`
+  const expected = "🎉".repeat(120)
+  const lines = new Lines()
+  lines.apply("main", event(2, {
+    kind: "branch-create",
+    branchId: "b-live",
+    at: 1,
+    prompt,
+    source: { kind: "user", operationId: "op-live" },
+  }))
+  assert.equal(lines.views()[1].purpose, expected)
+  assert.equal([...lineDisplayName(lines.views()[1])].length, 120)
+
+  lines.directory([{ branchId: "b-legacy", parentBranchId: "main", branchPoint: 1, state: "open", head: 3, purpose: prompt }])
+  assert.equal(lines.views()[1].purpose, expected)
+  assert.equal([...lineDisplayName(lines.views()[1])].length, 120)
+  assert.equal([...lineDisplayName({ purpose: prompt })].length, 120)
+})
+
+test("prepareBranchTitle rejects boundary line separators and omits only horizontal whitespace", async () => {
+  const { branchTitleProblem, prepareBranchTitle } = await import("./lines.ts")
+  assert.deepEqual(prepareBranchTitle(undefined), {})
+  assert.deepEqual(prepareBranchTitle(""), {})
+  assert.deepEqual(prepareBranchTitle("   \t  "), {})
+  assert.deepEqual(prepareBranchTitle("  CI watch  "), { title: "CI watch" })
+  for (const raw of ["\u2028CI", "CI\u2029", "CI\u0085", "CI\u2028tags", "\n", "\u2028", "\rCI", "CI\n"]) {
+    assert.equal(branchTitleProblem(raw), "line-break")
+    assert.deepEqual(prepareBranchTitle(raw), { problem: "line-break" })
+  }
+  assert.deepEqual(prepareBranchTitle("🎉".repeat(121)), { problem: "too-long" })
+  assert.deepEqual(prepareBranchTitle("🎉".repeat(120)), { title: "🎉".repeat(120) })
+})

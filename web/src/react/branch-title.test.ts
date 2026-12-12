@@ -57,10 +57,9 @@ import type { LineView } from "../lines"
 import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { SessionView } from "../stores/chat"
 import { readDelegationInventory } from "./delegations"
-import { SessionDirectory, type BranchDirectory } from "./sidebar"
 import { chat, connection, sessions } from "./stores"
 import { Timeline } from "./timeline"
-import { ConversationActionDialog, SessionPane } from "./workspace"
+import { SessionPane, WorkspaceApp } from "./workspace"
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -81,6 +80,14 @@ function makeHello(features: string[]) {
   }
 }
 
+async function flush() {
+  for (let i = 0; i < 6; i++) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    })
+  }
+}
+
 describe("branch title UI", () => {
   let container: HTMLDivElement
   let root: Root
@@ -89,7 +96,21 @@ describe("branch title UI", () => {
     container = document.createElement("div")
     document.body.appendChild(container)
     root = createRoot(container)
-    connection.hello = makeHello(["session.branch_create", BRANCH_CREATE_TITLE_FEATURE])
+    window.history.replaceState(null, "", "/")
+    connection.phase = "connected"
+    connection.hello = makeHello([
+      "session.branch_create",
+      BRANCH_CREATE_TITLE_FEATURE,
+      "session.fork",
+      "session.branches",
+      "session.branch.get",
+      "schedule.list",
+    ])
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => ({
+      x: 0, y: 0, width: 800, height: 600, top: 0, right: 800, bottom: 600, left: 0, toJSON() { return {} },
+    }))
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600)
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600)
   })
 
   afterEach(async () => {
@@ -98,9 +119,12 @@ describe("branch title UI", () => {
     })
     container.remove()
     connection.hello = undefined
-    delete chat.views["s-1"]
+    connection.phase = "connecting"
+    chat.forget("s-1")
     sessions.summaries = []
     sessions.byId.clear()
+    sessions.loaded = false
+    sessions.error = ""
     vi.restoreAllMocks()
   })
 
@@ -110,120 +134,165 @@ describe("branch title UI", () => {
     })
   }
 
-  it("shows optional title input only when session.branch_create.title is advertised and validates submission", async () => {
-    const runs: Array<{ prompt: string; title: string | undefined }> = []
-    const run = vi.fn(async (_action, prompt: string, title: string | undefined) => {
-      runs.push({ prompt, title })
+  it("wires the real new-line modal through BranchConversation to session.branch_create with verbatim prompt and optional title", async () => {
+    const rpcCalls: Array<{ method: string; params: Record<string, unknown> }> = []
+    const openedBranches: string[] = []
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      rpcCalls.push({ method, params })
+      if (method === "session.branch_create") {
+        const reply = { branch: { branchId: `b-${rpcCalls.length}`, parentBranchId: params.parentBranchId, branchPoint: params.at, ...(params.title === undefined ? {} : { title: params.title }) } }
+        return read ? read(reply) : reply
+      }
+      if (method === "schedule.list") return []
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      throw new Error(`Unexpected RPC: ${method}`)
     })
 
-    await render(createElement(ConversationActionDialog, {
-      action: { kind: "branch", cut: 4, text: "Check cold start\nsecond line" },
-      close: () => {},
-      run,
+    const rawPrompt = "    const x = 1\n    return x\n"
+    const view: SessionView = {
+      sessionId: "s-1",
+      status: "ready",
+      error: "",
+      defaultBranchId: ROOT_BRANCH_ID,
+      running: false,
+      stopping: false,
+      sessionRunning: false,
+      model: undefined,
+      permission: undefined,
+      permissionVersion: undefined,
+      toolMode: undefined,
+      goal: undefined,
+      retry: undefined,
+      lastTurnEnd: 2,
+      historyError: undefined,
+      rows: [
+        {
+          kind: "user",
+          key: "user-1",
+          text: rawPrompt,
+          at: 1000,
+          sequence: 1,
+          cut: 0,
+          inputId: "in-1",
+          settled: true,
+        },
+      ],
+      queued: [],
+      earlier: false,
+      loadingEarlier: false,
+      lines: [
+        { id: ROOT_BRANCH_ID, parentId: null, purpose: "", state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
+      ],
+      branches: {},
+      approvals: [],
+      questions: [],
+      methods: [],
+      delegationRevision: 0,
+    }
+    chat.views["s-1"] = view
+    vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
+
+    await render(createElement(SessionPane, {
+      id: "s-1",
+      active: true,
+      readOnly: false,
+      sessionDirectoryError: "",
+      connected: true,
+      openSession: () => {},
+      openMember: () => {},
+      openBranch: (branchId: string) => { openedBranches.push(branchId) },
+      newSession: () => {},
+      scheduled: () => {},
+      openSettings: () => {},
     }))
 
-    const titleInput = document.body.querySelector<HTMLInputElement>('input[type="text"]')
+    const branchTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Start a line from this message"]')!
+    expect(branchTrigger).not.toBeNull()
+    await act(async () => {
+      branchTrigger.click()
+    })
+
+    const titleInput = document.body.querySelector<HTMLInputElement>('input[type="text"]')!
     expect(titleInput).not.toBeNull()
     expect(document.body.querySelector("label")?.textContent).toBe("Title (optional)")
 
-    await act(async () => {
-      setInputValue(titleInput!, "  CI watch  ")
-    })
-
-    const form = document.body.querySelector<HTMLFormElement>("form")!
-    await act(async () => {
-      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-    })
-    expect(runs).toEqual([{ prompt: "Check cold start\nsecond line", title: "CI watch" }])
-
-    await act(async () => {
-      setInputValue(titleInput!, "   ")
-    })
-    await act(async () => {
-      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-    })
-    expect(runs[1]).toEqual({ prompt: "Check cold start\nsecond line", title: undefined })
+    for (const invalid of ["\u2028CI", "CI\u2029", "CI\u0085", "CI\u2028tags", "🎉".repeat(121)]) {
+      await act(async () => {
+        setInputValue(titleInput, invalid)
+      })
+      expect(titleInput.getAttribute("aria-invalid")).toBe("true")
+      const submitBtn = document.body.querySelector<HTMLButtonElement>('.rw-conversation-action button[type="submit"]')!
+      expect(submitBtn.disabled).toBe(true)
+      const form = document.body.querySelector<HTMLFormElement>(".rw-conversation-action form")!
+      await act(async () => {
+        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+      })
+    }
+    expect(rpcCalls.filter((call) => call.method === "session.branch_create")).toHaveLength(0)
 
     await act(async () => {
-      setInputValue(titleInput!, "🎉".repeat(120))
+      setInputValue(titleInput, "  CI watch  ")
     })
-    expect(titleInput!.getAttribute("aria-invalid")).toBeNull()
     await act(async () => {
-      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+      document.body.querySelector<HTMLFormElement>(".rw-conversation-action form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
     })
-    expect(runs[2]).toEqual({ prompt: "Check cold start\nsecond line", title: "🎉".repeat(120) })
+    const branchCalls = rpcCalls.filter((call) => call.method === "session.branch_create")
+    expect(branchCalls).toHaveLength(1)
+    expect(branchCalls[0]!.params).toEqual({
+      sessionId: "s-1",
+      parentBranchId: ROOT_BRANCH_ID,
+      at: 0,
+      prompt: rawPrompt,
+      title: "CI watch",
+    })
+    expect(openedBranches).toHaveLength(1)
 
     await act(async () => {
-      setInputValue(titleInput!, "🎉".repeat(121))
+      branchTrigger.click()
     })
-    expect(titleInput!.getAttribute("aria-invalid")).toBe("true")
-    expect(document.body.querySelector('[role="alert"]')?.textContent).toContain("120")
-    const submitButton = document.body.querySelector<HTMLButtonElement>('button[type="submit"]')!
-    expect(submitButton.disabled).toBe(true)
+    const reopenedTitle = document.body.querySelector<HTMLInputElement>('.rw-conversation-action input[type="text"]')!
+    expect(reopenedTitle.value).toBe("")
     await act(async () => {
-      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+      setInputValue(reopenedTitle, "   ")
     })
-    expect(runs).toHaveLength(3)
+    await act(async () => {
+      document.body.querySelector<HTMLFormElement>(".rw-conversation-action form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    const afterBlank = rpcCalls.filter((call) => call.method === "session.branch_create")
+    expect(afterBlank).toHaveLength(2)
+    expect("title" in afterBlank[1]!.params).toBe(false)
+    expect(afterBlank[1]!.params.prompt).toBe(rawPrompt)
 
     await act(async () => {
-      setInputValue(titleInput!, "first\u2028second")
-    })
-    expect(titleInput!.getAttribute("aria-invalid")).toBe("true")
-    expect(submitButton.disabled).toBe(true)
-    await act(async () => {
-      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
-    })
-    expect(runs).toHaveLength(3)
-
-    await render(null)
-    await render(createElement(ConversationActionDialog, {
-      action: { kind: "branch", cut: 5, text: "Next task" },
-      close: () => {},
-      run,
-    }))
-    const reopenedInput = document.body.querySelector<HTMLInputElement>('input[type="text"]')
-    expect(reopenedInput?.value).toBe("")
-
-    await act(async () => {
-      connection.hello = makeHello(["session.branch_create"])
+      connection.hello = makeHello(["session.branch_create", "session.branches", "session.branch.get"])
       await Promise.resolve()
     })
-    expect(document.body.querySelector('input[type="text"]')).toBeNull()
-    const downgradedForm = document.body.querySelector<HTMLFormElement>("form")!
     await act(async () => {
-      downgradedForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+      branchTrigger.click()
     })
-    expect(runs[3]).toEqual({ prompt: "Next task", title: undefined })
+    expect(document.body.querySelector('.rw-conversation-action input[type="text"]')).toBeNull()
+    await act(async () => {
+      document.body.querySelector<HTMLFormElement>(".rw-conversation-action form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+    })
+    const afterDowngrade = rpcCalls.filter((call) => call.method === "session.branch_create")
+    expect(afterDowngrade).toHaveLength(3)
+    expect("title" in afterDowngrade[2]!.params).toBe(false)
+    expect(afterDowngrade[2]!.params.prompt).toBe(rawPrompt)
 
     await act(async () => {
-      connection.hello = makeHello(["session.branch_create", BRANCH_CREATE_TITLE_FEATURE])
+      connection.hello = makeHello(["session.branch_create", BRANCH_CREATE_TITLE_FEATURE, "session.fork", "session.branches", "session.branch.get"])
       await Promise.resolve()
     })
-    const failingRun = vi.fn(async () => {
-      throw new Error("Branch title rejected by daemon")
-    })
-    await render(createElement(ConversationActionDialog, {
-      action: { kind: "branch", cut: 6, text: "Check logs" },
-      close: () => {},
-      run: failingRun,
-    }))
-    const errorForm = document.body.querySelector<HTMLFormElement>("form")!
+    const forkTrigger = container.querySelector<HTMLButtonElement>('button[aria-label="Fork before this message"]')!
+    expect(forkTrigger).not.toBeNull()
     await act(async () => {
-      errorForm.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))
+      forkTrigger.click()
     })
-    expect(document.body.querySelector('[role="alert"]')?.textContent).toBe("Branch title rejected by daemon")
-
-    await render(createElement(ConversationActionDialog, {
-      action: { kind: "fork", cut: 6, scope: "after-turn" },
-      close: () => {},
-      run,
-    }))
-    expect(document.body.querySelector('input[type="text"]')).toBeNull()
+    expect(document.body.querySelector('.rw-conversation-action input[type="text"]')).toBeNull()
   })
 
-  it("displays line titles in sidebar, falls back to purpose, searches titles, and skips branch.get when titled", async () => {
-    const loadBranchName = vi.fn()
-    const archived: Array<{ sessionId: string; branchId: string; title: string }> = []
+  it("loads sidebar branch details through WorkspaceApp for legacy rows, skips titled rows, and handles failures", async () => {
+    const branchGetCalls: string[] = []
     const summary: SessionSummary = {
       sessionId: "s-1",
       cwd: "/repo/dim",
@@ -236,90 +305,81 @@ describe("branch title UI", () => {
       titleSource: "manual",
       titleRevision: 1,
     }
-    const lines: LineView[] = [
-      { id: ROOT_BRANCH_ID, parentId: null, purpose: "", state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
-      { id: "b-titled", parentId: ROOT_BRANCH_ID, title: "CI watch", purpose: "", state: { kind: "waiting" }, cut: { sequence: 1, messages: undefined }, depth: 1 },
-      { id: "b-untitled", parentId: ROOT_BRANCH_ID, purpose: "Fallback purpose", state: { kind: "waiting" }, cut: { sequence: 2, messages: undefined }, depth: 1 },
-      { id: "b-legacy", parentId: ROOT_BRANCH_ID, purpose: "", state: { kind: "waiting" }, cut: { sequence: 3, messages: undefined }, depth: 1 },
-    ]
-    const directory: BranchDirectory = { lines, defaultBranchId: ROOT_BRANCH_ID }
-    const baseProps = {
-      workspaces: [{ cwd: "/repo/dim", name: "dim", sessions: [summary], updatedAt: 2 }],
-      active: "s-1",
-      activeBranch: undefined,
-      phase: "connected" as const,
-      loaded: true,
-      error: "",
-      query: "",
-      setQuery: () => {},
-      runningOnly: false,
-      setRunningOnly: () => {},
-      select: () => {},
-      newSession: () => {},
-      archiveSession: () => {},
-      openArchive: () => {},
-      openSettings: () => {},
-      settingsLabel: "Settings",
-      branchDirectories: new Map([["s-1", directory]]),
-      branchErrors: new Map<string, string>(),
-      branchNames: new Map<string, ReadonlyMap<string, string>>(),
-      forkedSessions: new Set<string>(),
-      collapsedSessions: new Set<string>(),
-      toggleSession: () => {},
-      loadBranches: () => {},
-      loadForkMarker: () => {},
-      loadBranchName,
-      openBranch: () => {},
-      archiveBranch: (sessionId: string, branchId: string, title: string) => { archived.push({ sessionId, branchId, title }) },
-    }
+    sessions.summaries = [summary]
+    sessions.byId.set("s-1", summary)
+    sessions.loaded = true
+    window.history.replaceState(null, "", "/chat/new")
 
-    await render(createElement(SessionDirectory, baseProps))
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "session.branches") {
+        const reply = {
+          branches: [
+            { branchId: ROOT_BRANCH_ID, state: "open", head: 1 },
+            { branchId: "b-titled", parentBranchId: ROOT_BRANCH_ID, branchPoint: 1, state: "open", head: 2, title: "CI watch" },
+            { branchId: "b-legacy-ok", parentBranchId: ROOT_BRANCH_ID, branchPoint: 2, state: "open", head: 3 },
+            { branchId: "b-legacy-fail", parentBranchId: ROOT_BRANCH_ID, branchPoint: 3, state: "open", head: 4 },
+          ],
+          defaultBranchId: ROOT_BRANCH_ID,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.branch.get") {
+        branchGetCalls.push(String(params.branchId))
+        if (params.branchId === "b-legacy-fail") throw new Error("detail unavailable")
+        const reply = {
+          branchId: params.branchId,
+          parentBranchId: ROOT_BRANCH_ID,
+          branchPoint: 2,
+          state: "open",
+          head: 3,
+          purpose: `${"🎉".repeat(121)}\nsecond line`,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      if (method === "provider.models.query") return { models: [], next: null }
+      if (method === "session.model.preview") return { model: { providerId: "p", modelId: "m" } }
+      return {}
+    })
+
+    await render(createElement(WorkspaceApp))
+    await flush()
 
     const branchButtons = [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]
     expect(branchButtons.map((button) => button.textContent?.trim())).toEqual([
       "CI watch",
-      "Fallback purpose",
+      "🎉".repeat(120),
       "Untitled branch",
     ])
     expect(branchButtons[0]!.getAttribute("aria-label")).toBe("CI watch")
-    expect(branchButtons[1]!.getAttribute("aria-label")).toBe("Fallback purpose")
     expect(container.querySelector('[aria-label="Actions for CI watch"]')).not.toBeNull()
-    expect(loadBranchName).toHaveBeenCalledTimes(1)
-    expect(loadBranchName).toHaveBeenCalledWith("s-1", "b-legacy")
+    expect(branchGetCalls.sort()).toEqual(["b-legacy-fail", "b-legacy-ok"])
 
-    await render(createElement(SessionDirectory, {
-      ...baseProps,
-      branchNames: new Map([["s-1", new Map([["b-legacy", "Fetched legacy name"]])]]),
-    }))
-    const hydratedButtons = [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]
-    expect(hydratedButtons.map((button) => button.textContent?.trim())).toEqual([
-      "CI watch",
-      "Fallback purpose",
-      "Fetched legacy name",
-    ])
-    expect(loadBranchName).toHaveBeenCalledTimes(1)
-
-    await render(createElement(SessionDirectory, {
-      ...baseProps,
-      query: "CI watch",
-    }))
+    const searchInput = container.querySelector<HTMLInputElement>('.rw-directory-search input[type="search"]')!
+    await act(async () => {
+      setInputValue(searchInput, "CI watch")
+    })
     const filteredButtons = [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]
     expect(filteredButtons.map((button) => button.textContent?.trim())).toEqual(["CI watch"])
-    expect(archived).toEqual([])
   })
 
-  it("shows line title in timeline notices, session pane overview/header, and delegation inventory", async () => {
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => ({
-      x: 0, y: 0, width: 800, height: 600, top: 0, right: 800, bottom: 600, left: 0, toJSON() { return {} },
-    }))
-    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600)
-    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600)
+  it("shows line titles across timeline cross-line notices, overview, header, scheduled reminders, and delegations", async () => {
+    const lines: LineView[] = [
+      { id: ROOT_BRANCH_ID, parentId: null, purpose: "", state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
+      { id: "b-titled", parentId: ROOT_BRANCH_ID, title: "CI watch", purpose: "Check cold start", state: { kind: "waiting" }, cut: { sequence: 1, messages: undefined }, depth: 1 },
+      { id: "b-purpose", parentId: ROOT_BRANCH_ID, purpose: "Fallback task", state: { kind: "waiting" }, cut: { sequence: 2, messages: undefined }, depth: 1 },
+    ]
     const opened: string[] = []
     await render(createElement(Timeline, {
       sessionId: "s-1",
+      lines,
       rows: [
         { kind: "line", key: "line-1", branchId: "b-titled", title: "CI watch", purpose: "Check cold start" },
-        { kind: "line", key: "line-2", branchId: "b-untitled", purpose: "Fallback task" },
+        { kind: "line", key: "line-2", branchId: "b-purpose", purpose: "Fallback task" },
+        { kind: "source-message", key: "notice-3", from: "b-titled", steer: false, final: false, body: "keep body b-titled verbatim" },
+        { kind: "source-idle", key: "notice-4", branch: "b-purpose", status: "idle" },
+        { kind: "source-ended", key: "notice-5", branch: "b-titled" },
+        { kind: "source-ended", key: "notice-6", branch: "b-unknown" },
       ],
       queued: [],
       active: true,
@@ -331,6 +391,7 @@ describe("branch title UI", () => {
       actions: { openLine: (id) => opened.push(id) },
       children: null,
     }))
+
     const links = [...container.querySelectorAll<HTMLButtonElement>(".rw-line-link")]
     expect(links.map((button) => button.textContent?.trim())).toEqual(["CI watch", "Fallback task"])
     await act(async () => {
@@ -338,11 +399,14 @@ describe("branch title UI", () => {
     })
     expect(opened).toEqual(["b-titled"])
 
-    const lines: LineView[] = [
-      { id: ROOT_BRANCH_ID, parentId: null, purpose: "", state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
-      { id: "b-titled", parentId: ROOT_BRANCH_ID, title: "CI watch", purpose: "Check cold start", state: { kind: "waiting" }, cut: { sequence: 1, messages: undefined }, depth: 1 },
-      { id: "b-untitled", parentId: ROOT_BRANCH_ID, purpose: "Fallback task", state: { kind: "waiting" }, cut: { sequence: 2, messages: undefined }, depth: 1 },
-    ]
+    const sourceArticle = container.querySelector("article")!
+    expect(sourceArticle.querySelector("small")?.textContent).toBe("CI watch")
+    expect(sourceArticle.textContent).toContain("keep body b-titled verbatim")
+    const notices = [...container.querySelectorAll<HTMLParagraphElement>("p.rw-notice")].map((el) => el.textContent?.trim())
+    expect(notices).toContain("Fallback task · idle")
+    expect(notices).toContain("CI watch ended")
+    expect(notices).toContain("b-unknown ended")
+
     const view: SessionView = {
       sessionId: "s-1",
       status: "ready",
@@ -388,6 +452,78 @@ describe("branch title UI", () => {
     chat.views["s-1"] = view
     vi.spyOn(chat, "ensureLine").mockImplementation(() => {})
 
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "schedule.list") {
+        const reply = {
+          jobs: [
+            {
+              id: "job-1",
+              name: "Nightly check",
+              enabled: true,
+              schedule: { every_minutes: 60 },
+              target: { kind: "session", session_id: "s-1", branch_id: "b-titled", input_mode: "queue" },
+              prompt: "check",
+              revision: 1,
+              created_by: "user",
+            },
+            {
+              id: "job-2",
+              name: "Fallback check",
+              enabled: true,
+              schedule: { every_minutes: 60 },
+              target: { kind: "session", session_id: "s-1", branch_id: "b-purpose", input_mode: "queue" },
+              prompt: "check",
+              revision: 1,
+              created_by: "user",
+            },
+          ],
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.branches") {
+        const reply = {
+          branches: [
+            { branchId: ROOT_BRANCH_ID, state: "open", head: 1 },
+            { branchId: "b-titled", parentBranchId: ROOT_BRANCH_ID, branchPoint: 1, state: "open", head: 2, title: "CI watch" },
+            { branchId: "b-purpose", parentBranchId: ROOT_BRANCH_ID, branchPoint: 2, state: "open", head: 3 },
+            { branchId: "b-legacy-detail", parentBranchId: ROOT_BRANCH_ID, branchPoint: 3, state: "open", head: 4 },
+          ],
+          defaultBranchId: ROOT_BRANCH_ID,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.branch.get") {
+        const reply = {
+          branchId: params.branchId,
+          parentBranchId: ROOT_BRANCH_ID,
+          branchPoint: 3,
+          state: "open",
+          head: 4,
+          purpose: "Hydrated delegation line\nmore",
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.collaboration.pending") {
+        const reply = {
+          through: 1,
+          next: null,
+          requests: params.branchId === ROOT_BRANCH_ID ? [] : [{
+            eventId: `t-${params.branchId}`,
+            startedAt: 1,
+            request: { title: "Task", prompt: "Do work" },
+            delivery: { status: "ok", agent_id: "a:1" },
+          }],
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.collaboration.finished") {
+        const reply = { requests: [] }
+        return read ? read(reply) : reply
+      }
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      throw new Error(`Unexpected call: ${method}`)
+    })
+
     await render(createElement(SessionPane, {
       id: "s-1",
       active: true,
@@ -402,6 +538,7 @@ describe("branch title UI", () => {
       scheduled: () => {},
       openSettings: () => {},
     }))
+    await flush()
 
     expect(container.querySelector(".rw-centered-line span")?.textContent).toBe("CI watch")
     expect(container.querySelector(".rw-centered-line")?.getAttribute("aria-label")).toContain("CI watch")
@@ -412,38 +549,22 @@ describe("branch title UI", () => {
       ["Fallback task", "Fallback task"],
     ])
 
-    const callSpy = vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>) => {
-      if (method === "session.branches") {
-        return {
-          branches: [
-            { branchId: ROOT_BRANCH_ID, state: "open", head: 1 },
-            { branchId: "b-titled", parentBranchId: ROOT_BRANCH_ID, branchPoint: 1, state: "open", head: 2, title: "CI watch" },
-            { branchId: "b-untitled", parentBranchId: ROOT_BRANCH_ID, branchPoint: 2, state: "open", head: 3, purpose: "Fallback task\nmore" },
-          ],
-          defaultBranchId: ROOT_BRANCH_ID,
-        }
-      }
-      if (method === "session.collaboration.pending") {
-        return {
-          through: 1,
-          next: null,
-          tasks: params.branchId === ROOT_BRANCH_ID ? [] : [{
-            id: `t-${params.branchId}`,
-            title: "Task",
-            prompt: "Do work",
-            at: 1,
-            state: "running",
-          }],
-        }
-      }
-      if (method === "session.collaboration.finished") return []
-      throw new Error(`Unexpected call: ${method}`)
+    const remindersTrigger = [...container.querySelectorAll<HTMLButtonElement>(".rw-dock-chip")]
+      .find((button) => button.textContent?.includes("Scheduled reminders"))!
+    expect(remindersTrigger).not.toBeNull()
+    await act(async () => {
+      remindersTrigger.click()
     })
+    const reminderRows = [...document.body.querySelectorAll<HTMLButtonElement>(".rw-delegation-row")]
+      .map((button) => button.textContent ?? "")
+    expect(reminderRows.some((text) => text.includes("Nightly check") && text.includes("CI watch"))).toBe(true)
+    expect(reminderRows.some((text) => text.includes("Fallback check") && text.includes("Fallback task"))).toBe(true)
+
     const inventory = await readDelegationInventory("s-1", () => false)
     expect(inventory.tasks.map((task) => [task.branchId, task.line])).toEqual([
       ["b-titled", "CI watch"],
-      ["b-untitled", "Fallback task"],
+      ["b-purpose", "Fallback task"],
+      ["b-legacy-detail", "Hydrated delegation line"],
     ])
-    expect(callSpy).toHaveBeenCalled()
   })
 })

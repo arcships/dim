@@ -13,6 +13,7 @@
  */
 import { failureLine } from "./failures"
 import type { Goal } from "./goal"
+import { branchPurposeSummary } from "./lines"
 import type { AskQuestion, McpToolIdentity, ModelFailure, ModelId, ModelProgress, ProviderPresentation, QueuedInput, SessionEvent, ToolResult } from "./rpc/protocol"
 
 export type TimelineFailure = { operation: "branch_create" | "model_generation"; sequence: number; at: number }
@@ -313,7 +314,7 @@ export class Projection {
           key: `line-${event.sequence}`,
           branchId: content.branchId,
           ...(title === undefined ? {} : { title }),
-          purpose: firstLine(content.prompt),
+          purpose: branchPurposeSummary(content.prompt),
           ...(before === undefined ? {} : { before }),
         }))
         break

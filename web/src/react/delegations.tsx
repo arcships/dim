@@ -3,11 +3,11 @@ import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, Terminal } fr
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import { lineDisplayName } from "../lines"
 import { ROOT_BRANCH_ID, type Delegation } from "../rpc/protocol"
-import { readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
+import { readBranchDetail, readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
 import { readScheduledJobs, type ScheduledJob } from "../rpc/scheduler"
 import type { SessionView } from "../stores/chat"
 import { useToastStore } from "../stores/toast"
-import { connection, errorMessage, readLocale, readReminders, sessions, useMediaQuery, useStoreValue } from "./stores"
+import { chat, connection, errorMessage, readLocale, readReminders, sessions, useMediaQuery, useStoreValue } from "./stores"
 
 const readSummaries = () => sessions.summaries
 const labels = {
@@ -36,29 +36,46 @@ async function readBranchInventory<T>(sessionId: string, directory: Promise<Retu
   pending: (value: unknown) => { through: number; next: unknown; tasks: T[] }, finished: (value: unknown) => T[]): Promise<Inventory<T>> {
   const { branches } = await directory
   const inventory: Inventory<T> = { tasks: [], errors: [] }
+  const known = new Map((chat.views[sessionId]?.lines ?? []).map((entry) => [entry.id, entry]))
   for (const branch of branches) {
     if (cancelled()) break
     const { branchId } = branch
     const params = { sessionId, branchId }
-    const line = branchId === ROOT_BRANCH_ID ? undefined : lineDisplayName(branch) || branchId
+    const knownLine = known.get(branchId)
+    let resolved = branchId === ROOT_BRANCH_ID
+      ? undefined
+      : lineDisplayName(branch) || (knownLine ? lineDisplayName(knownLine) : "")
+    const branchTasks: T[] = []
+    let branchError: string | undefined
     try {
       const first = await connection.client.call(`${method}.pending`, params, pending)
       if (cancelled()) break
       const window = { ...params, through: first.through }
-      inventory.tasks.push(...first.tasks.map((task) => ({ ...task, branchId, line })))
+      branchTasks.push(...first.tasks)
       let after = first.next
       while (after != null && !cancelled()) {
         const page = await connection.client.call(`${method}.pending`, { ...window, after }, pending)
-        inventory.tasks.push(...page.tasks.map((task) => ({ ...task, branchId, line })))
+        branchTasks.push(...page.tasks)
         after = page.next
       }
       if (cancelled()) break
       const settled = await connection.client.call(`${method}.finished`, window, finished)
-      inventory.tasks.push(...settled.map((task) => ({ ...task, branchId, line })))
+      branchTasks.push(...settled)
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause)
-      inventory.errors.push(line === undefined ? message : `${line} · ${message}`)
+      branchError = cause instanceof Error ? cause.message : String(cause)
     }
+    if (branchId !== ROOT_BRANCH_ID && !resolved && (branchTasks.length > 0 || branchError !== undefined)
+      && branch.state !== "creation_failed" && connection.supports("session.branch.get") && !cancelled()) {
+      const detail = await connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail).catch(() => undefined)
+      if (cancelled()) break
+      if (detail !== undefined) {
+        chat.recordBranchDetail(sessionId, detail)
+        resolved = lineDisplayName(detail)
+      }
+    }
+    const line = branchId === ROOT_BRANCH_ID ? undefined : resolved || branchId
+    inventory.tasks.push(...branchTasks.map((task) => ({ ...task, branchId, line })))
+    if (branchError !== undefined) inventory.errors.push(line === undefined ? branchError : `${line} · ${branchError}`)
   }
   return inventory
 }
@@ -210,12 +227,19 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   const activeArea = panel?.overview ? undefined : current ? taskArea(current) : panel?.area
   const liveAgents = subagents ? (agents ?? []).filter(isLive).sort((a, b) => a.at - b.at) : []
   const liveCommands = background ? (commands ?? []).filter(isLive).sort((a, b) => a.at - b.at) : []
+  function taskLine(task: Task): string | undefined {
+    if (task.branchId === ROOT_BRANCH_ID) return undefined
+    const entry = session?.lines.find(({ id }) => id === task.branchId)
+    return (entry && lineDisplayName(entry)) || task.line
+  }
+
   function taskList(group: Task[], area: Area, overview?: boolean) {
     return <ul>{group.map((task) => {
       const Icon = "prompt" in task ? Bot : Terminal
+      const line = taskLine(task)
       return <li key={`${"prompt" in task}:${task.branchId}:${task.id}`}>
         <button className="rw-delegation-row" type="button" onClick={() => setPanel({ area, task, overview })}>
-          <Icon size={15} aria-hidden="true" /><span>{task.title || text.task}{task.line && <small>{task.line}</small>}</span>
+          <Icon size={15} aria-hidden="true" /><span>{task.title || text.task}{line && <small>{line}</small>}</span>
           <small data-live={isLive(task) || undefined}>{text[task.state]}</small><ChevronRight size={14} aria-hidden="true" />
         </button>
       </li>
@@ -223,8 +247,9 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   }
 
   function taskDetails(current: Task) {
+    const line = taskLine(current)
     return <>
-      <p className="rw-muted">{[current.line, "agentId" in current ? current.agentId : undefined, text[current.state]].filter(Boolean).join(" · ")}</p>
+      <p className="rw-muted">{[line, "agentId" in current ? current.agentId : undefined, text[current.state]].filter(Boolean).join(" · ")}</p>
       {"prompt" in current && current.prompt && <p className="rw-delegation-text">{current.prompt}</p>}
       {"reason" in current && current.reason && <p className="rw-error">{current.reason}</p>}
       {"description" in current && current.description !== current.title && <p className="rw-delegation-text">{current.description}</p>}

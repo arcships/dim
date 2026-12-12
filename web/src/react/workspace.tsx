@@ -33,7 +33,7 @@ import { PluginSettings } from "./plugin-settings"
 import { ProviderSettings } from "./provider-settings"
 import { archive, chat, connection, errorMessage, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
 import { SessionDirectory, titleFor, type BranchDirectory } from "./sidebar"
-import { BRANCH_TITLE_LIMIT, branchTitleProblem, lineDisplayName, Lines } from "../lines"
+import { BRANCH_TITLE_LIMIT, lineDisplayName, Lines, prepareBranchTitle } from "../lines"
 import { readBranchDetail, readBranches, readDisplayHistory } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
@@ -316,13 +316,15 @@ export function WorkspaceApp() {
   }, [readSidebar])
 
   const loadBranchName = useCallback(async (sessionId: string, branchId: string) => {
-    if (!connection.supports("session.branch.get") || branchNamesRef.current.get(sessionId)?.has(branchId)) return
+    if (!connection.supports("session.branch.get") || attachedBranchesRef.current.has(sessionId) || branchNamesRef.current.get(sessionId)?.has(branchId)) return
     const key = JSON.stringify([sessionId, branchId])
     if (loadingBranchNames.current.has(key)) return
     loadingBranchNames.current.add(key)
     try {
-      const name = await readSidebar(() => connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail))
-        .then((detail) => lineDisplayName(detail), () => "")
+      const detail = await readSidebar(() => connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail))
+        .catch(() => undefined)
+      if (detail !== undefined) chat.recordBranchDetail(sessionId, detail)
+      const name = detail === undefined ? "" : lineDisplayName(detail)
       setBranchNames((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, name)))
     } finally {
       loadingBranchNames.current.delete(key)
@@ -834,7 +836,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
     setAction(undefined)
   }
 
-  return <><Timeline ref={timeline} sessionId={session.sessionId} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
+  return <><Timeline ref={timeline} sessionId={session.sessionId} lines={session.lines} active={active} rows={branch?.rows ?? []} queued={branch?.queued ?? []} earlier={branch?.earlier ?? false}
     working={ready && branch?.running && !branch.stopping && !pending}
     loadingEarlier={branch?.loadingEarlier ?? false} historyError={branch?.historyError} connected={connected} readOnly={sessionReadOnly || readOnly} retry={branch?.retry}
     actions={{
@@ -873,7 +875,7 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   </>
 }
 
-export function ConversationActionDialog({ action, close, run }: {
+function ConversationActionDialog({ action, close, run }: {
   action: ConversationAction
   close: () => void
   run: (action: ConversationAction, prompt: string, title: string | undefined, form: HTMLFormElement) => Promise<void>
@@ -887,9 +889,9 @@ export function ConversationActionDialog({ action, close, run }: {
   const titleErrorId = useId()
   const branch = action.kind === "branch"
   const showTitle = branch && supportsTitle
-  const prompt = draft.trim()
-  const title = showTitle ? titleDraft.trim() : ""
-  const titleProblem = title === "" ? undefined : branchTitleProblem(title)
+  const hasPrompt = draft.trim() !== ""
+  const titleState = showTitle ? prepareBranchTitle(titleDraft) : {}
+  const titleProblem = titleState.problem
   const titleError = titleProblem === "line-break"
     ? translate("lines.titleSingleLine")
     : titleProblem === "too-long"
@@ -898,11 +900,11 @@ export function ConversationActionDialog({ action, close, run }: {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || (branch && (!prompt || titleProblem !== undefined))) return
+    if (busy || (branch && (!hasPrompt || titleProblem !== undefined))) return
     setBusy(true)
     setError("")
     try {
-      await run(action, prompt, title || undefined, event.currentTarget)
+      await run(action, draft, titleState.title, event.currentTarget)
       if (action.kind === "fork") action.onApply?.()
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
@@ -937,7 +939,7 @@ export function ConversationActionDialog({ action, close, run }: {
             </Modal.Body>
             <Modal.Footer>
               <Button variant="tertiary" isDisabled={busy} onPress={close}>Cancel</Button>
-              <Button type="submit" isPending={busy} isDisabled={branch && (!prompt || titleProblem !== undefined)}>{branch ? "Create branch" : "Fork"}</Button>
+              <Button type="submit" isPending={busy} isDisabled={branch && (!hasPrompt || titleProblem !== undefined)}>{branch ? "Create branch" : "Fork"}</Button>
             </Modal.Footer>
           </form>
         </Modal.Dialog>

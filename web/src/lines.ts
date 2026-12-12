@@ -18,8 +18,8 @@ const BRANCH_TITLE_LINE_BREAK = /[\r\n\u0085\u2028\u2029]/
 export type BranchTitleProblem = "empty" | "line-break" | "too-long"
 
 export function branchTitleProblem(title: string): BranchTitleProblem | undefined {
-  if (title.trim() === "") return "empty"
   if (BRANCH_TITLE_LINE_BREAK.test(title)) return "line-break"
+  if (title.trim() === "") return "empty"
   if ([...title].length > BRANCH_TITLE_LIMIT) return "too-long"
   return undefined
 }
@@ -28,10 +28,24 @@ export function isValidBranchTitle(title: string): boolean {
   return branchTitleProblem(title) === undefined
 }
 
+export function prepareBranchTitle(raw: string | undefined): { title?: string; problem?: Exclude<BranchTitleProblem, "empty"> } {
+  if (raw === undefined) return {}
+  if (BRANCH_TITLE_LINE_BREAK.test(raw)) return { problem: "line-break" }
+  const trimmed = raw.trim()
+  if (trimmed === "") return {}
+  if ([...trimmed].length > BRANCH_TITLE_LIMIT) return { problem: "too-long" }
+  return { title: trimmed }
+}
+
+export function branchPurposeSummary(text: string): string {
+  const line = text.split(/\r?\n/, 1)[0]?.trim() ?? ""
+  return [...line].slice(0, BRANCH_TITLE_LIMIT).join("")
+}
+
 export function lineDisplayName(line: { title?: string; purpose?: string }): string {
   const title = nonEmptyTitle(line.title)
   if (title !== undefined) return title
-  return line.purpose ? firstLine(line.purpose) : ""
+  return line.purpose ? branchPurposeSummary(line.purpose) : ""
 }
 
 export type LineView = {
@@ -82,7 +96,7 @@ export class Lines {
     this.nodes.set(entry.branchId, {
       id: entry.branchId, parentId: entry.parentBranchId!, at: entry.branchPoint!,
       ...(title === undefined ? {} : { title }),
-      purpose: entry.purpose === undefined ? previous?.purpose ?? "" : firstLine(entry.purpose),
+      purpose: entry.purpose === undefined ? previous?.purpose ?? "" : branchPurposeSummary(entry.purpose),
       cutMessages: entry.cutMessages ?? previous?.cutMessages,
       order: previous?.order ?? this.nodes.size, failed: entry.state === "creation_failed",
       ended: entry.state === "ending" ? { kind: "ending" } : entry.end === undefined ? (entry.state === "ended" ? { kind: "ended" } : previous?.ended) : endedState(entry.end.source, entry.end.ancestor),
@@ -95,7 +109,7 @@ export class Lines {
     switch (content.kind) {
       case "branch-create": {
         const title = nonEmptyTitle(content.title)
-        const purpose = firstLine(content.prompt)
+        const purpose = branchPurposeSummary(content.prompt)
         const existing = this.nodes.get(content.branchId)
         if (existing !== undefined) {
           let updated = false
@@ -230,10 +244,6 @@ export class Lines {
 function nonEmptyTitle(title: string | undefined): string | undefined {
   const trimmed = title?.trim()
   return trimmed ? trimmed : undefined
-}
-
-function firstLine(text: string): string {
-  return text.split("\n")[0]?.trim() ?? ""
 }
 
 function endedState(source: { kind: string }, ancestor: string | undefined): LineState {
