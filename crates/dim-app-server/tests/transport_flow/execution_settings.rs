@@ -263,6 +263,35 @@ async fn execution_settings_decide_the_next_process_boundary() {
     assert_eq!(written.is_error, None);
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "visible");
 
+    let opted_in = client
+        .rpc(
+            "settings.update",
+            json!({
+                "source": "execution",
+                "scope": "user",
+                "expectedRevision": unsandboxed["result"]["revision"],
+                "document": {"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]}
+            }),
+        )
+        .await;
+    assert_ok(&opted_in);
+    assert_eq!(
+        opted_in["result"]["document"],
+        json!({"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]})
+    );
+    let invalid_env = client
+        .rpc(
+            "settings.update",
+            json!({
+                "source": "execution",
+                "scope": "user",
+                "expectedRevision": opted_in["result"]["revision"],
+                "document": {"sandbox": false, "network": false, "env": ["BAD=VALUE"]}
+            }),
+        )
+        .await;
+    assert!(invalid_env.get("error").is_some(), "{invalid_env}");
+
     server.shutdown();
     server.join().await.unwrap();
     let _ = std::fs::remove_dir_all(&home);

@@ -51,7 +51,15 @@ impl DynPlugin for ExecutionSettingsPlugin {
                         "type": "object",
                         "properties": {
                             "sandbox": {"type": "boolean", "default": false},
-                            "network": {"type": "boolean", "default": false}
+                            "network": {"type": "boolean", "default": false},
+                            "env": {
+                                "type": "array",
+                                "items": {
+                                    "type": "string",
+                                    "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+                                },
+                                "uniqueItems": true
+                            }
                         },
                         "additionalProperties": false
                     }),

@@ -122,6 +122,7 @@ export interface Connection {
 export type Switches = {
   sandbox: boolean
   network: boolean
+  env?: string[]
 }
 
 export type ExecutionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }

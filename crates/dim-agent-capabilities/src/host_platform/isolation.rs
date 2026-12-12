@@ -1,6 +1,7 @@
+#[cfg(target_os = "macos")]
+use super::ENVIRONMENT;
 use super::{
-    ENVIRONMENT, HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SystemServices,
-    TemporaryDirectory,
+    HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SystemServices, TemporaryDirectory,
 };
 use std::path::Path;
 use std::{ffi::OsString, path::PathBuf};
@@ -116,7 +117,7 @@ impl HostPlatform {
         validate_overlap(&read_only, &read_only_files, &writable).map_err(invalid)?;
         read_only_files.extend(default_files);
         spec.env
-            .retain(|(name, _)| ENVIRONMENT.iter().any(|allowed| name == allowed));
+            .retain(|(name, value)| super::is_agent_allowed_env(name, value, &settings.env));
         let temporary = if cfg!(target_os = "macos") {
             let temporary = temporary_directory()
                 .await

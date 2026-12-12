@@ -204,17 +204,154 @@ const ENVIRONMENT: &[&str] = &[
     "LANG",
     "LC_ALL",
     "LC_CTYPE",
+    "LC_COLLATE",
+    "LC_MESSAGES",
+    "LC_MONETARY",
+    "LC_NUMERIC",
+    "LC_TIME",
     "TERM",
     "NO_COLOR",
     "PAGER",
     "GIT_PAGER",
     "GH_PAGER",
     "DIMCODE_HOME",
+    #[cfg(unix)]
+    "USER",
+    #[cfg(unix)]
+    "LOGNAME",
+    #[cfg(unix)]
+    "SHELL",
+    #[cfg(unix)]
+    "TMPDIR",
+    #[cfg(unix)]
+    "TZ",
+    #[cfg(unix)]
+    "XDG_CONFIG_HOME",
+    #[cfg(unix)]
+    "XDG_CACHE_HOME",
+    #[cfg(unix)]
+    "XDG_DATA_HOME",
+    #[cfg(unix)]
+    "XDG_STATE_HOME",
     #[cfg(target_os = "macos")]
     "DEVELOPER_DIR",
     #[cfg(target_os = "macos")]
-    "XDG_CONFIG_HOME",
+    "SDKROOT",
+    #[cfg(windows)]
+    "SystemRoot",
+    #[cfg(windows)]
+    "WINDIR",
+    #[cfg(windows)]
+    "SystemDrive",
+    #[cfg(windows)]
+    "ComSpec",
+    #[cfg(windows)]
+    "PATHEXT",
+    #[cfg(windows)]
+    "TEMP",
+    #[cfg(windows)]
+    "TMP",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "HOMEDRIVE",
+    #[cfg(windows)]
+    "HOMEPATH",
+    #[cfg(windows)]
+    "APPDATA",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "ProgramData",
+    #[cfg(windows)]
+    "ProgramFiles",
+    #[cfg(windows)]
+    "ProgramFiles(x86)",
+    #[cfg(windows)]
+    "CommonProgramFiles",
+    #[cfg(windows)]
+    "CommonProgramFiles(x86)",
+    #[cfg(windows)]
+    "OS",
+    #[cfg(windows)]
+    "NUMBER_OF_PROCESSORS",
+    #[cfg(windows)]
+    "PROCESSOR_ARCHITECTURE",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOPATH",
+    "GOROOT",
+    "GOMODCACHE",
+    "GOCACHE",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
+    "UV_CACHE_DIR",
+    "NVM_DIR",
+    "FNM_DIR",
+    "VOLTA_HOME",
+    "PNPM_HOME",
+    "BUN_INSTALL",
+    "JAVA_HOME",
+    "ANDROID_HOME",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 ];
+
+fn is_proxy_url_var(name: &OsStr) -> bool {
+    ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"]
+        .iter()
+        .any(|key| name.to_string_lossy().eq_ignore_ascii_case(key))
+}
+
+fn strip_proxy_scheme(text: &str) -> &str {
+    let Some((prefix, rest)) = text.split_once(':') else {
+        return text;
+    };
+    let mut chars = prefix.chars();
+    let valid_scheme = chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'));
+    if valid_scheme { rest } else { text }
+}
+
+fn proxy_has_userinfo(value: &OsStr) -> bool {
+    let Some(text) = value.to_str() else {
+        return true;
+    };
+    let trimmed = text.trim();
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_ascii_control() && !matches!(ch, '\t' | '\n' | '\r'))
+    {
+        return true;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|ch| !matches!(ch, '\t' | '\n' | '\r'))
+        .collect();
+    let after_scheme = strip_proxy_scheme(cleaned.trim()).trim_start_matches([' ', '/', '\\']);
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    authority.contains('@')
+}
+
+pub(super) fn is_default_allowed_env(name: &OsStr, value: &OsStr) -> bool {
+    if !ENVIRONMENT.iter().any(|allowed| env_name_eq(name, allowed)) {
+        return false;
+    }
+    !(is_proxy_url_var(name) && proxy_has_userinfo(value))
+}
+
+pub(super) fn is_agent_allowed_env(name: &OsStr, value: &OsStr, user_allowed: &[String]) -> bool {
+    is_default_allowed_env(name, value)
+        || user_allowed
+            .iter()
+            .any(|allowed| env_name_eq(name, allowed))
+}
 
 pub struct HostFacts {
     pub home: PathBuf,
@@ -1191,13 +1328,24 @@ impl HostPlatform {
                     .remove_env_prefixes
                     .iter()
                     .any(|prefix| env_name_has_prefix(OsStr::new("PATH"), prefix)));
+        let policy_storage;
+        let policy = match request.confine {
+            SpawnConfine::Settings => {
+                policy_storage = self
+                    .execution_settings()
+                    .await
+                    .map_err(Self::process_error)?;
+                EnvPolicy::Allowlist(&policy_storage.env)
+            }
+            SpawnConfine::None => EnvPolicy::Inherit,
+        };
         let mut spec = match (request.program, request.command.is_empty()) {
             (Some(program), true) if !program.is_empty() => self
-                .direct_process_spec(&program, &request.args, &cwd)
+                .direct_process_spec(&program, &request.args, &cwd, policy)
                 .await
                 .map_err(Self::process_error)?,
             (None, false) => {
-                self.build_process_spec_inner(&request.command, &cwd, !path_removed)
+                self.build_process_spec_inner(&request.command, &cwd, !path_removed, policy)
                     .await
                     .map_err(Self::process_error)?
                     .0
@@ -2027,7 +2175,8 @@ impl HostPlatform {
         command: &str,
         cwd: &Path,
     ) -> Result<(ProcessSpec, ExecShellRuntime), ProcessSpecError> {
-        self.build_process_spec_inner(command, cwd, true).await
+        self.build_process_spec_inner(command, cwd, true, EnvPolicy::Inherit)
+            .await
     }
 
     async fn build_process_spec_inner(
@@ -2035,6 +2184,7 @@ impl HostPlatform {
         command: &str,
         cwd: &Path,
         prepend_path: bool,
+        policy: EnvPolicy<'_>,
     ) -> Result<(ProcessSpec, ExecShellRuntime), ProcessSpecError> {
         let shell = match self.exec_shell().await {
             ShellStatus::Available(shell) => shell,
@@ -2060,7 +2210,7 @@ impl HostPlatform {
                 reason: format!("Working directory not found: {}", cwd.display()),
             });
         }
-        let mut env = build_env(self);
+        let mut env = build_env_with_policy(self, policy);
         let toolchain: Vec<PathBuf> = self
             .installed_toolchains()
             .into_iter()
@@ -2070,6 +2220,7 @@ impl HostPlatform {
             if prepend_path {
                 prepend_runtime_path(
                     command,
+                    &self.env,
                     &env,
                     self,
                     Path::new(&shell.executable_path),
@@ -2114,6 +2265,7 @@ impl HostPlatform {
         program: &str,
         args: &[String],
         cwd: &Path,
+        policy: EnvPolicy<'_>,
     ) -> Result<ProcessSpec, ProcessSpecError> {
         if !tokio::fs::metadata(cwd)
             .await
@@ -2124,7 +2276,7 @@ impl HostPlatform {
                 reason: format!("Working directory not found: {}", cwd.display()),
             });
         }
-        let mut env = build_env(self);
+        let mut env = build_env_with_policy(self, policy);
         let toolchain: Vec<PathBuf> = self
             .installed_toolchains()
             .into_iter()
@@ -2146,9 +2298,26 @@ fn windows_network_share(path: &Path) -> bool {
         || (normalized.starts_with("\\\\") && !normalized.starts_with("\\\\?\\"))
 }
 
-fn build_env(platform: &HostPlatform) -> Vec<(OsString, OsString)> {
-    let mut env: Vec<(OsString, OsString)> = platform.env.clone();
-    env.retain(|(key, _)| key != "DIMCODE_HOME");
+#[derive(Clone, Copy)]
+enum EnvPolicy<'a> {
+    Inherit,
+    Allowlist(&'a [String]),
+}
+
+fn build_env_with_policy(
+    platform: &HostPlatform,
+    policy: EnvPolicy<'_>,
+) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = match policy {
+        EnvPolicy::Inherit => platform.env.clone(),
+        EnvPolicy::Allowlist(user_allowed) => platform
+            .env
+            .iter()
+            .filter(|(key, value)| is_agent_allowed_env(key, value, user_allowed))
+            .cloned()
+            .collect(),
+    };
+    env.retain(|(key, _)| !env_name_eq(key, "DIMCODE_HOME"));
     if let Some(home) = &platform.product_home {
         env.push(("DIMCODE_HOME".into(), home.clone().into_os_string()));
     }
@@ -2167,7 +2336,9 @@ fn build_env(platform: &HostPlatform) -> Vec<(OsString, OsString)> {
         ("GIT_PAGER", "cat"),
         ("GH_PAGER", "cat"),
     ];
-    env.retain(|(key, _)| key != "FORCE_COLOR" && !forced.iter().any(|(name, _)| key == name));
+    env.retain(|(key, _)| {
+        !env_name_eq(key, "FORCE_COLOR") && !forced.iter().any(|(name, _)| env_name_eq(key, name))
+    });
     env.extend(
         forced
             .iter()
@@ -2306,8 +2477,13 @@ fn append_toolchain_path(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "runtime env and process env are distinct after allowlist filtering"
+)]
 async fn prepend_runtime_path(
     command: &str,
+    runtime_env: &[(OsString, OsString)],
     env: &[(OsString, OsString)],
     platform: &HostPlatform,
     shell: &Path,
@@ -2316,7 +2492,7 @@ async fn prepend_runtime_path(
     toolchain: &[PathBuf],
 ) -> Result<String, String> {
     let git_bash = edition == ShellEdition::GitBash;
-    let host = runtime_path_entries(env, git_bash);
+    let host = runtime_path_entries(runtime_env, git_bash);
     let additions: Vec<String> = new_path_entries(&host, OsStr::new("$PATH"), toolchain, git_bash)
         .into_iter()
         .map(|directory| directory.to_string_lossy().into_owned())
@@ -4546,21 +4722,45 @@ pub(crate) mod shell {
                 }
                 _ => &["-i"],
             };
+            let settings = self.execution_settings().await?;
+            let mut env =
+                super::build_env_with_policy(self, super::EnvPolicy::Allowlist(&settings.env));
+            let runtime_entries =
+                super::runtime_path_entries(&self.env, runtime.edition == ShellEdition::GitBash);
+            let toolchain: Vec<PathBuf> = self
+                .installed_toolchains()
+                .into_iter()
+                .map(|toolchain| toolchain.bin)
+                .collect();
+            if !runtime_entries.is_empty() || !toolchain.is_empty() {
+                let windows = self.os == super::Os::Windows;
+                match env
+                    .iter_mut()
+                    .find(|(key, _)| super::env_name_eq(key, "PATH"))
+                {
+                    Some((_, value)) => {
+                        let additions =
+                            super::new_path_entries(&runtime_entries, value, &toolchain, windows);
+                        let updated =
+                            super::compose_path(&runtime_entries, value, &additions, windows);
+                        *value = updated;
+                    }
+                    None => {
+                        let updated = super::compose_path(
+                            &runtime_entries,
+                            std::ffi::OsStr::new(""),
+                            &toolchain,
+                            windows,
+                        );
+                        env.push(("PATH".into(), updated));
+                    }
+                }
+            }
             let spec = ProcessSpec {
                 executable: PathBuf::from(&runtime.executable_path),
                 args: args.iter().map(|s| (*s).into()).collect(),
                 cwd: cwd.into(),
-                env: self
-                    .env
-                    .iter()
-                    .cloned()
-                    .chain([
-                        ("GIT_PAGER".into(), "cat".into()),
-                        ("NO_COLOR".into(), "1".into()),
-                        ("TERM".into(), "dumb".into()),
-                        ("PAGER".into(), "cat".into()),
-                    ])
-                    .collect(),
+                env,
             };
             let (spec, temporary, _) = self
                 .prepare_isolated_process(spec, roots, Some(directory))
@@ -5221,7 +5421,7 @@ impl HostPlatform {
                     .0
             }
             ConfiguredProgram::Program { program, args } => self
-                .direct_process_spec(program, args, &request.cwd)
+                .direct_process_spec(program, args, &request.cwd, EnvPolicy::Inherit)
                 .await
                 .map_err(ConfiguredError::Prepare)?,
         };
@@ -5478,6 +5678,7 @@ mod tests {
         facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
             sandbox: true,
             network: false,
+            env: Vec::new(),
         })));
         facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
             bin: bin.clone(),

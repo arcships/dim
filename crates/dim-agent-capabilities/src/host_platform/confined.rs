@@ -215,7 +215,9 @@ impl HostPlatform {
     fn confined_environment(&self, extra: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
         let mut env: Vec<(OsString, OsString)> = Vec::new();
         for name in super::ENVIRONMENT {
-            if let Some(value) = env_var(&self.env, name) {
+            if let Some(value) = env_var(&self.env, name)
+                && super::is_default_allowed_env(OsStr::new(name), value)
+            {
                 env.push((OsString::from(*name), value.to_os_string()));
             }
         }

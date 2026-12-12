@@ -64,3 +64,4 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | Date | Issue / PR | Accepter | Summary |
 | --- | --- | --- | --- |
 | 2026-12-08 | `#2670`, `#2673` | `@eric8810` | Adopted Decision 028 (superseding ADR 006 D1/D9 documentation-layer authority/Rule check/PR template clauses, ADR 008 immutable ADR directory and `docs/zh/` mirrors, and ADR 026 doc checkers); consolidated active ADRs 001–027 into `docs/decisions/` and `docs/rules/` and promoted all remaining formerly `Proposed` active decisions to `Accepted`. |
+| 2026-12-12 | `#2821` | `@eric8810`, `@zerob13` | Narrowed [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §3 so one-shot agent commands and persistent agent shells use the default environment allowlist plus user-scoped explicit opt-in regardless of sandbox state, deferring host rc loading under `HOME` to private `HOME`. |

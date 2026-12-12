@@ -29,7 +29,7 @@ impl Execution {
     fn host(&self) -> Arc<ExecutionSettings> {
         let settings = self.0.clone();
         Arc::new(ExecutionSettings::from_read(move |_| {
-            let settings = *settings.lock().unwrap();
+            let settings = settings.lock().unwrap().clone();
             Box::pin(async move { Ok(settings) })
         }))
     }
@@ -93,6 +93,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     execution.set(Switches {
         sandbox: true,
         network: false,
+        env: Vec::new(),
     });
     changed(&env, "1");
     run(&session, "sandbox").await;
@@ -114,6 +115,7 @@ async fn execution_state_is_adopted_and_unchanged_values_do_not_duplicate() {
     execution.set(Switches {
         sandbox: true,
         network: true,
+        env: Vec::new(),
     });
     changed(&env, "2");
     run(&session, "network").await;
@@ -166,7 +168,7 @@ impl Held {
                                 return;
                             }
                         }
-                    } => Ok(held.settings),
+                    } => Ok(held.settings.clone()),
                 }
             })
         }))
@@ -199,6 +201,7 @@ async fn a_held_settings_read_never_holds_a_branch_open() {
     let held = Held::new(Switches {
         sandbox: true,
         network: false,
+        env: Vec::new(),
     });
     let store = Arc::new(dim_agent_runtime::MemoryTimelineStore::default());
     let options = || Options {
@@ -268,6 +271,7 @@ async fn a_held_read_fits_a_budget_shorter_than_the_retry_interval() {
     let held = Held::new(Switches {
         sandbox: true,
         network: false,
+        env: Vec::new(),
     });
     let env = env(
         &dirs,
