@@ -2914,9 +2914,11 @@ impl Plugin for SqliteStoragePlugin {
                         ));
                     }
                     Err(_) => {
-                        return Err(open_failed(format!(
+                        let message = format!(
                             "the store open kept the database locked past the {OPEN_CANCEL_JOIN_BUDGET:?} cancellation budget; the next startup recovers through the cutover journal",
-                        )));
+                        );
+                        tracing::error!(db_path = %self.path.display(), "{message}");
+                        return Err(open_failed(message));
                     }
                 }
             }
