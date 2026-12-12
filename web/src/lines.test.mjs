@@ -220,18 +220,28 @@ test("untitled purpose fallback slices the raw first line to 120 Unicode scalar 
     source: { kind: "user", operationId: "op-indent" },
   }))
   const liveName = lineDisplayName(lines.views().find((line) => line.id === "b-indent"))
-  lines.directory([{ branchId: "b-indent", parentBranchId: "main", branchPoint: 2, state: "open", head: 3, title: serverTitle }])
-  const directoryName = lineDisplayName(lines.views()[1])
-  lines.directory([{ branchId: "b-indent", parentBranchId: "main", branchPoint: 2, state: "open", head: 3, purpose: indented }])
-  const legacyName = lineDisplayName(lines.views()[1])
-
   assert.equal(liveName, "🎉".repeat(116))
-  assert.equal(directoryName, "🎉".repeat(116))
-  assert.equal(legacyName, "🎉".repeat(116))
   assert.equal(liveName.endsWith("TAIL"), false)
+
+  const titledDir = new Lines()
+  titledDir.directory([{ branchId: "b-server", parentBranchId: "main", branchPoint: 2, state: "open", head: 3, title: serverTitle }])
+  assert.equal(lineDisplayName(titledDir.views()[1]), "🎉".repeat(116))
+
+  const legacyDir = new Lines()
+  legacyDir.directory([
+    { branchId: "b-legacy-long", parentBranchId: "main", branchPoint: 2, state: "open", head: 3, purpose: prompt },
+    { branchId: "b-legacy-indent", parentBranchId: "main", branchPoint: 3, state: "open", head: 4, purpose: indented },
+  ])
+  const byId = Object.fromEntries(legacyDir.views().map((line) => [line.id, line]))
+  assert.equal(byId["b-legacy-long"].title, undefined)
+  assert.equal(byId["b-legacy-long"].purpose, expected)
+  assert.equal([...lineDisplayName(byId["b-legacy-long"])].length, 120)
+  assert.equal(byId["b-legacy-indent"].title, undefined)
+  assert.equal(byId["b-legacy-indent"].purpose, "🎉".repeat(116))
+  assert.equal(lineDisplayName(byId["b-legacy-indent"]), "🎉".repeat(116))
 })
 
-test("name updates keep terminal states intact and directory reloads retain previously learned names", async () => {
+test("late detail updates preserve terminal states and directory reloads retain learned names", () => {
   const lines = new Lines()
   lines.directory([{ branchId: "worker", parentBranchId: "main", branchPoint: 1, state: "ending", head: 2 }])
   lines.apply("main", event(3, {
@@ -241,13 +251,87 @@ test("name updates keep terminal states intact and directory reloads retain prev
   }))
   assert.deepEqual(lines.views()[1].state, { kind: "ended-by-operation" })
 
-  assert.equal(lines.name("worker", undefined, "Review docs\nmore"), true)
+  lines.detail({
+    branchId: "worker",
+    parentBranchId: "main",
+    branchPoint: 1,
+    state: "ending",
+    head: 2,
+    purpose: "Review docs\nmore",
+    end: { source: { kind: "host", operationId: "end" } },
+  })
   assert.equal(lines.views()[1].purpose, "Review docs")
-  assert.deepEqual(lines.views()[1].state, { kind: "ended-by-operation" })
-
-  lines.detail({ branchId: "worker", parentBranchId: "main", branchPoint: 1, state: "ending", head: 2, purpose: "Review docs" })
   assert.deepEqual(lines.views()[1].state, { kind: "ended-by-operation" })
 
   lines.directory([{ branchId: "worker", parentBranchId: "main", branchPoint: 1, state: "ended", head: 2 }])
   assert.equal(lines.views()[1].purpose, "Review docs")
+})
+
+test("raw branch-create purpose beats trimmed detail purpose in either arrival order while explicit title still wins", async () => {
+  const { lineDisplayName } = await import("./lines.ts")
+  const expected = "🎉".repeat(116)
+  const prompt = `    ${expected}TAIL\nbody`
+  const trimmedDetail = `${expected}TAIL`
+
+  const rawFirst = new Lines()
+  rawFirst.directory([{ branchId: "b1", parentBranchId: "main", branchPoint: 1, state: "open", head: 2 }])
+  rawFirst.apply("main", event(2, {
+    kind: "branch-create",
+    branchId: "b1",
+    at: 1,
+    prompt,
+    source: { kind: "user", operationId: "op-1" },
+  }))
+  assert.equal(rawFirst.views()[1].purpose, expected)
+  rawFirst.detail({ branchId: "b1", parentBranchId: "main", branchPoint: 1, state: "open", head: 2, purpose: trimmedDetail })
+  assert.equal(rawFirst.views()[1].purpose, expected)
+  assert.equal(lineDisplayName(rawFirst.views()[1]), expected)
+  rawFirst.directory([{ branchId: "b1", parentBranchId: "main", branchPoint: 1, state: "open", head: 2 }])
+  rawFirst.detail({ branchId: "b1", parentBranchId: "main", branchPoint: 1, state: "open", head: 2, purpose: trimmedDetail })
+  assert.equal(rawFirst.views()[1].purpose, expected)
+  rawFirst.detail({ branchId: "b1", parentBranchId: "main", branchPoint: 1, state: "open", head: 2, title: "Explicit title", purpose: trimmedDetail })
+  assert.equal(lineDisplayName(rawFirst.views()[1]), "Explicit title")
+  assert.equal(rawFirst.views()[1].purpose, expected)
+
+  const detailFirst = new Lines()
+  detailFirst.directory([{ branchId: "b2", parentBranchId: "main", branchPoint: 1, state: "open", head: 2 }])
+  detailFirst.detail({ branchId: "b2", parentBranchId: "main", branchPoint: 1, state: "open", head: 2, purpose: trimmedDetail })
+  assert.equal(detailFirst.views()[1].purpose, trimmedDetail)
+  detailFirst.apply("main", event(3, {
+    kind: "branch-create",
+    branchId: "b2",
+    at: 1,
+    prompt,
+    source: { kind: "user", operationId: "op-2" },
+  }))
+  assert.equal(detailFirst.views()[1].purpose, expected)
+  assert.equal(lineDisplayName(detailFirst.views()[1]), expected)
+})
+
+test("ending detail with an end record stays ending until the line finishes ending", () => {
+  const lines = new Lines()
+  lines.directory([{ branchId: "worker", parentBranchId: "main", branchPoint: 1, state: "ending", head: 3, title: "Task" }])
+  lines.detail({
+    branchId: "worker",
+    parentBranchId: "main",
+    branchPoint: 1,
+    state: "ending",
+    head: 3,
+    title: "Task",
+    purpose: "Work",
+    end: { source: { kind: "tool", turnId: "t", requestId: "r", callId: "c" } },
+  })
+  assert.deepEqual(lines.views()[1].state, { kind: "ending" })
+
+  lines.detail({
+    branchId: "worker",
+    parentBranchId: "main",
+    branchPoint: 1,
+    state: "ended",
+    head: 4,
+    title: "Task",
+    purpose: "Work",
+    end: { source: { kind: "tool", turnId: "t", requestId: "r", callId: "c" } },
+  })
+  assert.deepEqual(lines.views()[1].state, { kind: "ended-itself" })
 })

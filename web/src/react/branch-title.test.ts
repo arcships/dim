@@ -29,12 +29,13 @@ vi.hoisted(() => {
     globalThis.ResizeObserver = class ResizeObserver {
       constructor(private readonly callback: ResizeObserverCallback) {}
       observe(target: Element) {
+        const height = target.classList?.contains("rw-timeline-row") ? 40 : 600
         this.callback([{
           target,
-          contentRect: { x: 0, y: 0, width: 800, height: 600, top: 0, right: 800, bottom: 600, left: 0, toJSON() { return {} } },
-          borderBoxSize: [{ inlineSize: 800, blockSize: 600 }],
-          contentBoxSize: [{ inlineSize: 800, blockSize: 600 }],
-          devicePixelContentBoxSize: [{ inlineSize: 800, blockSize: 600 }],
+          contentRect: { x: 0, y: 0, width: 800, height, top: 0, right: 800, bottom: height, left: 0, toJSON() { return {} } },
+          borderBoxSize: [{ inlineSize: 800, blockSize: height }],
+          contentBoxSize: [{ inlineSize: 800, blockSize: height }],
+          devicePixelContentBoxSize: [{ inlineSize: 800, blockSize: height }],
         }], this)
       }
       unobserve() {}
@@ -140,11 +141,16 @@ describe("branch title UI", () => {
       "session.methods",
       "schedule.list",
     ])
-    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(() => ({
-      x: 0, y: 0, width: 800, height: 600, top: 0, right: 800, bottom: 600, left: 0, toJSON() { return {} },
-    }))
-    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(600)
-    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600)
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      const height = this.classList?.contains("rw-timeline-row") ? 40 : 600
+      return { x: 0, y: 0, width: 800, height, top: 0, right: 800, bottom: height, left: 0, toJSON() { return {} } }
+    })
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList?.contains("rw-timeline-row") ? 40 : 600
+    })
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return this.classList?.contains("rw-timeline-row") ? 40 : 600
+    })
   })
 
   afterEach(async () => {
@@ -343,10 +349,12 @@ describe("branch title UI", () => {
     expect(document.body.querySelector(".rw-conversation-action")?.textContent).toContain("Fork session")
   })
 
-  it("loads sidebar branch details through WorkspaceApp, shares them when opening the session, and handles failures", async () => {
+  it("loads sidebar branch details via readSidebar, lets raw creation events override prior trimmed details, and handles failures", async () => {
     const branchGetCalls: string[] = []
     const okReadDone = deferred()
     const failReadDone = deferred()
+    const rawExpected = "🎉".repeat(116)
+    const trimmedCapped = `${rawExpected}TAIL`
     const summary: SessionSummary = {
       sessionId: "s-1",
       cwd: "/repo/dim",
@@ -390,7 +398,7 @@ describe("branch title UI", () => {
           branchPoint: 2,
           state: "open",
           head: 3,
-          purpose: `    ${"🎉".repeat(116)}TAIL\nsecond line`,
+          purpose: `${trimmedCapped}_EXTRA\nsecond line`,
         }
         okReadDone.resolve()
         return read ? read(reply) : reply
@@ -400,7 +408,25 @@ describe("branch title UI", () => {
         const reply = { methods: [{ name: "session.input.pending" }, { name: "session.question.pending" }, { name: "session.turn.get" }] }
         return read ? read(reply) : reply
       }
-      if (method === "session.history") return read ? read({ events: [], through: 1, nextAfter: 1, done: true }) : { events: [], through: 1, nextAfter: 1, done: true }
+      if (method === "session.history") {
+        const events = params.branchId === ROOT_BRANCH_ID
+          ? [{
+              id: "e-1",
+              sequence: 1,
+              create_at: 1,
+              type: "branch",
+              name: "create",
+              data: {
+                branch: "b-legacy-ok",
+                at: { kind: "sequence", sequence: 0 },
+                prompt: `    ${trimmedCapped}_EXTRA\nsecond line`,
+                source: { kind: "user", operation_id: "op-1" },
+              },
+            }]
+          : []
+        const reply = { events, through: 1, nextAfter: 1, done: true }
+        return read ? read(reply) : reply
+      }
       if (method === "session.input.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 1, inputs: [], next: null }) : { branchId: params.branchId, through: params.through ?? 1, inputs: [], next: null }
       if (method === "session.question.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 1, batches: [], next: null }) : { branchId: params.branchId, through: params.through ?? 1, batches: [], next: null }
       if (method === "session.turn.get") return read ? read({ branchId: params.branchId, through: params.through ?? 1, turn: null, output: null }) : { branchId: params.branchId, through: params.through ?? 1, turn: null, output: null }
@@ -417,14 +443,14 @@ describe("branch title UI", () => {
     })
     await waitForDom(container, () =>
       [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")].some(
-        (button) => button.textContent?.trim() === "🎉".repeat(116),
+        (button) => button.textContent?.trim() === trimmedCapped,
       ),
     )
 
     const branchButtons = [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]
     expect(branchButtons.map((button) => button.textContent?.trim())).toEqual([
       "CI watch",
-      "🎉".repeat(116),
+      trimmedCapped,
       "Untitled branch",
     ])
     expect(branchButtons[0]!.getAttribute("aria-label")).toBe("CI watch")
@@ -441,8 +467,11 @@ describe("branch title UI", () => {
     await waitForDom(container, () => container.querySelectorAll(".rw-branch-shortcut").length === 4)
     const overviewShortcuts = [...container.querySelectorAll<HTMLButtonElement>(".rw-branch-shortcut")]
       .map((button) => button.querySelector("span")?.textContent)
-    expect(overviewShortcuts).toEqual(["Root branch", "CI watch", "🎉".repeat(116), "Untitled branch"])
-    expect(branchGetCalls.filter((id) => id === "b-legacy-ok")).toHaveLength(1)
+    expect(overviewShortcuts).toEqual(["Root branch", "CI watch", rawExpected, "Untitled branch"])
+    const sidebarAfterOpen = [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]
+      .map((button) => button.textContent?.trim())
+    expect(sidebarAfterOpen).toEqual(["CI watch", rawExpected, "Untitled branch"])
+    expect(branchGetCalls.sort()).toEqual(["b-legacy-fail", "b-legacy-ok"])
 
     const searchInput = container.querySelector<HTMLInputElement>('.rw-directory-search input[type="search"]')!
     await act(async () => {
@@ -453,10 +482,12 @@ describe("branch title UI", () => {
   })
 
   it("shows line titles across timeline cross-line notices, overview, header, scheduled reminders, and real delegation panels", async () => {
+    const rawExpected = "🎉".repeat(116)
     const lines: LineView[] = [
       { id: ROOT_BRANCH_ID, parentId: null, purpose: "", state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
       { id: "b-titled", parentId: ROOT_BRANCH_ID, title: "CI watch", purpose: "Check cold start", state: { kind: "waiting" }, cut: { sequence: 1, messages: undefined }, depth: 1 },
       { id: "b-purpose", parentId: ROOT_BRANCH_ID, purpose: "Fallback task", state: { kind: "waiting" }, cut: { sequence: 2, messages: undefined }, depth: 1 },
+      { id: "b-raw", parentId: ROOT_BRANCH_ID, purpose: `${rawExpected}TAIL`, state: { kind: "waiting" }, cut: { sequence: 3, messages: undefined }, depth: 1 },
     ]
     const opened: string[] = []
     await render(createElement(Timeline, {
@@ -465,6 +496,7 @@ describe("branch title UI", () => {
       rows: [
         { kind: "line", key: "line-1", branchId: "b-titled", purpose: "Check cold start" },
         { kind: "line", key: "line-2", branchId: "b-purpose", purpose: "Fallback task" },
+        { kind: "line", key: "line-3", branchId: "b-raw", purpose: rawExpected },
         { kind: "source-message", key: "notice-3", from: "b-titled", steer: false, final: false, body: "keep body b-titled verbatim" },
         { kind: "source-idle", key: "notice-4", branch: "b-purpose", status: "idle" },
         { kind: "source-ended", key: "notice-5", branch: "b-titled" },
@@ -482,7 +514,7 @@ describe("branch title UI", () => {
     }))
 
     const links = [...container.querySelectorAll<HTMLButtonElement>(".rw-line-link")]
-    expect(links.map((button) => button.textContent?.trim())).toEqual(["CI watch", "Fallback task"])
+    expect(links.map((button) => button.textContent?.trim())).toEqual(["CI watch", "Fallback task", rawExpected])
     await act(async () => {
       links[0]!.click()
     })
@@ -497,9 +529,6 @@ describe("branch title UI", () => {
     expect(notices).toContain("b-unknown ended")
 
     const branchGetCalls: string[] = []
-    let failLegacyOnce = true
-    const legacyDetail = deferred<{ branchId: string; parentBranchId: string; branchPoint: number; state: "open"; head: number; purpose: string }>()
-    const legacyRequested = deferred()
     const scheduleLoaded = deferred()
     const collabDone = deferred()
     const execDone = deferred()
@@ -519,7 +548,25 @@ describe("branch title UI", () => {
         }
         return read ? read(reply) : reply
       }
-      if (method === "session.history") return read ? read({ events: [], through: 1, nextAfter: 1, done: true }) : { events: [], through: 1, nextAfter: 1, done: true }
+      if (method === "session.history") {
+        const events = params.branchId === ROOT_BRANCH_ID
+          ? [{
+              id: "e-purpose",
+              sequence: 1,
+              create_at: 1,
+              type: "branch",
+              name: "create",
+              data: {
+                branch: "b-purpose",
+                at: { kind: "sequence", sequence: 0 },
+                prompt: "Known purpose line\nmore",
+                source: { kind: "user", operation_id: "op-purpose" },
+              },
+            }]
+          : []
+        const reply = { events, through: 1, nextAfter: 1, done: true }
+        return read ? read(reply) : reply
+      }
       if (method === "session.input.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 1, inputs: [], next: null }) : { branchId: params.branchId, through: params.through ?? 1, inputs: [], next: null }
       if (method === "session.question.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 1, batches: [], next: null }) : { branchId: params.branchId, through: params.through ?? 1, batches: [], next: null }
       if (method === "session.turn.get") return read ? read({ branchId: params.branchId, through: params.through ?? 1, turn: null, output: null }) : { branchId: params.branchId, through: params.through ?? 1, turn: null, output: null }
@@ -528,7 +575,8 @@ describe("branch title UI", () => {
           branches: [
             { branchId: ROOT_BRANCH_ID, state: "open", head: 1 },
             { branchId: "b-titled", parentBranchId: ROOT_BRANCH_ID, branchPoint: 1, state: "open", head: 2, title: "CI watch" },
-            { branchId: "b-legacy-detail", parentBranchId: ROOT_BRANCH_ID, branchPoint: 3, state: "open", head: 4 },
+            { branchId: "b-purpose", parentBranchId: ROOT_BRANCH_ID, branchPoint: 2, state: "open", head: 3 },
+            { branchId: "b-unknown", parentBranchId: ROOT_BRANCH_ID, branchPoint: 3, state: "open", head: 4 },
           ],
           defaultBranchId: ROOT_BRANCH_ID,
         }
@@ -539,15 +587,6 @@ describe("branch title UI", () => {
         branchGetCalls.push(id)
         if (id === "b-titled") {
           const reply = { branchId: id, parentBranchId: ROOT_BRANCH_ID, branchPoint: 1, state: "open", head: 2, title: "CI watch" }
-          return read ? read(reply) : reply
-        }
-        if (id === "b-legacy-detail") {
-          if (failLegacyOnce) {
-            failLegacyOnce = false
-            throw new Error("initial detail unavailable")
-          }
-          legacyRequested.resolve()
-          const reply = await legacyDetail.promise
           return read ? read(reply) : reply
         }
         throw new Error(`Unexpected branch.get: ${id}`)
@@ -567,10 +606,20 @@ describe("branch title UI", () => {
             },
             {
               id: "job-2",
-              name: "Legacy check",
+              name: "Purpose check",
               enabled: true,
               schedule: { every_minutes: 60 },
-              target: { kind: "session", session_id: "s-1", branch_id: "b-legacy-detail", input_mode: "queue" },
+              target: { kind: "session", session_id: "s-1", branch_id: "b-purpose", input_mode: "queue" },
+              prompt: "check",
+              revision: 1,
+              created_by: "user",
+            },
+            {
+              id: "job-3",
+              name: "Unknown check",
+              enabled: true,
+              schedule: { every_minutes: 60 },
+              target: { kind: "session", session_id: "s-1", branch_id: "b-unknown", input_mode: "queue" },
               prompt: "check",
               revision: 1,
               created_by: "user",
@@ -581,28 +630,54 @@ describe("branch title UI", () => {
         return read ? read(reply) : reply
       }
       if (method === "session.collaboration.pending") {
-        if (params.branchId === "b-legacy-detail" && params.after === undefined) {
-          const reply = {
-            through: 1,
-            next: "page-2",
-            requests: [{
-              eventId: "t-collab-1",
-              startedAt: 1,
-              request: { title: "Subagent work", prompt: "Inspect trace" },
-              delivery: { status: "ok", agent_id: "a:1" },
-            }],
-          }
-          return read ? read(reply) : reply
-        }
-        if (params.branchId === "b-legacy-detail" && params.after === "page-2") {
+        if (params.branchId === "b-titled") {
           const reply = {
             through: 1,
             next: null,
             requests: [{
-              eventId: "t-collab-2",
+              eventId: "t-collab-titled",
+              startedAt: 1,
+              request: { title: "Titled subagent", prompt: "Inspect build" },
+              delivery: { status: "ok", agent_id: "a:titled" },
+            }],
+          }
+          return read ? read(reply) : reply
+        }
+        if (params.branchId === "b-purpose" && params.after === undefined) {
+          const reply = {
+            through: 1,
+            next: "page-2",
+            requests: [{
+              eventId: "t-collab-purpose-1",
               startedAt: 2,
-              request: { title: "Subagent follow-up", prompt: "Inspect logs" },
-              delivery: { status: "ok", agent_id: "a:2" },
+              request: { title: "Purpose subagent", prompt: "Inspect trace" },
+              delivery: { status: "ok", agent_id: "a:p1" },
+            }],
+          }
+          return read ? read(reply) : reply
+        }
+        if (params.branchId === "b-purpose" && params.after === "page-2") {
+          const reply = {
+            through: 1,
+            next: null,
+            requests: [{
+              eventId: "t-collab-purpose-2",
+              startedAt: 3,
+              request: { title: "Purpose follow-up", prompt: "Inspect logs" },
+              delivery: { status: "ok", agent_id: "a:p2" },
+            }],
+          }
+          return read ? read(reply) : reply
+        }
+        if (params.branchId === "b-unknown") {
+          const reply = {
+            through: 1,
+            next: null,
+            requests: [{
+              eventId: "t-collab-unknown",
+              startedAt: 4,
+              request: { title: "Unknown subagent", prompt: "Inspect fallback" },
+              delivery: { status: "ok", agent_id: "a:u1" },
             }],
           }
           return read ? read(reply) : reply
@@ -610,24 +685,20 @@ describe("branch title UI", () => {
         return read ? read({ through: 1, next: null, requests: [] }) : { through: 1, next: null, requests: [] }
       }
       if (method === "session.collaboration.finished") {
-        if (params.branchId === "b-legacy-detail") collabDone.resolve()
+        if (params.branchId === "b-unknown") collabDone.resolve()
         return read ? read({ requests: [] }) : { requests: [] }
       }
       if (method === "session.exec.pending") {
-        const reply = {
-          through: 1,
-          next: null,
-          tasks: params.branchId === "b-legacy-detail" ? [{
-            taskId: "cmd-1",
-            startedAt: 1,
-            title: "Run check",
-            description: "Run check",
-          }] : [],
-        }
+        const tasks = params.branchId === "b-titled"
+          ? [{ taskId: "cmd-titled", startedAt: 1, title: "Titled check", description: "Titled check" }]
+          : params.branchId === "b-purpose"
+            ? [{ taskId: "cmd-purpose", startedAt: 2, title: "Purpose exec", description: "Purpose exec" }]
+            : []
+        const reply = { through: 1, next: null, tasks }
         return read ? read(reply) : reply
       }
       if (method === "session.exec.finished") {
-        if (params.branchId === "b-legacy-detail") execDone.resolve()
+        if (params.branchId === "b-unknown") execDone.resolve()
         return read ? read({ tasks: [] }) : { tasks: [] }
       }
       if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
@@ -638,7 +709,9 @@ describe("branch title UI", () => {
     await waitForState(() => chat.views["s-1"] !== undefined && chat.views["s-1"].status !== "loading")
     expect(chat.views["s-1"]?.error).toBe("")
     expect(chat.views["s-1"]?.status).toBe("ready")
-    expect(chat.views["s-1"]?.lines.find((line) => line.id === "b-legacy-detail")?.purpose).toBe("")
+    expect(chat.views["s-1"]?.lines.find((line) => line.id === "b-purpose")?.purpose).toBe("Known purpose line")
+    expect(chat.views["s-1"]?.lines.find((line) => line.id === "b-unknown")?.purpose).toBe("")
+    expect(branchGetCalls).toEqual([])
 
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
     await render(createElement(SessionPane, {
@@ -657,18 +730,7 @@ describe("branch title UI", () => {
     }))
     await act(async () => {
       await vi.advanceTimersByTimeAsync(100)
-      await Promise.all([scheduleLoaded.promise, collabDone.promise, execDone.promise, legacyRequested.promise])
-    })
-    await act(async () => {
-      legacyDetail.resolve({
-        branchId: "b-legacy-detail",
-        parentBranchId: ROOT_BRANCH_ID,
-        branchPoint: 3,
-        state: "open",
-        head: 4,
-        purpose: "Hydrated delegation line\nmore",
-      })
-      await waitForState(() => chat.views["s-1"]?.lines.find((line) => line.id === "b-legacy-detail")?.purpose === "Hydrated delegation line")
+      await Promise.all([scheduleLoaded.promise, collabDone.promise, execDone.promise])
     })
     await waitForDom(container, () =>
       [...container.querySelectorAll<HTMLButtonElement>(".rw-dock-chip")].some((button) => button.textContent?.includes("Subagents"))
@@ -681,9 +743,10 @@ describe("branch title UI", () => {
     expect(shortcuts.map((button) => [button.title, button.querySelector("span")?.textContent])).toEqual([
       ["Root branch", "Root branch"],
       ["CI watch", "CI watch"],
-      ["Hydrated delegation line", "Hydrated delegation line"],
+      ["Known purpose line", "Known purpose line"],
+      ["Untitled branch", "Untitled branch"],
     ])
-    expect(branchGetCalls.filter((id) => id === "b-legacy-detail")).toHaveLength(2)
+    expect(branchGetCalls).toEqual(["b-titled"])
 
     const remindersTrigger = [...container.querySelectorAll<HTMLButtonElement>(".rw-dock-chip")]
       .find((button) => button.textContent?.includes("Scheduled reminders"))!
@@ -694,7 +757,8 @@ describe("branch title UI", () => {
     const reminderRows = [...document.body.querySelectorAll<HTMLButtonElement>(".rw-delegation-row")]
       .map((button) => button.textContent ?? "")
     expect(reminderRows.some((text) => text.includes("Nightly check") && text.includes("CI watch"))).toBe(true)
-    expect(reminderRows.some((text) => text.includes("Legacy check") && text.includes("Hydrated delegation line"))).toBe(true)
+    expect(reminderRows.some((text) => text.includes("Purpose check") && text.includes("Known purpose line"))).toBe(true)
+    expect(reminderRows.some((text) => text.includes("Unknown check") && text.includes("b-unknown"))).toBe(true)
 
     const subagentsTrigger = [...container.querySelectorAll<HTMLButtonElement>(".rw-dock-chip")]
       .find((button) => button.textContent?.includes("Subagents"))!
@@ -703,12 +767,16 @@ describe("branch title UI", () => {
       subagentsTrigger.click()
     })
     const subagentRows = [...document.body.querySelectorAll<HTMLButtonElement>(".rw-delegation-row")]
-    expect(subagentRows.map((button) => button.textContent ?? "").filter((text) => text.includes("Hydrated delegation line"))).toHaveLength(2)
-    const taskRow = subagentRows.find((button) => button.textContent?.includes("Subagent work"))!
+    const subagentTexts = subagentRows.map((button) => button.textContent ?? "")
+    expect(subagentTexts.some((text) => text.includes("Titled subagent") && text.includes("CI watch"))).toBe(true)
+    expect(subagentTexts.some((text) => text.includes("Purpose subagent") && text.includes("Known purpose line"))).toBe(true)
+    expect(subagentTexts.some((text) => text.includes("Purpose follow-up") && text.includes("Known purpose line"))).toBe(true)
+    expect(subagentTexts.some((text) => text.includes("Unknown subagent") && text.includes("b-unknown"))).toBe(true)
+    const taskRow = subagentRows.find((button) => button.textContent?.includes("Purpose subagent"))!
     await act(async () => {
       taskRow.click()
     })
-    expect(document.body.querySelector(".rw-delegation-list .rw-muted")?.textContent).toContain("Hydrated delegation line")
+    expect(document.body.querySelector(".rw-delegation-list .rw-muted")?.textContent).toContain("Known purpose line")
 
     const backgroundTrigger = [...container.querySelectorAll<HTMLButtonElement>(".rw-dock-chip")]
       .find((button) => button.textContent?.includes("Background Tasks"))!
@@ -716,60 +784,71 @@ describe("branch title UI", () => {
     await act(async () => {
       backgroundTrigger.click()
     })
-    const backgroundRow = [...document.body.querySelectorAll<HTMLButtonElement>(".rw-delegation-row")]
-      .find((button) => button.textContent?.includes("Run check"))!
-    expect(backgroundRow.textContent).toContain("Hydrated delegation line")
+    const backgroundRows = [...document.body.querySelectorAll<HTMLButtonElement>(".rw-delegation-row")]
+    expect(backgroundRows.some((button) => button.textContent?.includes("Titled check") && button.textContent?.includes("CI watch"))).toBe(true)
+    const purposeExecRow = backgroundRows.find((button) => button.textContent?.includes("Purpose exec"))!
+    expect(purposeExecRow.textContent).toContain("Known purpose line")
     await act(async () => {
-      backgroundRow.click()
+      purposeExecRow.click()
     })
-    expect(document.body.querySelector(".rw-delegation-list .rw-muted")?.textContent).toContain("Hydrated delegation line")
+    expect(document.body.querySelector(".rw-delegation-list .rw-muted")?.textContent).toContain("Known purpose line")
+
+    const directInventory = await readDelegationInventory("s-1", () => false)
+    expect(directInventory.tasks.map((task) => [task.id, task.branchId, task.line])).toEqual([
+      ["t-collab-titled", "b-titled", "CI watch"],
+      ["t-collab-purpose-1", "b-purpose", "Known purpose line"],
+      ["t-collab-purpose-2", "b-purpose", "Known purpose line"],
+      ["t-collab-unknown", "b-unknown", "b-unknown"],
+    ])
+    expect(directInventory.errors).toEqual([])
+    expect(branchGetCalls).toEqual(["b-titled"])
 
     let cancelMidRead = false
-    const midReadHeld = deferred<{ branchId: string; parentBranchId: string; branchPoint: number; state: "open"; head: number; purpose: string }>()
+    const midReadHeld = deferred<{ through: number; next: null; requests: unknown[] }>()
     const midReadStarted = deferred()
     vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
       if (method === "session.branches") {
         const reply = {
           branches: [
-            { branchId: "b-err", parentBranchId: ROOT_BRANCH_ID, branchPoint: 1, state: "open", head: 2 },
-            { branchId: "b-cancel", parentBranchId: ROOT_BRANCH_ID, branchPoint: 2, state: "open", head: 3 },
+            { branchId: "b-titled", parentBranchId: ROOT_BRANCH_ID, branchPoint: 1, state: "open", head: 2, title: "CI watch" },
+            { branchId: "b-purpose", parentBranchId: ROOT_BRANCH_ID, branchPoint: 2, state: "open", head: 3 },
+            { branchId: "b-unknown", parentBranchId: ROOT_BRANCH_ID, branchPoint: 3, state: "open", head: 4 },
+            { branchId: "b-cancel", parentBranchId: ROOT_BRANCH_ID, branchPoint: 4, state: "open", head: 5 },
           ],
           defaultBranchId: ROOT_BRANCH_ID,
         }
         return read ? read(reply) : reply
       }
       if (method === "session.collaboration.pending") {
-        if (params.branchId === "b-err") throw new Error("pending failed")
-        const reply = {
-          through: 1,
-          next: null,
-          requests: [{
-            eventId: "t-cancel",
-            startedAt: 1,
-            request: { title: "Cancelled task", prompt: "Stop" },
-            delivery: { status: "ok", agent_id: "a:3" },
-          }],
-        }
-        return read ? read(reply) : reply
-      }
-      if (method === "session.collaboration.finished") return read ? read({ requests: [] }) : { requests: [] }
-      if (method === "session.branch.get") {
-        if (params.branchId === "b-err") {
-          const reply = { branchId: "b-err", parentBranchId: ROOT_BRANCH_ID, branchPoint: 1, state: "open", head: 2, purpose: "Error line" }
-          return read ? read(reply) : reply
+        if (params.branchId === "b-titled" || params.branchId === "b-purpose" || params.branchId === "b-unknown") {
+          throw new Error("pending failed")
         }
         midReadStarted.resolve()
         const reply = await midReadHeld.promise
         return read ? read(reply) : reply
       }
+      if (method === "session.collaboration.finished") return read ? read({ requests: [] }) : { requests: [] }
       throw new Error(`Unexpected call: ${method}`)
     })
     const inventoryPromise = readDelegationInventory("s-1", () => cancelMidRead)
     await midReadStarted.promise
     cancelMidRead = true
-    midReadHeld.resolve({ branchId: "b-cancel", parentBranchId: ROOT_BRANCH_ID, branchPoint: 2, state: "open", head: 3, purpose: "Cancel line" })
+    midReadHeld.resolve({
+      through: 1,
+      next: null,
+      requests: [{
+        eventId: "t-cancel",
+        startedAt: 1,
+        request: { title: "Cancelled task", prompt: "Stop" },
+        delivery: { status: "ok", agent_id: "a:3" },
+      }],
+    })
     const inventory = await inventoryPromise
-    expect(inventory.errors).toEqual(["Error line · pending failed"])
+    expect(inventory.errors).toEqual([
+      "CI watch · pending failed",
+      "Known purpose line · pending failed",
+      "b-unknown · pending failed",
+    ])
     expect(inventory.tasks).toEqual([])
   })
 })

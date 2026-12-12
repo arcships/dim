@@ -54,6 +54,7 @@ type LineNode = {
   parentId: string
   title?: string
   purpose: string
+  rawPurpose: boolean
   at: number
   order: number
   cutMessages?: number
@@ -78,7 +79,15 @@ export class Lines {
     for (const entry of entries) {
       this.detail(entry)
       const previous = prior.get(entry.branchId)
-      if (previous !== undefined) this.name(entry.branchId, previous.title, previous.purpose)
+      const node = this.nodes.get(entry.branchId)
+      if (previous === undefined || node === undefined) continue
+      if (node.title === undefined && previous.title !== undefined) node.title = previous.title
+      if (previous.rawPurpose) {
+        node.purpose = previous.purpose
+        node.rawPurpose = true
+      } else if (node.purpose === "" && previous.purpose !== "") {
+        node.purpose = previous.purpose
+      }
     }
   }
 
@@ -87,44 +96,29 @@ export class Lines {
     this.snapshot = undefined
     const previous = this.nodes.get(entry.branchId)
     const title = nonEmptyTitle(entry.title) ?? previous?.title
+    const rawPurpose = previous?.rawPurpose ?? false
+    const purpose = rawPurpose
+      ? previous!.purpose
+      : entry.purpose === undefined
+        ? previous?.purpose ?? ""
+        : branchPurposeSummary(entry.purpose)
     const previousTerminal = previous?.ended !== undefined && previous.ended.kind !== "ending" ? previous.ended : undefined
-    const ended = entry.end !== undefined
-      ? endedState(entry.end.source, entry.end.ancestor)
-      : entry.state === "ended"
-        ? (previousTerminal ?? { kind: "ended" as const })
-        : previousTerminal ?? (entry.state === "ending" ? { kind: "ending" as const } : previous?.ended)
+    const ended = entry.state === "ending"
+      ? (previousTerminal ?? { kind: "ending" as const })
+      : entry.end !== undefined
+        ? endedState(entry.end.source, entry.end.ancestor)
+        : entry.state === "ended"
+          ? (previousTerminal ?? { kind: "ended" as const })
+          : previous?.ended
     this.nodes.set(entry.branchId, {
       id: entry.branchId, parentId: entry.parentBranchId!, at: entry.branchPoint!,
       ...(title === undefined ? {} : { title }),
-      purpose: entry.purpose === undefined ? previous?.purpose ?? "" : branchPurposeSummary(entry.purpose),
+      purpose,
+      rawPurpose,
       cutMessages: entry.cutMessages ?? previous?.cutMessages,
       order: previous?.order ?? this.nodes.size, failed: entry.state === "creation_failed",
       ended,
     })
-  }
-
-  name(branchId: string, title: string | undefined, purpose: string | undefined): boolean {
-    if (branchId === ROOT_BRANCH_ID) return false
-    const node = this.nodes.get(branchId)
-    if (node === undefined) return false
-    let updated = false
-    const nextTitle = nonEmptyTitle(title)
-    if (node.title === undefined && nextTitle !== undefined) {
-      node.title = nextTitle
-      updated = true
-    }
-    const nextPurpose = purpose === undefined ? "" : branchPurposeSummary(purpose)
-    if (node.purpose === "" && nextPurpose !== "") {
-      node.purpose = nextPurpose
-      updated = true
-    }
-    if (updated) this.snapshot = undefined
-    return updated
-  }
-
-  displayName(branchId: string): string {
-    const node = this.nodes.get(branchId)
-    return node === undefined ? "" : lineDisplayName(node)
   }
 
   /** Folds one event of `branchId` into the tree. Repeated facts are idempotent. */
@@ -132,18 +126,30 @@ export class Lines {
     const content = event.content
     switch (content.kind) {
       case "branch-create": {
-        if (this.nodes.has(content.branchId)) {
-          this.name(content.branchId, content.title, content.prompt)
-          return
-        }
         const title = nonEmptyTitle(content.title)
         const purpose = branchPurposeSummary(content.prompt)
+        const existing = this.nodes.get(content.branchId)
+        if (existing !== undefined) {
+          let updated = false
+          if (existing.title === undefined && title !== undefined) {
+            existing.title = title
+            updated = true
+          }
+          if (!existing.rawPurpose || existing.purpose !== purpose) {
+            existing.purpose = purpose
+            existing.rawPurpose = true
+            updated = true
+          }
+          if (updated) this.snapshot = undefined
+          return
+        }
         this.snapshot = undefined
         this.nodes.set(content.branchId, {
           id: content.branchId,
           parentId: branchId,
           ...(title === undefined ? {} : { title }),
           purpose,
+          rawPurpose: true,
           at: content.at ?? event.sequence,
           order: this.nodes.size,
           failed: false,
@@ -157,6 +163,7 @@ export class Lines {
           id: content.branchId,
           parentId: branchId,
           purpose: "",
+          rawPurpose: false,
           at: event.sequence,
           order: this.nodes.size,
           failed: false,

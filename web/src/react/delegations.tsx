@@ -40,37 +40,28 @@ async function readBranchInventory<T>(sessionId: string, directory: Promise<Retu
     if (cancelled()) break
     const { branchId } = branch
     const params = { sessionId, branchId }
-    const branchTasks: T[] = []
-    let branchError: string | undefined
+    const knownLine = branchId === ROOT_BRANCH_ID ? undefined : chat.views[sessionId]?.lines.find(({ id }) => id === branchId)
+    const line = branchId === ROOT_BRANCH_ID
+      ? undefined
+      : lineDisplayName({ title: branch.title }) || (knownLine ? lineDisplayName(knownLine) : "") || lineDisplayName(branch) || branchId
     try {
       const first = await connection.client.call(`${method}.pending`, params, pending)
       if (cancelled()) break
       const window = { ...params, through: first.through }
-      branchTasks.push(...first.tasks)
+      inventory.tasks.push(...first.tasks.map((task) => ({ ...task, branchId, line })))
       let after = first.next
       while (after != null && !cancelled()) {
         const page = await connection.client.call(`${method}.pending`, { ...window, after }, pending)
-        branchTasks.push(...page.tasks)
+        inventory.tasks.push(...page.tasks.map((task) => ({ ...task, branchId, line })))
         after = page.next
       }
       if (cancelled()) break
       const settled = await connection.client.call(`${method}.finished`, window, finished)
-      branchTasks.push(...settled)
+      inventory.tasks.push(...settled.map((task) => ({ ...task, branchId, line })))
     } catch (cause) {
-      branchError = cause instanceof Error ? cause.message : String(cause)
+      const message = cause instanceof Error ? cause.message : String(cause)
+      inventory.errors.push(line === undefined ? message : `${line} · ${message}`)
     }
-    const knownLine = branchId === ROOT_BRANCH_ID ? undefined : chat.views[sessionId]?.lines.find(({ id }) => id === branchId)
-    let resolved = branchId === ROOT_BRANCH_ID
-      ? undefined
-      : lineDisplayName(branch) || (knownLine ? lineDisplayName(knownLine) : "")
-    if (branchId !== ROOT_BRANCH_ID && !resolved && (branchTasks.length > 0 || branchError !== undefined)
-      && branch.state !== "creation_failed" && !cancelled()) {
-      resolved = await chat.readBranchName(sessionId, branchId)
-      if (cancelled()) break
-    }
-    const line = branchId === ROOT_BRANCH_ID ? undefined : resolved || branchId
-    inventory.tasks.push(...branchTasks.map((task) => ({ ...task, branchId, line })))
-    if (branchError !== undefined) inventory.errors.push(line === undefined ? branchError : `${line} · ${branchError}`)
   }
   return inventory
 }
