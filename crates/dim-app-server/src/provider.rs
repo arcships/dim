@@ -3812,6 +3812,18 @@ impl PrepareContext for CatalogContext {
 }
 
 struct ProductResolver(Arc<ProviderService>);
+
+pub(crate) fn store_execution_id(
+    submission: &str,
+    session: &str,
+    target: &ModelId,
+    identity: &crate::managed_provider::StoreExecutionIdentity,
+) -> String {
+    let binding = serde_json::to_vec(&(submission, session, target, identity))
+        .expect("Store execution binding is serializable");
+    format!("{submission}.{:x}", Sha256::digest(binding))
+}
+
 impl ResolveModelConnection for ProductResolver {
     fn resolve(
         &self,
@@ -4008,6 +4020,44 @@ fn plugin_connection(
     }
 }
 impl RecoverModelConnection for PluginRecovery {
+    fn authorize_attempt<'a>(
+        &'a self,
+        request: &'a ModelRequest,
+        cancel: CancellationToken,
+    ) -> Option<HostFuture<'a, ()>> {
+        let metadata = request.metadata.as_ref()?;
+        let binding = metadata.execution_authorization.as_ref()?;
+        Some(Box::pin(async move {
+            let denied = || {
+                HostError::classified(
+                    HostErrorKind::InvalidRequest,
+                    "Store execution authorization no longer matches the account or model",
+                )
+            };
+            let (submission, _) = binding.split_once('.').ok_or_else(denied)?;
+            let session = metadata.session_id.as_deref().ok_or_else(denied)?;
+            let account = &self.lease.account;
+            let view = account.account.as_ref().ok_or_else(denied)?;
+            let identity = crate::managed_provider::StoreExecutionIdentity {
+                owner: format!("{}/{}", account.credential_epoch, account.generation),
+                issuer: view.issuer.clone(),
+                subject: view.subject.clone(),
+            };
+            let target = ModelId {
+                provider_id: request.provider_id.clone(),
+                model_id: request.model_id.clone(),
+            };
+            if *binding != store_execution_id(submission, session, &target, &identity) {
+                return Err(denied());
+            }
+            self.owner
+                .oauth
+                .authorize_store_execution(&self.lease, &target, &identity, &cancel)
+                .await
+                .map_err(|_| denied())
+        }))
+    }
+
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection {
         if self.preset == Some(crate::managed_provider::chatgpt::ID)
             && matches!(phase, CredentialRecoveryPhase::Recovered)

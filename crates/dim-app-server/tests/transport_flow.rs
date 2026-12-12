@@ -1702,12 +1702,16 @@ impl ToolDriver for ConfirmTool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
     let calls = Arc::new(AtomicUsize::new(0));
+    let directory = tempfile::tempdir().unwrap();
     let server = launch(
         Arc::new(ConfirmTool {
             calls: calls.clone(),
             seen: Arc::new(Mutex::new(vec![])),
         }),
-        ServerConfig::default(),
+        ServerConfig {
+            database_path: Some(directory.path().join("approvals.db")),
+            ..ServerConfig::default()
+        },
     )
     .await;
     let mut a = Client::new(&server, false).await;
@@ -1729,6 +1733,31 @@ async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
     drop(a);
     let mut b = Client::new(&server, true).await;
     let mut c = Client::new(&server, false).await;
+    let mut phone = Client::new_version(&server, false, 4).await;
+    assert!(
+        phone
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!("session.attach.mobile.approvals"))
+    );
+    let attached = phone
+        .rpc("session.attach", json!({"sessionId":sid,"mobile":true}))
+        .await;
+    assert_ok(&attached);
+    assert_eq!(attached["result"]["mobileApprovalReplay"], true);
+    let replayed = phone.notice("approval.request").await;
+    assert!(
+        phone
+            .notices
+            .iter()
+            .all(|frame| frame["method"] != "session.mobile.approvals_ready"),
+        "approval replay completed before the pending request was delivered"
+    );
+    let ready = phone.notice("session.mobile.approvals_ready").await;
+    assert_eq!(ready["params"]["sessionId"], sid);
+    assert_eq!(replayed["params"]["requestId"], request);
+    assert_eq!(replayed["params"]["branchId"], "main");
     assert_ok(&b.rpc("session.attach", json!({"sessionId":sid})).await);
     assert_eq!(
         b.notice("approval.request").await["params"]["requestId"],
@@ -1741,12 +1770,27 @@ async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
         .await;
     let duplicate_id = b.response(wait).await;
     assert_eq!(duplicate_id["error"]["code"], -32602);
-    assert_ok(
-        &b.rpc(
+    let (phone_answer, pc_answer) = tokio::join!(
+        phone.rpc(
+            "approval.respond",
+            json!({"sessionId":sid,"branchId":"main","requestId":request,"decision":"allow"}),
+        ),
+        b.rpc(
             "approval.respond",
             json!({"sessionId":sid,"requestId":request,"decision":"allow"}),
-        )
-        .await,
+        ),
+    );
+    let replies = [&phone_answer, &pc_answer];
+    assert_eq!(
+        replies.iter().filter(|r| r.get("result").is_some()).count(),
+        1
+    );
+    assert_eq!(
+        replies
+            .iter()
+            .filter(|r| r["error"]["data"]["appError"] == "invalid_params")
+            .count(),
+        1,
     );
     let duplicate = c
         .rpc(
@@ -1755,6 +1799,9 @@ async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
         )
         .await;
     assert_eq!(duplicate["error"]["data"]["appError"], "invalid_params");
+    let resolved = phone.notice("approval.resolved").await;
+    assert_eq!(resolved["params"]["requestId"], request);
+    assert_eq!(resolved["params"]["decision"], "allow");
     assert_ok(&b.response(wait).await);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_ok(
@@ -1765,15 +1812,22 @@ async fn approvals_survive_disconnect_compete_and_cancel_before_execution() {
         .await,
     );
     let request = b.notice("approval.request").await["params"]["requestId"].clone();
+    assert_eq!(
+        phone.notice("approval.request").await["params"]["requestId"],
+        request
+    );
     let wait = b.send("session.idle", json!({"sessionId":sid})).await;
     assert_ok(&c.rpc("session.stop", json!({"sessionId":sid})).await);
     let cancelled = b.notice("approval.cancelled").await;
     assert_eq!(cancelled["params"]["requestId"], request);
+    let cancelled_phone = phone.notice("approval.cancelled").await;
+    assert_eq!(cancelled_phone["params"]["requestId"], request);
+    assert_eq!(cancelled_phone["params"]["branchId"], "main");
     assert_ok(&b.response(wait).await);
-    let late = c
+    let late = phone
         .rpc(
             "approval.respond",
-            json!({"sessionId":sid,"requestId":request,"decision":"allow"}),
+            json!({"sessionId":sid,"branchId":"main","requestId":request,"decision":"allow"}),
         )
         .await;
     assert!(late.get("error").is_some());

@@ -354,24 +354,25 @@ struct Forward {
     session_id: String,
     generation: u64,
     display: bool,
+    mobile: bool,
     ended: AtomicBool,
     watched: Arc<Mutex<HashSet<String>>>,
     signals: mpsc::UnboundedSender<Signal>,
     delivery: Arc<Delivery>,
-    state: Mutex<ForwardState>,
+    state: tokio::sync::Mutex<ForwardState>,
 }
 impl Forward {
     async fn on_event(&self, event: Arc<SessionBroadcast>) -> Result<Option<()>, Error> {
-        let mut state = self.state.lock().expect("forward state");
+        let mut state = self.state.lock().await;
         match &mut *state {
             ForwardState::Buffering(buffered) => buffered.push(event),
-            ForwardState::Live => self.deliver(&event.record),
+            ForwardState::Live => self.deliver(&event.record).await,
         }
         Ok(None)
     }
 
-    fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
-        let mut state = self.state.lock().expect("forward state");
+    async fn release(&self, pending: Vec<Notification>, pending_ids: &HashSet<String>) {
+        let mut state = self.state.lock().await;
         if let Some(connection) = self.connection.upgrade() {
             for notice in pending {
                 connection.notify(&self.session_id, self.generation, notice);
@@ -387,12 +388,12 @@ impl Forward {
                 {
                     continue;
                 }
-                self.deliver(&event.record);
+                self.deliver(&event.record).await;
             }
         }
     }
 
-    fn deliver(&self, record: &SessionBroadcastEvent) {
+    async fn deliver(&self, record: &SessionBroadcastEvent) {
         match record {
             SessionBroadcastEvent::Closed => {
                 self.ended.store(true, Ordering::Relaxed);
@@ -425,11 +426,63 @@ impl Forward {
                     if version >= 2 && !self.watched.lock().expect("watched").contains(branch_id) {
                         let _ = self.signals.send(Signal::Branch(branch_id.clone()));
                     }
-                    let identities =
-                        (version >= 3 && connection.mcp_identity() && names_identity(&event.kind))
-                            .then(|| mcp_identity::live(&self.session, branch_id))
-                            .flatten();
-                    let approval_tool = (version >= 3 && connection.offers(APPROVAL_TOOL_FEATURE))
+                    if self.mobile
+                        && let Some(question) = crate::mobile_projection::MobileQuestionNotice::new(
+                            &self.session_id,
+                            branch_id,
+                            event,
+                        )
+                    {
+                        connection.notify(
+                            &self.session_id,
+                            self.generation,
+                            Notification::MobileQuestion(question),
+                        );
+                        return;
+                    }
+                    let mobile_history = self.mobile
+                        && !matches!(
+                            &event.kind,
+                            EventKind::ApprovalRequest(_)
+                                | EventKind::ApprovalCancelled(_)
+                                | EventKind::ApprovalRespond(_)
+                        );
+                    let notice = if mobile_history {
+                        crate::mobile_projection::MobileEvent::project(event, |query| async {
+                            let line = connection
+                                .hub
+                                .with_rpc(|rpc| rpc.index.line(&self.session_id, branch_id))?
+                                .map_err(RpcError::from)?;
+                            line.query(query).await.map_err(RpcError::from)
+                        })
+                        .await
+                        .unwrap_or_else(|_| {
+                            Some(crate::mobile_projection::MobileEvent::incomplete(event))
+                        })
+                        .map(|event| {
+                            let steer = matches!(
+                                &event.fact,
+                                crate::mobile_projection::MobileFact::SteerInserted { .. }
+                            );
+                            let notice = crate::mobile_projection::MobileNotice {
+                                session_id: self.session_id.clone(),
+                                branch_id: branch_id.clone(),
+                                event,
+                            };
+                            if steer {
+                                Notification::MobileSteer(notice)
+                            } else {
+                                Notification::MobileEvent(notice)
+                            }
+                        })
+                    } else {
+                        let identities = (version >= 3
+                            && connection.mcp_identity()
+                            && names_identity(&event.kind))
+                        .then(|| mcp_identity::live(&self.session, branch_id))
+                        .flatten();
+                        let approval_tool = (version >= 3
+                            && connection.offers(APPROVAL_TOOL_FEATURE))
                         .then(|| match &event.kind {
                             EventKind::ApprovalRequest(data) => self
                                 .session
@@ -444,19 +497,21 @@ impl Forward {
                             _ => None,
                         })
                         .flatten();
-                    if let Some(notice) = project(
-                        version,
-                        self.display,
-                        &self.session_id,
-                        branch_id,
-                        event.clone(),
-                        Projection {
-                            identities,
-                            mcp_identity: connection.mcp_identity(),
-                            web_search: connection.web_search_input(),
-                            approval_tool,
-                        },
-                    ) {
+                        project(
+                            version,
+                            self.display,
+                            &self.session_id,
+                            branch_id,
+                            event.clone(),
+                            Projection {
+                                identities,
+                                mcp_identity: connection.mcp_identity(),
+                                web_search: connection.web_search_input(),
+                                approval_tool,
+                            },
+                        )
+                    };
+                    if let Some(notice) = notice {
                         connection.notify(&self.session_id, self.generation, notice);
                     }
                 }
@@ -820,11 +875,12 @@ impl Connection {
             session_id: session_id.clone(),
             generation,
             display: params.display,
+            mobile: params.mobile,
             ended: AtomicBool::new(false),
             watched: watched.clone(),
             signals,
             delivery: delivery.clone(),
-            state: Mutex::new(ForwardState::Buffering(Vec::new())),
+            state: tokio::sync::Mutex::new(ForwardState::Buffering(Vec::new())),
         });
         #[cfg(feature = "testing")]
         if self.hub.take_attach_failure_before_registration() {
@@ -989,6 +1045,7 @@ impl Connection {
                 ..record_info
             };
             let reply = AttachResult {
+                mobile_approval_replay: params.mobile,
                 session: record,
                 default_branch: record_default,
                 turn_id,
@@ -1016,7 +1073,16 @@ impl Connection {
         };
         drop(admitted);
         drop(scoped_admission);
-        forward.release(pending_notices, &pending_ids);
+        forward.release(pending_notices, &pending_ids).await;
+        if params.mobile {
+            self.notify(
+                &session_id,
+                generation,
+                Notification::MobileApprovalsReady {
+                    session_id: session_id.clone(),
+                },
+            );
+        }
         if let Some(previous) = previous {
             previous.retire().await;
         }
