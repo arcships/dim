@@ -343,7 +343,10 @@ mod tests {
             Appearance::Dark,
             Some("#1e1e1e"),
         );
-        assert_ne!(near_black.palette.scroll_track, charcoal.palette.scroll_track);
+        assert_ne!(
+            near_black.palette.scroll_track,
+            charcoal.palette.scroll_track
+        );
 
         for (id, appearance, expected_bg) in [
             ("system", Appearance::Light, "#f5f5f5"),
@@ -376,15 +379,29 @@ mod tests {
         env.insert("COLORTERM".into(), "truecolor".into());
         let (id, light) = Theme::detect(&env, true, Some("#ffffff"));
         assert_eq!(id, "system");
-        assert!(matches!(ansi::spec(&light.palette.scroll_track), Some(ansi::Spec::Rgb(..))));
+        assert!(matches!(
+            ansi::spec(&light.palette.scroll_track),
+            Some(ansi::Spec::Rgb(..))
+        ));
         let (id, dark) = Theme::detect(&env, true, Some("#1e1e1e"));
         assert_eq!(id, "dim-dark");
-        assert!(matches!(ansi::spec(&dark.palette.scroll_thumb), Some(ansi::Spec::Rgb(..))));
+        assert!(matches!(
+            ansi::spec(&dark.palette.scroll_thumb),
+            Some(ansi::Spec::Rgb(..))
+        ));
 
         for mode in [ColorMode::Ansi256, ColorMode::Ansi16] {
             for (appearance, bg, ids) in [
-                (Appearance::Light, Some("#ffffff"), ["system", "dim-light", "monokai-light"]),
-                (Appearance::Dark, Some("#1e1e1e"), ["system", "dim-dark", "monokai-dark"]),
+                (
+                    Appearance::Light,
+                    Some("#ffffff"),
+                    ["system", "dim-light", "monokai-light"],
+                ),
+                (
+                    Appearance::Dark,
+                    Some("#1e1e1e"),
+                    ["system", "dim-dark", "monokai-dark"],
+                ),
             ] {
                 let raw = palette::terminal_palette(mode, appearance);
                 assert_eq!(raw.scroll_track, "dim");

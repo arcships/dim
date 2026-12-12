@@ -4275,9 +4275,7 @@ mod tests {
                         ColorMode::TrueColor => {
                             assert!(
                                 edge.iter().all(|cell| {
-                                    cell.fg
-                                        .as_deref()
-                                        .is_some_and(|fg| fg.starts_with("38;2;"))
+                                    cell.fg.as_deref().is_some_and(|fg| fg.starts_with("38;2;"))
                                 }),
                                 "{id} {appearance:?}: expected RGB foreground"
                             );
@@ -4307,9 +4305,24 @@ mod tests {
         }
         let last_col = SIZE.0 as usize - 1;
         for (mode, appearance, id, bg) in [
-            (ColorMode::TrueColor, Appearance::Light, "system", Some("#ffffff")),
-            (ColorMode::TrueColor, Appearance::Dark, "dim-dark", Some("#1e1e1e")),
-            (ColorMode::Ansi256, Appearance::Light, "system", Some("#ffffff")),
+            (
+                ColorMode::TrueColor,
+                Appearance::Light,
+                "system",
+                Some("#ffffff"),
+            ),
+            (
+                ColorMode::TrueColor,
+                Appearance::Dark,
+                "dim-dark",
+                Some("#1e1e1e"),
+            ),
+            (
+                ColorMode::Ansi256,
+                Appearance::Light,
+                "system",
+                Some("#ffffff"),
+            ),
             (ColorMode::Ansi16, Appearance::Dark, "system", None),
         ] {
             let theme = crate::ui::theme::Theme::named(id, mode, appearance, bg);
