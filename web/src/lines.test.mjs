@@ -107,3 +107,67 @@ test("directory does not invent a cut count from a partial transcript", () => {
   lines.detail({ branchId: "child", parentBranchId: "main", branchPoint: 1000, state: "open", head: 200, cutMessages: 40 })
   assert.equal(lines.views()[1].cut.messages, 40)
 })
+
+test("lines keep titles from directory, detail and creation events, and fall back to first line of purpose", async () => {
+  const { lineDisplayName } = await import("./lines.ts")
+  const lines = new Lines()
+  lines.directory([
+    { branchId: "b-dir", parentBranchId: "main", branchPoint: 2, state: "open", head: 4, title: "CI watch" },
+    { branchId: "b-legacy", parentBranchId: "main", branchPoint: 3, state: "open", head: 5 },
+  ])
+  lines.apply("main", event(3, {
+    kind: "branch-create",
+    branchId: "b-legacy",
+    at: 3,
+    prompt: "inspect cold start\nsecond line",
+    title: "Cold start",
+    source: { kind: "user", operationId: "op-legacy" },
+  }))
+  lines.apply("main", event(6, {
+    kind: "branch-create",
+    branchId: "b-titled",
+    at: 5,
+    prompt: "check parser logs\nmore details",
+    title: "Parser logs",
+    source: { kind: "user", operationId: "op-titled" },
+  }))
+  lines.apply("main", event(7, {
+    kind: "branch-create",
+    branchId: "b-untitled",
+    at: 6,
+    prompt: "review docs\nsecond line",
+    source: { kind: "user", operationId: "op-untitled" },
+  }))
+  lines.detail({ branchId: "b-titled", parentBranchId: "main", branchPoint: 5, state: "open", head: 8, purpose: "check parser logs\nmore details" })
+
+  const byId = Object.fromEntries(lines.views().map((line) => [line.id, line]))
+  assert.equal(byId["b-dir"].title, "CI watch")
+  assert.equal(lineDisplayName(byId["b-dir"]), "CI watch")
+  assert.equal(byId["b-legacy"].title, "Cold start")
+  assert.equal(byId["b-legacy"].purpose, "inspect cold start")
+  assert.equal(lineDisplayName(byId["b-legacy"]), "Cold start")
+  assert.equal(byId["b-titled"].title, "Parser logs")
+  assert.equal(byId["b-titled"].purpose, "check parser logs")
+  assert.equal(lineDisplayName(byId["b-titled"]), "Parser logs")
+  assert.equal(byId["b-untitled"].title, undefined)
+  assert.equal(byId["b-untitled"].purpose, "review docs")
+  assert.equal(lineDisplayName(byId["b-untitled"]), "review docs")
+  assert.equal(lineDisplayName({ title: "   ", purpose: "first line\nsecond line" }), "first line")
+})
+
+test("branch title validation enforces non-empty single-line titles up to 120 Unicode scalar values", async () => {
+  const { BRANCH_TITLE_LIMIT, branchTitleProblem, isValidBranchTitle } = await import("./lines.ts")
+  assert.equal(BRANCH_TITLE_LIMIT, 120)
+  assert.equal(branchTitleProblem(""), "empty")
+  assert.equal(branchTitleProblem("   \t  "), "empty")
+  assert.equal(branchTitleProblem("Check tests"), undefined)
+  assert.equal(isValidBranchTitle("a".repeat(120)), true)
+  assert.equal(isValidBranchTitle("🎉".repeat(120)), true)
+  assert.equal(branchTitleProblem("a".repeat(121)), "too-long")
+  assert.equal(branchTitleProblem("🎉".repeat(121)), "too-long")
+  assert.equal(isValidBranchTitle("a".repeat(121)), false)
+  for (const sep of ["\n", "\r", "\u0085", "\u2028", "\u2029"]) {
+    assert.equal(branchTitleProblem(`first${sep}second`), "line-break")
+    assert.equal(isValidBranchTitle(`first${sep}second`), false)
+  }
+})

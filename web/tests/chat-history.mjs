@@ -2499,3 +2499,46 @@ test("stopping from the web leaves the reason to the server", async t => {
   await chat.stop("session", "worker")
   assert.deepEqual(stopped, { sessionId: "session", branchId: "worker" })
 })
+
+test("createLine sends title only when advertised, omits blank titles, and rejects invalid titles", async t => {
+  const calls = []
+  let titleFeature = true
+  const chat = session(t, () => page([], 0), {
+    "session.branch_create": params => {
+      calls.push(params)
+      return { branch: { branchId: `b-${calls.length}`, parentBranchId: params.parentBranchId, branchPoint: params.at, title: params.title } }
+    },
+  })
+  const baseSupports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = name =>
+    name === "session.branch_create.title" ? titleFeature : baseSupports(name)
+
+  await chat.createLine("session", "main", 4, "check cold start\nmore", "  CI watch  ")
+  assert.deepEqual(calls[0], {
+    sessionId: "session",
+    parentBranchId: "main",
+    at: 4,
+    prompt: "check cold start\nmore",
+    title: "CI watch",
+  })
+
+  await chat.createLine("session", "main", 4, "check cold start", "   ")
+  assert.equal("title" in calls[1], false)
+  assert.deepEqual(calls[1], {
+    sessionId: "session",
+    parentBranchId: "main",
+    at: 4,
+    prompt: "check cold start",
+  })
+
+  await chat.createLine("session", "main", 4, "check cold start")
+  assert.equal("title" in calls[2], false)
+
+  await assert.rejects(() => chat.createLine("session", "main", 4, "check cold start", "a".repeat(121)))
+  await assert.rejects(() => chat.createLine("session", "main", 4, "check cold start", "first\nsecond"))
+  assert.equal(calls.length, 3)
+
+  titleFeature = false
+  await chat.createLine("session", "main", 4, "check cold start", "CI watch")
+  assert.equal("title" in calls[3], false)
+})

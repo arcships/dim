@@ -5,6 +5,7 @@ import { lazy, Suspense, type ReactNode, type Ref, useCallback, useEffect, useId
 import { copyText } from "../clipboard"
 import { resolveToolDisplay } from "../features/chat/tool-display"
 import type { TranslationKey } from "../i18n/en"
+import { lineDisplayName } from "../lines"
 import type { TimelineRow } from "../projection"
 import { failureDetails, retryAnnouncement, retrySeconds, retryStatus } from "../failures"
 import type { AccountUsage } from "../rpc/management"
@@ -960,7 +961,7 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, planUsage, r
     </>
     case "stopped": return <p className="rw-notice">Stopped</p>
     case "line": {
-      const name = row.purpose || translate("lines.untitledBranch")
+      const name = lineDisplayName(row) || translate("lines.untitledBranch")
       const openLine = row.failed ? undefined : actions?.openLine
       return <><p className="rw-notice">{row.failed ? "Line failed" : "Line opened"} · {openLine
         ? <button className="rw-line-link" type="button" onClick={() => openLine(row.branchId)}>{name}</button>

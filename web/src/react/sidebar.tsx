@@ -3,7 +3,7 @@ import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, GitFork, Plus, Se
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react"
 import { sortKey } from "../components/sidebar-sort"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
-import type { LineView } from "../lines"
+import { lineDisplayName, type LineView } from "../lines"
 import type { ConnectionPhase } from "../rpc/client"
 import type { Workspace } from "../stores/sessions"
 import { useUiStore } from "../stores/ui"
@@ -22,13 +22,13 @@ export type BranchDirectory = { lines: readonly LineView[]; defaultBranchId: str
 type DirectoryBranches = {
   branchDirectories: ReadonlyMap<string, BranchDirectory>
   branchErrors: ReadonlyMap<string, string>
-  branchPurposes: ReadonlyMap<string, ReadonlyMap<string, string>>
+  branchNames: ReadonlyMap<string, ReadonlyMap<string, string>>
   forkedSessions: ReadonlySet<string>
   collapsedSessions: ReadonlySet<string>
   toggleSession: (id: string) => void
   loadBranches: (id: string) => void
   loadForkMarker: (id: string) => void
-  loadBranchPurpose: (sessionId: string, branchId: string) => void
+  loadBranchName: (sessionId: string, branchId: string) => void
   openBranch: (sessionId: string, branchId: string) => void
   archiveBranch: (sessionId: string, branchId: string, title: string) => void
   activeBranch: string | undefined
@@ -69,14 +69,10 @@ export function SessionDirectory({ workspaces, active, phase, loaded, error, que
     const rows = [...workspace.sessions].sort(bySort).flatMap((session) => {
       const matchParent = matches(session)
       const directory = branchProps.branchDirectories.get(session.sessionId)
-      const purposes = branchProps.branchPurposes.get(session.sessionId)
-      const lines = directory?.lines.filter((line) => line.id !== ROOT_BRANCH_ID || directory.defaultBranchId !== ROOT_BRANCH_ID)
-        .map((line) => {
-          const purpose = purposes?.get(line.id)
-          return !line.purpose && purpose ? { ...line, purpose } : line
-        }) ?? []
+      const names = branchProps.branchNames.get(session.sessionId)
+      const lines = directory?.lines.filter((line) => line.id !== ROOT_BRANCH_ID || directory.defaultBranchId !== ROOT_BRANCH_ID) ?? []
       const visibleIds = new Set(lines.filter((line) => (!runningOnly || line.state.kind === "working")
-        && (matchParent || includes(line.purpose || line.id))).map((line) => line.id))
+        && (matchParent || includes(lineDisplayName(line) || names?.get(line.id) || line.id))).map((line) => line.id))
       for (const line of [...lines].reverse()) {
         if (line.parentId !== null && visibleIds.has(line.id)) visibleIds.add(line.parentId)
       }
@@ -147,7 +143,7 @@ export function SessionDirectory({ workspaces, active, phase, loaded, error, que
 const initialRows = 5
 const additionalRows = 20
 
-function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface, collapsedSessions, toggleSession, loadBranches, loadForkMarker, loadBranchPurpose, activeBranch, openBranch, archiveBranch, forkedSessions, branchErrors, select, newSession, archiveSession }: DirectoryBranches & {
+function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface, collapsedSessions, toggleSession, loadBranches, loadForkMarker, loadBranchName, activeBranch, openBranch, archiveBranch, forkedSessions, branchErrors, branchNames, select, newSession, archiveSession }: DirectoryBranches & {
   workspace: Workspace
   rows: DirectoryRow[]
   active: string | undefined
@@ -169,26 +165,30 @@ function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface,
     ? visible.map(({ session: { sessionId }, directory, branches }) => {
       const missingBranches = directory === undefined && !branchErrors.has(sessionId) ? "b" : ""
       const checkFork = directory !== undefined ? "f" : ""
-      const missingPurposes = filtered || !collapsedSessions.has(sessionId)
-        ? branches.filter(({ id, purpose, state }) => id !== ROOT_BRANCH_ID && !purpose && state.kind !== "creation-failed").map(({ id }) => id).join(",")
+      const fetched = branchNames.get(sessionId)
+      const missingNames = filtered || !collapsedSessions.has(sessionId)
+        ? branches.filter((line) => line.id !== ROOT_BRANCH_ID && !lineDisplayName(line) && !fetched?.has(line.id) && line.state.kind !== "creation-failed").map(({ id }) => id).join(",")
         : ""
-      return `${sessionId}:${missingBranches}${checkFork}:${missingPurposes}`
+      return `${sessionId}:${missingBranches}${checkFork}:${missingNames}`
     }).join("|")
     : ""
   const latestVisible = useRef(visible)
   latestVisible.current = visible
+  const latestBranchNames = useRef(branchNames)
+  latestBranchNames.current = branchNames
   useEffect(() => {
     if (!fetchSignature) return
     for (const { session: { sessionId }, directory, branches } of latestVisible.current) {
       if (directory === undefined && !branchErrors.has(sessionId)) loadBranches(sessionId)
       if (directory !== undefined) loadForkMarker(sessionId)
       if (filtered || !collapsedSessions.has(sessionId)) {
-        for (const { id, purpose, state } of branches) {
-          if (id !== ROOT_BRANCH_ID && !purpose && state.kind !== "creation-failed") loadBranchPurpose(sessionId, id)
+        const fetched = latestBranchNames.current.get(sessionId)
+        for (const line of branches) {
+          if (line.id !== ROOT_BRANCH_ID && !lineDisplayName(line) && !fetched?.has(line.id) && line.state.kind !== "creation-failed") loadBranchName(sessionId, line.id)
         }
       }
     }
-  }, [fetchSignature, branchErrors, loadBranches, loadForkMarker, filtered, collapsedSessions, loadBranchPurpose])
+  }, [fetchSignature, branchErrors, loadBranches, loadForkMarker, filtered, collapsedSessions, loadBranchName])
   return <section className="rw-directory-group" aria-label={workspace.name}>
     <div className="rw-group-heading">
       <button className="rw-group-toggle" type="button" aria-expanded={open} aria-controls={listId} aria-disabled={filtered || undefined} title={workspace.cwd}
@@ -243,7 +243,7 @@ function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface,
             {(hasChildren || discoveryError) && <ul className="rw-member-list" id={`${listId}-children-${sessionId}`} hidden={!childrenOpen}>
               {directory && branches.map((line) => {
                 const isRoot = line.id === ROOT_BRANCH_ID
-                const name = isRoot ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")
+                const name = isRoot ? translate("lines.rootBranch") : lineDisplayName(line) || branchNames.get(sessionId)?.get(line.id) || translate("lines.untitledBranch")
                 const running = line.state.kind === "working"
                 return <li key={line.id} className="rw-branch-row" style={{ marginInlineStart: `${Math.max(0, Math.min(line.depth - 1, 3)) * .65}rem` }}>
                   <button type="button" className="rw-directory-session rw-directory-member" aria-label={name} aria-description={running ? "Running" : undefined}

@@ -1,6 +1,7 @@
 import { Button, Modal, Popover } from "@heroui/react"
 import { ArrowLeft, Bot, CalendarClock, ChevronDown, ChevronRight, Terminal } from "lucide-react"
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { lineDisplayName } from "../lines"
 import { ROOT_BRANCH_ID, type Delegation } from "../rpc/protocol"
 import { readBranches, readFinishedBackgroundTasks, readFinishedDelegations, readPendingBackgroundTasks, readPendingDelegations, type BackgroundTask } from "../rpc/read"
 import { readScheduledJobs, type ScheduledJob } from "../rpc/scheduler"
@@ -35,10 +36,11 @@ async function readBranchInventory<T>(sessionId: string, directory: Promise<Retu
   pending: (value: unknown) => { through: number; next: unknown; tasks: T[] }, finished: (value: unknown) => T[]): Promise<Inventory<T>> {
   const { branches } = await directory
   const inventory: Inventory<T> = { tasks: [], errors: [] }
-  for (const { branchId, purpose } of branches) {
+  for (const branch of branches) {
     if (cancelled()) break
+    const { branchId } = branch
     const params = { sessionId, branchId }
-    const line = branchId === ROOT_BRANCH_ID ? undefined : purpose || branchId
+    const line = branchId === ROOT_BRANCH_ID ? undefined : lineDisplayName(branch) || branchId
     try {
       const first = await connection.client.call(`${method}.pending`, params, pending)
       if (cancelled()) break
@@ -288,7 +290,8 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
       {liveCommands.length > 0 && render("background", taskList(liveCommands, "background"), liveCommands.length)}
       {reminders && jobs.length > 0 && render("reminders", <ul>{jobs.map((job) => {
         const branchId = job.target.kind === "session" ? job.target.branch_id : undefined
-        const line = branchId && branchId !== ROOT_BRANCH_ID ? session?.lines.find(({ id }) => id === branchId)?.purpose || branchId : undefined
+        const targetLine = branchId && branchId !== ROOT_BRANCH_ID ? session?.lines.find(({ id }) => id === branchId) : undefined
+        const line = branchId && branchId !== ROOT_BRANCH_ID ? (targetLine && lineDisplayName(targetLine)) || branchId : undefined
         return <li key={job.id}><button className="rw-delegation-row" type="button" onClick={() => {
           setPanel(undefined); openSettings(`/settings/scheduled/${encodeURIComponent(job.id)}`)
         }}>

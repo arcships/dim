@@ -330,6 +330,12 @@ button:disabled { cursor: default; }
 .rw-conversation-action .modal__body { display: grid; gap: .875rem; }
 .rw-conversation-action .modal__footer { margin-block-start: 1rem; }
 .rw-conversation-action .rw-new-composer > textarea { color: var(--rw-ink); }
+.rw-branch-title { display: grid; gap: .35rem; font-size: .875rem; }
+.rw-branch-title > input {
+  width: 100%; min-width: 0; padding: .55rem .75rem;
+  border: 1px solid var(--rw-line); border-radius: .55rem;
+  background: var(--rw-panel); color: var(--rw-ink);
+}
 .rw-markdown { min-width: 0; line-height: 1.65; overflow-wrap: anywhere; text-align: start; }
 .rw-markdown > :not(:first-child) { margin-block-start: .75em; }
 .rw-markdown :where(blockquote, details, li) > :not(:first-child) { margin-block-start: .45em; }
@@ -792,7 +798,7 @@ button.rw-citation-source:hover { text-decoration: underline; }
   .rw-app[data-sidebar-collapsed="true"] .rw-show-sidebar { display: none; }
   .rw-workspace-header { padding-inline: .65rem; }
   .rw-workspace-header > .rw-new-session { display: grid; }
-  .rw-message-field, .rw-new-composer textarea, .rw-workspace-picker input { font-size: max(16px, 1rem); }
+  .rw-message-field, .rw-new-composer textarea, .rw-branch-title input, .rw-workspace-picker input { font-size: max(16px, 1rem); }
   .rw-conversation-slot .rw-composer:not(:focus-within, :has([aria-expanded="true"], .rw-citation-source)) {
     .rw-prompt-editor { height: calc(1lh + .9rem); min-height: 0; overflow: clip; }
     .rw-resting-draft { position: absolute; inset: 0; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; }

@@ -12,9 +12,32 @@ export type LineState =
   | { kind: "ended-with"; ancestor: string }
   | { kind: "creation-failed" }
 
+export const BRANCH_TITLE_LIMIT = 120
+const BRANCH_TITLE_LINE_BREAK = /[\r\n\u0085\u2028\u2029]/
+
+export type BranchTitleProblem = "empty" | "line-break" | "too-long"
+
+export function branchTitleProblem(title: string): BranchTitleProblem | undefined {
+  if (title.trim() === "") return "empty"
+  if (BRANCH_TITLE_LINE_BREAK.test(title)) return "line-break"
+  if ([...title].length > BRANCH_TITLE_LIMIT) return "too-long"
+  return undefined
+}
+
+export function isValidBranchTitle(title: string): boolean {
+  return branchTitleProblem(title) === undefined
+}
+
+export function lineDisplayName(line: { title?: string; purpose?: string }): string {
+  const title = nonEmptyTitle(line.title)
+  if (title !== undefined) return title
+  return line.purpose ? firstLine(line.purpose) : ""
+}
+
 export type LineView = {
   id: string
   parentId: string | null
+  title?: string
   /** The first line of the purpose the line opened with. */
   purpose: string
   state: LineState
@@ -26,6 +49,7 @@ export type LineView = {
 type LineNode = {
   id: string
   parentId: string
+  title?: string
   purpose: string
   at: number
   order: number
@@ -54,8 +78,10 @@ export class Lines {
     if (entry.branchId === ROOT_BRANCH_ID) return
     this.snapshot = undefined
     const previous = this.nodes.get(entry.branchId)
+    const title = nonEmptyTitle(entry.title) ?? previous?.title
     this.nodes.set(entry.branchId, {
       id: entry.branchId, parentId: entry.parentBranchId!, at: entry.branchPoint!,
+      ...(title === undefined ? {} : { title }),
       purpose: entry.purpose === undefined ? previous?.purpose ?? "" : firstLine(entry.purpose),
       cutMessages: entry.cutMessages ?? previous?.cutMessages,
       order: previous?.order ?? this.nodes.size, failed: entry.state === "creation_failed",
@@ -68,12 +94,28 @@ export class Lines {
     const content = event.content
     switch (content.kind) {
       case "branch-create": {
-        if (this.nodes.has(content.branchId)) return
+        const title = nonEmptyTitle(content.title)
+        const purpose = firstLine(content.prompt)
+        const existing = this.nodes.get(content.branchId)
+        if (existing !== undefined) {
+          let updated = false
+          if (existing.title === undefined && title !== undefined) {
+            existing.title = title
+            updated = true
+          }
+          if (existing.purpose === "" && purpose !== "") {
+            existing.purpose = purpose
+            updated = true
+          }
+          if (updated) this.snapshot = undefined
+          return
+        }
         this.snapshot = undefined
         this.nodes.set(content.branchId, {
           id: content.branchId,
           parentId: branchId,
-          purpose: firstLine(content.prompt),
+          ...(title === undefined ? {} : { title }),
+          purpose,
           at: content.at ?? event.sequence,
           order: this.nodes.size,
           failed: false,
@@ -150,6 +192,7 @@ export class Lines {
         out.push({
           id: node.id,
           parentId: node.parentId,
+          ...(node.title === undefined ? {} : { title: node.title }),
           purpose: node.purpose,
           state: this.stateOf(node),
           cut: { sequence: node.at, messages: node.cutMessages },
@@ -165,6 +208,7 @@ export class Lines {
       out.push({
         id: node.id,
         parentId: node.parentId,
+        ...(node.title === undefined ? {} : { title: node.title }),
         purpose: node.purpose,
         state: this.stateOf(node),
         cut: { sequence: node.at, messages: node.cutMessages },
@@ -183,6 +227,11 @@ export class Lines {
   }
 
 }
+function nonEmptyTitle(title: string | undefined): string | undefined {
+  const trimmed = title?.trim()
+  return trimmed ? trimmed : undefined
+}
+
 function firstLine(text: string): string {
   return text.split("\n")[0]?.trim() ?? ""
 }

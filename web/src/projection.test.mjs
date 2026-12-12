@@ -607,3 +607,30 @@ test("thinking deltas reconstruct Unicode scalar continuations and reset on snap
   projection.progress({ sessionId: "s", branchId: "main", requestId: "r1", thinkingPartId: "p2", text: "answer", textOffset: 0, thinking: "新块", thinkingOffset: 0 })
   assert.equal(projection.rows.find((row) => row.kind === "thinking")?.text, "新块")
 })
+
+test("a branch-create event keeps its title on the line row and omits it when untitled", () => {
+  const projection = new Projection()
+  projection.apply(event(2, {
+    kind: "branch-create",
+    branchId: "b-titled",
+    at: 1,
+    prompt: "check cold start\nmore",
+    title: "CI watch",
+    source: { kind: "user", operationId: "op-1" },
+  }))
+  projection.apply(event(3, {
+    kind: "branch-create",
+    branchId: "b-untitled",
+    at: 2,
+    prompt: "review docs\nmore",
+    source: { kind: "user", operationId: "op-2" },
+  }))
+
+  const [titled, untitled] = projection.rows
+  assert.equal(titled.kind, "line")
+  assert.equal(titled.title, "CI watch")
+  assert.equal(titled.purpose, "check cold start")
+  assert.equal(untitled.kind, "line")
+  assert.equal(untitled.title, undefined)
+  assert.equal(untitled.purpose, "review docs")
+})

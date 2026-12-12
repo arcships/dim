@@ -7,7 +7,7 @@ import homeIcon from "../components/home-icon.png"
 import { useNewSessionModel } from "../features/chat/new-session-model"
 import { linkMentions, type FileMention } from "../mentions"
 import { readSkills } from "../rpc/general-settings"
-import { ROOT_BRANCH_ID } from "../rpc/protocol"
+import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID } from "../rpc/protocol"
 import { SKILL_TOKEN_PREFIX } from "../skill-token"
 import type { SessionView } from "../stores/chat"
 import { useModels } from "../stores/models"
@@ -33,7 +33,7 @@ import { PluginSettings } from "./plugin-settings"
 import { ProviderSettings } from "./provider-settings"
 import { archive, chat, connection, errorMessage, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
 import { SessionDirectory, titleFor, type BranchDirectory } from "./sidebar"
-import { Lines } from "../lines"
+import { BRANCH_TITLE_LIMIT, branchTitleProblem, lineDisplayName, Lines } from "../lines"
 import { readBranchDetail, readBranches, readDisplayHistory } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
@@ -49,6 +49,7 @@ const readDirectorySettled = () => sessions.loaded || sessions.error !== ""
 const readSidebarCollapsed = () => ui.sidebarCollapsed
 const readExtensionSelection = () => ui.detailOpen ? ui.extension : undefined
 const readDetailWidth = () => ui.detailWidth
+const readBranchTitleSupport = () => connection.supports(BRANCH_CREATE_TITLE_FEATURE)
 const SIDEBAR_READ_CONCURRENCY = 4
 
 const settingsPages = [
@@ -151,11 +152,11 @@ export function WorkspaceApp() {
   const [collapsedSessions, setCollapsedSessions] = useState<ReadonlySet<string>>(() => new Set())
   const [discoveredBranches, setDiscoveredBranches] = useState<ReadonlyMap<string, BranchDirectory>>(() => new Map())
   const [branchErrors, setBranchErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
-  const [branchPurposes, setBranchPurposes] = useState<ReadonlyMap<string, ReadonlyMap<string, string>>>(() => new Map())
+  const [branchNames, setBranchNames] = useState<ReadonlyMap<string, ReadonlyMap<string, string>>>(() => new Map())
   const [forkedSessions, setForkedSessions] = useState<ReadonlySet<string>>(() => new Set())
   const checkedForkMarkers = useRef(new Set<string>())
   const loadingBranches = useRef(new Set<string>())
-  const loadingBranchPurposes = useRef(new Set<string>())
+  const loadingBranchNames = useRef(new Set<string>())
   const sidebarReads = useRef({ active: 0, waiting: [] as (() => void)[] })
   const attachedBranches = useStoreValue(readAttachedBranches)
   const branchDirectories = new Map([...discoveredBranches, ...attachedBranches])
@@ -233,7 +234,7 @@ export function WorkspaceApp() {
     checkedForkMarkers.current.clear()
     setDiscoveredBranches((previous) => previous.size ? new Map() : previous)
     setBranchErrors((previous) => previous.size ? new Map() : previous)
-    setBranchPurposes((previous) => previous.size ? new Map() : previous)
+    setBranchNames((previous) => previous.size ? new Map() : previous)
   }, [phase])
 
   useEffect(() => {
@@ -290,8 +291,8 @@ export function WorkspaceApp() {
 
   const attachedBranchesRef = useRef(attachedBranches)
   attachedBranchesRef.current = attachedBranches
-  const branchPurposesRef = useRef(branchPurposes)
-  branchPurposesRef.current = branchPurposes
+  const branchNamesRef = useRef(branchNames)
+  branchNamesRef.current = branchNames
 
   const discoverBranches = useCallback(async (id: string) => {
     if (loadingBranches.current.has(id) || attachedBranchesRef.current.has(id)) return
@@ -314,17 +315,17 @@ export function WorkspaceApp() {
     }
   }, [readSidebar])
 
-  const loadBranchPurpose = useCallback(async (sessionId: string, branchId: string) => {
-    if (!connection.supports("session.branch.get") || branchPurposesRef.current.get(sessionId)?.has(branchId)) return
+  const loadBranchName = useCallback(async (sessionId: string, branchId: string) => {
+    if (!connection.supports("session.branch.get") || branchNamesRef.current.get(sessionId)?.has(branchId)) return
     const key = JSON.stringify([sessionId, branchId])
-    if (loadingBranchPurposes.current.has(key)) return
-    loadingBranchPurposes.current.add(key)
+    if (loadingBranchNames.current.has(key)) return
+    loadingBranchNames.current.add(key)
     try {
-      const purpose = await readSidebar(() => connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail))
-        .then((detail) => detail.purpose ?? "", () => "")
-      setBranchPurposes((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, purpose)))
+      const name = await readSidebar(() => connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail))
+        .then((detail) => lineDisplayName(detail), () => "")
+      setBranchNames((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, name)))
     } finally {
-      loadingBranchPurposes.current.delete(key)
+      loadingBranchNames.current.delete(key)
     }
   }, [readSidebar])
 
@@ -431,7 +432,7 @@ export function WorkspaceApp() {
   const newSessionButton = <button type="button" className="rw-sidebar-icon rw-new-session"
     aria-label={newSessionLabel} title={newSessionLabel} onClick={() => newSession()}><SquarePen size={15} aria-hidden="true" /></button>
   const directoryProps = {
-    workspaces, collapsedSessions, branchDirectories, branchErrors, branchPurposes, loadBranchPurpose, forkedSessions, loadForkMarker, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
+    workspaces, collapsedSessions, branchDirectories, branchErrors, branchNames, loadBranchName, forkedSessions, loadForkMarker, active, activeBranch, phase, loaded: directorySettled, error: directoryError || archiveError,
     query, setQuery, runningOnly, setRunningOnly, select, newSession, archiveSession, openArchive: () => openSettings("archived"),
     openSettings: () => openSettings("index"),
     settingsLabel: text("Settings", "设置"),
@@ -596,7 +597,7 @@ function ConversationLoading() {
   </p>
 }
 
-function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
+export function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDirectoryError, connected, openSession, openMember, openBranch, newSession, scheduled, openSettings }: {
   id: string
   active: boolean
   branch?: string
@@ -640,7 +641,7 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const parentBranch = centerLine?.parentId
   const centerName = center === ROOT_BRANCH_ID
     ? view && view.defaultBranchId !== ROOT_BRANCH_ID ? translate("lines.rootBranch") : undefined
-    : centerLine?.purpose || center
+    : (centerLine && lineDisplayName(centerLine)) || center
   const parentBranchLabel = text("Go to parent branch", "跳转到父分支")
   const conversations = new Set([ROOT_BRANCH_ID, ...visited])
   if (centerExists) conversations.add(center)
@@ -682,15 +683,18 @@ function SessionPane({ id, active, branch, readOnly, memberParentId, sessionDire
   const details = <>
     {hasBranches && <section className="rw-details-section" aria-labelledby={branchHeading}>
       <h2 id={branchHeading}>{text("Branches", "分支")}</h2>
-      <ul>{visibleLines.map((line) => <li key={line.id}>
-        <button type="button" className="rw-branch-shortcut" aria-current={line.id === center ? "page" : undefined}
-          title={line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")}
-          disabled={line.state.kind === "creation-failed"} onClick={() => { setSheet(false); openBranch(line.id) }}>
-          <GitBranch size={15} aria-hidden="true" />
-          <span>{line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : line.purpose || translate("lines.untitledBranch")}</span>
-          {line.id === center ? <Check size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
-        </button>
-      </li>)}</ul>
+      <ul>{visibleLines.map((line) => {
+        const name = line.id === ROOT_BRANCH_ID ? translate("lines.rootBranch") : lineDisplayName(line) || translate("lines.untitledBranch")
+        return <li key={line.id}>
+          <button type="button" className="rw-branch-shortcut" aria-current={line.id === center ? "page" : undefined}
+            title={name}
+            disabled={line.state.kind === "creation-failed"} onClick={() => { setSheet(false); openBranch(line.id) }}>
+            <GitBranch size={15} aria-hidden="true" />
+            <span>{name}</span>
+            {line.id === center ? <Check size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+          </button>
+        </li>
+      })}</ul>
     </section>}
     {(hasChanges || hasExtensions) && <div className="rw-overview-links">
       {hasChanges && active && <WorkspaceChangesShortcut sessionId={id} connected={connected} />}
@@ -818,9 +822,9 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   const canReport = active && connected && session.status === "ready" &&
     ["session.report.prepare", "session.report.plan", "session.report.generate", "session.report.cancel"].every((method) => session.methods.includes(method))
 
-  async function perform(selected: ConversationAction, prompt: string, form: HTMLFormElement) {
+  async function perform(selected: ConversationAction, prompt: string, title: string | undefined, form: HTMLFormElement) {
     if (selected.kind === "branch") {
-      const child = await chat.createLine(session.sessionId, branchId, selected.cut, prompt)
+      const child = await chat.createLine(session.sessionId, branchId, selected.cut, prompt, title)
       if (form.isConnected) openLine(child)
     } else {
       const forked = await chat.fork(session.sessionId, selected.cut)
@@ -869,24 +873,36 @@ function BranchConversation({ session, branchId, active, sessionReadOnly, connec
   </>
 }
 
-function ConversationActionDialog({ action, close, run }: {
+export function ConversationActionDialog({ action, close, run }: {
   action: ConversationAction
   close: () => void
-  run: (action: ConversationAction, prompt: string, form: HTMLFormElement) => Promise<void>
+  run: (action: ConversationAction, prompt: string, title: string | undefined, form: HTMLFormElement) => Promise<void>
 }) {
+  const supportsTitle = useStoreValue(readBranchTitleSupport)
+  const [titleDraft, setTitleDraft] = useState("")
   const [draft, setDraft] = useState(action.kind === "branch" ? action.text : "")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
+  const titleInputId = useId()
+  const titleErrorId = useId()
   const branch = action.kind === "branch"
+  const showTitle = branch && supportsTitle
   const prompt = draft.trim()
+  const title = showTitle ? titleDraft.trim() : ""
+  const titleProblem = title === "" ? undefined : branchTitleProblem(title)
+  const titleError = titleProblem === "line-break"
+    ? translate("lines.titleSingleLine")
+    : titleProblem === "too-long"
+      ? translate("lines.titleTooLong", { max: BRANCH_TITLE_LIMIT })
+      : ""
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (busy || (branch && !prompt)) return
+    if (busy || (branch && (!prompt || titleProblem !== undefined))) return
     setBusy(true)
     setError("")
     try {
-      await run(action, prompt, event.currentTarget)
+      await run(action, prompt, title || undefined, event.currentTarget)
       if (action.kind === "fork") action.onApply?.()
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy(false) }
@@ -901,6 +917,15 @@ function ConversationActionDialog({ action, close, run }: {
             <Modal.Body>
               {branch ? <>
                 <p>{translate("chat.branchDescription")}</p>
+                {showTitle && <div className="rw-branch-title">
+                  <label htmlFor={titleInputId}>{translate("lines.titleLabel")}</label>
+                  <input id={titleInputId} type="text" placeholder={translate("lines.titlePlaceholder")}
+                    value={titleDraft} readOnly={busy}
+                    aria-invalid={titleError !== "" || undefined}
+                    aria-describedby={titleError ? titleErrorId : undefined}
+                    onChange={(event) => setTitleDraft(event.target.value)} />
+                  {titleError && <p id={titleErrorId} className="rw-error" role="alert">{titleError}</p>}
+                </div>}
                 <div className="rw-composer rw-new-composer">
                   <OpeningPrompt value={draft} onChange={setDraft} readOnly={busy} autoFocus />
                 </div>
@@ -912,7 +937,7 @@ function ConversationActionDialog({ action, close, run }: {
             </Modal.Body>
             <Modal.Footer>
               <Button variant="tertiary" isDisabled={busy} onPress={close}>Cancel</Button>
-              <Button type="submit" isPending={busy} isDisabled={branch && !prompt}>{branch ? "Create branch" : "Fork"}</Button>
+              <Button type="submit" isPending={busy} isDisabled={branch && (!prompt || titleProblem !== undefined)}>{branch ? "Create branch" : "Fork"}</Button>
             </Modal.Footer>
           </form>
         </Modal.Dialog>

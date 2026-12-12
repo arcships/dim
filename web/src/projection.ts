@@ -30,7 +30,7 @@ export type TimelineRow =
   | { kind: "assistant"; key: string; text: string; streaming: boolean; at?: number; turnEnd?: number; sourceId?: string }
   | { kind: "thinking"; key: string; text: string; streaming: boolean; elapsedMs?: number }
   | { kind: "tool"; key: string; callId: string; name: string; input: Record<string, unknown>; pending: boolean; result?: ToolResult; mcp?: McpToolIdentity }
-  | { kind: "line"; key: string; branchId: string; purpose: string; before?: string; failed?: boolean; failure?: TimelineFailure & { message: string } }
+  | { kind: "line"; key: string; branchId: string; title?: string; purpose: string; before?: string; failed?: boolean; failure?: TimelineFailure & { message: string } }
   | { kind: "line-ended"; key: string; issuer: "itself" | "operation" | "ancestor"; ancestor?: string }
   | { kind: "source-message"; key: string; from: string; steer: boolean; final: boolean; body: string }
   | { kind: "source-idle"; key: string; branch: string; status: string }
@@ -307,10 +307,12 @@ export class Projection {
         const at = content.at ?? event.sequence
         const message = this.rows.find((row) => row.kind === "user" && row.cut === at)
         const before = message?.kind === "user" ? clipFirstLine(message.text) : undefined
+        const title = content.title?.trim() || undefined
         this.lines.set(content.branchId, this.push({
           kind: "line",
           key: `line-${event.sequence}`,
           branchId: content.branchId,
+          ...(title === undefined ? {} : { title }),
           purpose: firstLine(content.prompt),
           ...(before === undefined ? {} : { before }),
         }))
