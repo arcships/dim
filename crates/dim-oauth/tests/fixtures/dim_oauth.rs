@@ -47,7 +47,8 @@ pub struct Service {
     pub title_wait: AtomicBool,
     pub title_release: tokio::sync::Notify,
     pub store_wait: AtomicBool,
-    pub store_deny_on_call: AtomicUsize,
+    pub store_denied: AtomicBool,
+    pub store_unavailable: AtomicBool,
     pub store_started: tokio::sync::Notify,
     pub store_release: tokio::sync::Notify,
 }
@@ -152,12 +153,15 @@ pub async fn start() -> Fixture {
                         s.store_started.notify_one();
                         s.store_release.notified().await;
                     }
-                    let allowed = s.calls("GET Store eligibility") != s.store_deny_on_call.load(Ordering::SeqCst);
+                    if s.store_unavailable.load(Ordering::SeqCst) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    let allowed = !s.store_denied.load(Ordering::SeqCst);
                     Json(json!({"success": true, "data": {
-                        "eligible": allowed, "reason": null, "issuer": issuer,
+                        "eligible": allowed, "reason": (!allowed).then_some("not eligible"), "issuer": issuer,
                         "subject": "fixture-subject", "client_policy": "ios_store_v1",
                         "allowed_models": if allowed { vec!["fixture-model"] } else { vec![] }
-                    }}))
+                    }})).into_response()
                 }
             }),
         )

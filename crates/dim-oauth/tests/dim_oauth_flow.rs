@@ -399,6 +399,7 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
         .rpc("session.model.update", select("fixture-model"))
         .await
         .unwrap();
+    let checks = fixture.service.calls("GET Store eligibility");
     let accepted_id = uuid::Uuid::new_v4().to_string();
     let next = submit(&accepted_id, "guarded input on the original branch");
     let original = mobile
@@ -437,35 +438,50 @@ async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery()
     native.rpc("session.idle", branch.clone()).await.unwrap();
     assert!(requests.try_recv().is_err());
 
-    fixture.service.store_deny_on_call.store(
-        fixture.service.calls("GET Store eligibility") + 2,
-        Ordering::SeqCst,
-    );
-    let late_id = uuid::Uuid::new_v4().to_string();
-    let late = reconnected
-        .rpc(
-            "session.submit.store",
-            submit(&late_id, "guarded input denied at execution"),
-        )
+    assert_eq!(fixture.service.calls("GET Store eligibility"), checks + 1);
+    for (switch, expected) in [
+        (
+            &fixture.service.store_denied,
+            "execution_authorization_denied",
+        ),
+        (
+            &fixture.service.store_unavailable,
+            "execution_authorization_unavailable",
+        ),
+    ] {
+        switch.store(true, Ordering::SeqCst);
+        let checks = fixture.service.calls("GET Store eligibility");
+        let late_id = uuid::Uuid::new_v4().to_string();
+        let params = submit(&late_id, "guarded input denied at execution");
+        let late = reconnected
+            .rpc("session.submit.store", params.clone())
+            .await
+            .unwrap();
+        let mut resumed = client_for(&server).await;
+        let receipt = tokio::time::timeout(HANG, async {
+            loop {
+                let receipt = resumed
+                    .rpc("session.input_lookup", target(&late_id))
+                    .await
+                    .unwrap();
+                assert!(receipt.get("executionAuthorized").is_none());
+                if receipt.get("executionRejection").is_some() {
+                    break receipt;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
         .unwrap();
-    let receipt = tokio::time::timeout(HANG, async {
-        loop {
-            let receipt = reconnected
-                .rpc("session.input_lookup", target(&late_id))
-                .await
-                .unwrap();
-            if receipt.get("executionRejection").is_some() {
-                break receipt;
-            }
-            assert!(receipt.get("executionAuthorized").is_none());
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    assert_eq!(receipt["event"]["id"], late["event"]["id"]);
-    assert!(requests.try_recv().is_err());
+        assert_eq!(receipt["event"]["id"], late["event"]["id"]);
+        assert_eq!(receipt["executionRejection"], expected);
+        switch.store(false, Ordering::SeqCst);
+        let repeated = resumed.rpc("session.submit.store", params).await.unwrap();
+        assert_eq!(repeated["event"]["id"], late["event"]["id"]);
+        native.rpc("session.idle", branch.clone()).await.unwrap();
+        assert_eq!(fixture.service.calls("GET Store eligibility"), checks + 1);
+        assert!(requests.try_recv().is_err());
+    }
 
     native
         .rpc(
