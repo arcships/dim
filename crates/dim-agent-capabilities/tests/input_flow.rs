@@ -850,7 +850,7 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
         prompt_guide::PromptGuidePlugin,
         timeline_tree::{TimelineTreePlugin, TreeTimelinePlugin},
     };
-    use dim_agent_types::InputWithdrawData;
+    use dim_agent_types::{InputExecution, InputWithdrawData, PromptReference};
     use rutis::host::{DynPlugin, Effect, TypeKey};
 
     struct QuietLoop(rutis::host::InstanceId);
@@ -912,10 +912,30 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
         .input(input("test:withdraw-start", "hold the queue"), "main")
         .await
         .unwrap();
-    let delayed = session
-        .input(input("test:withdraw-delayed", "delayed"), "main")
-        .await
-        .unwrap();
+    let guarded = InputMessageData {
+        execution: Some(InputExecution {
+            configuration: PromptReference {
+                timeline: "main".into(),
+                revision: "queued-model".into(),
+            },
+            authorization_id: "queued-authorization".into(),
+        }),
+        ..input("test:withdraw-delayed", "delayed")
+    };
+    let delayed = session.input(guarded.clone(), "main").await.unwrap();
+    let before = timeline.sequence();
+    assert!(matches!(
+        queue
+            .withdraw(InputWithdrawData {
+                input_id: delayed.id.clone(),
+                reason: None,
+                steer: Some(InputMessageData::text("delayed", Some(InputMode::Steer))),
+            })
+            .await,
+        Err(AgentError::InputBlocked(_))
+    ));
+    assert_eq!(timeline.sequence(), before, "no withdrawal to replay");
+    assert_eq!(session.input(guarded, "main").await.unwrap().id, delayed.id);
     assert!(
         queue
             .pending(PendingRequest {

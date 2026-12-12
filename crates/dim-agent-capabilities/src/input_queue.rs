@@ -707,6 +707,23 @@ impl InputQueue {
             steer
                 .validate()
                 .map_err(|reason| AgentError::InvalidInput(reason.into()))?;
+            self.wait_dispatched(self.timeline.sequence()).await?;
+            if self.state.lock().unwrap().entries.iter().any(|entry| {
+                entry.id == request.input_id
+                    && matches!(
+                        entry.kind,
+                        EntryKind::Input {
+                            execution: Some(_),
+                            released: false,
+                            ..
+                        }
+                    )
+            }) {
+                return Err(AgentError::InputBlocked(
+                    "Steering would replace an execution-authorized input and invalidate its receipt."
+                        .into(),
+                ));
+            }
             warnings = self
                 .run_submit_checks(
                     SubmitEntry::Steer,
