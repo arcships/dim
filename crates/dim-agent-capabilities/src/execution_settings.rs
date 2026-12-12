@@ -8,11 +8,13 @@ pub const SOURCE: &str = "execution";
 
 pub mod prompt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Switches {
     pub sandbox: bool,
     pub network: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize, thiserror::Error)]
@@ -48,7 +50,7 @@ impl ExecutionSettings {
         struct Fixed(Switches);
         impl ExecutionSettingsRead for Fixed {
             fn read(&self, _: CancellationToken) -> HostFuture<'_, Switches> {
-                let switches = self.0;
+                let switches = self.0.clone();
                 Box::pin(async move { Ok(switches) })
             }
         }

@@ -136,3 +136,84 @@ async fn a_helper_without_a_backend_reports_no_confinement_and_keeps_every_limit
     );
     let _ = std::fs::remove_dir_all(&write);
 }
+
+#[tokio::test]
+async fn agent_exec_filters_sentinel_and_keeps_windows_essentials() {
+    let dir = std::env::temp_dir().join(format!("dim-win-env-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
+        code: "test",
+        reason: String::new(),
+    })
+    .unwrap();
+    for key in ["SystemRoot", "ComSpec", "PATHEXT", "USERPROFILE", "TEMP"] {
+        if !facts.env.iter().any(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            facts
+                .env
+                .push((key.into(), format!("C:\\synthetic\\{key}").into()));
+        }
+    }
+    facts
+        .env
+        .push(("DIM_SENTINEL_TOKEN".into(), "synthetic-win-1".into()));
+    facts
+        .env
+        .push(("DIM_OPTIN_VAR".into(), "synthetic-win-optin".into()));
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
+        sandbox: false,
+        network: false,
+        env: vec!["DIM_OPTIN_VAR".into()],
+    })));
+    let platform = testing::platform_with(facts);
+    let comspec =
+        std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into());
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: "win-env".into(),
+                command: String::new(),
+                program: Some(comspec),
+                args: vec!["/d".into(), "/s".into(), "/c".into(), "set".into()],
+                cwd: dir.to_string_lossy().into_owned(),
+                workspace: dir.to_string_lossy().into_owned(),
+                roots: Vec::new(),
+                output_dir: dir.to_string_lossy().into_owned(),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            WaitRequest {
+                task_id: "win-env".into(),
+                timeout_ms: None,
+            },
+            cancelled(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    let output = reply.text.unwrap_or_default();
+    assert!(!output.contains("DIM_SENTINEL_TOKEN"), "{output}");
+    assert!(!output.contains("synthetic-win-1"), "{output}");
+    assert!(
+        output.contains("DIM_OPTIN_VAR=synthetic-win-optin"),
+        "{output}"
+    );
+    assert!(output.contains("TERM=dumb"), "{output}");
+    assert!(output.to_ascii_uppercase().contains("COMSPEC="), "{output}");
+    platform
+        .settle(TaskRequest {
+            task_id: "win-env".into(),
+        })
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -34,7 +34,7 @@ pub fn register_parts(ctx: &Ctx, parts: &Arc<PartRegistry>) -> Result<(), Error>
     })
 }
 
-fn body(settings: Switches) -> String {
+fn body(settings: &Switches) -> String {
     if settings.sandbox {
         format!(
             "Execution sandbox: on; network: {}. New processes only; a running shell keeps its original boundary.",
@@ -45,7 +45,7 @@ fn body(settings: Switches) -> String {
     }
 }
 
-fn snapshot(settings: Switches) -> String {
+fn snapshot(settings: &Switches) -> String {
     format!(
         "<dim-state source=\"{SNAPSHOT_SOURCE}\">{}</dim-state>",
         body(settings)
@@ -63,7 +63,7 @@ fn input(text: String) -> InputMessageData {
     }
 }
 
-fn settings_view(settings: Switches) -> Value {
+fn settings_view(settings: &Switches) -> Value {
     json!({
         "settings": [
             {
@@ -78,6 +78,13 @@ fn settings_view(settings: Switches) -> Value {
                 "description": "Allow network access for new processes. Only meaningful when the sandbox is on.",
                 "type": "boolean",
                 "value": settings.network,
+                "writable": false
+            },
+            {
+                "name": "execution.env",
+                "description": "Host environment variable names explicitly passed through to agent commands and shells.",
+                "type": "array",
+                "value": settings.env,
                 "writable": false
             }
         ]
@@ -105,12 +112,12 @@ impl SettingsHandler {
             Err(error) => return ToolResult::error(format!("execution settings: {error}")),
         };
         match arguments.op.as_str() {
-            "list" => ToolResult::text(settings_view(settings).to_string()),
+            "list" => ToolResult::text(settings_view(&settings).to_string()),
             "get" => {
                 let Some(name) = arguments.name else {
                     return ToolResult::error("settings get requires name");
                 };
-                let view = settings_view(settings);
+                let view = settings_view(&settings);
                 let Some(setting) = view["settings"]
                     .as_array()
                     .and_then(|settings| settings.iter().find(|item| item["name"] == name))
@@ -271,7 +278,7 @@ impl DynPlugin for SettingsSnapshotBranch {
                             tokio::time::timeout(bound, host.read(cancelled_on(&lifecycle))).await;
                         match read {
                             Ok(Ok(settings)) => {
-                                let current = snapshot(settings);
+                                let current = snapshot(&settings);
                                 if lifecycle.is_cancelled() {
                                     return Ok(());
                                 }
@@ -322,7 +329,7 @@ impl DynPlugin for SettingsSnapshotBranch {
                         };
                         match read {
                             Ok(settings) => {
-                                let current = snapshot(settings);
+                                let current = snapshot(&settings);
                                 if last.as_deref() == Some(current.as_str()) {
                                     pending = false;
                                 } else if lifecycle.is_cancelled()
@@ -387,6 +394,7 @@ mod tests {
             host: Arc::new(ExecutionSettings::fixed(Switches {
                 sandbox: true,
                 network: false,
+                env: Vec::new(),
             })),
         }
     }

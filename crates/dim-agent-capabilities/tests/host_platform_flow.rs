@@ -574,6 +574,7 @@ fn switch_off() -> Switches {
     Switches {
         sandbox: false,
         network: false,
+        env: Vec::new(),
     }
 }
 
@@ -1009,6 +1010,7 @@ async fn the_isolation_switch_does_not_change_a_confined_helper() {
     let platform = confined_platform(Switches {
         sandbox: true,
         network: true,
+        env: Vec::new(),
     });
     #[cfg(not(target_os = "macos"))]
     if !matches!(platform.sandbox_backend(), SandboxBackend::Available) {
@@ -2974,6 +2976,7 @@ async fn confine_none_starts_without_the_sandbox() {
     facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
         sandbox: true,
         network: false,
+        env: Vec::new(),
     })));
     let platform = testing::platform_with(facts);
     let task_id = "unconfined".to_owned();
@@ -4257,4 +4260,347 @@ fn health_channel_reads_pid_and_fifo_eof_above_fd_setsize() {
     wrote_pid.send(()).unwrap();
     read_eof(&mut high_reader, &fifo).unwrap();
     writer.join().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_exec_filters_host_environment_unless_opted_in_with_sandbox_off() {
+    let dir = std::env::temp_dir().join(unique("dim-agent-env-exec"));
+    let cli_bin = dir.join("cli-bin");
+    let plugin_bin = dir.join("plugin-bin");
+    let toolchain_root = dir.join("toolchain");
+    let toolchain_bin = toolchain_root.join("bin");
+    std::fs::create_dir_all(&cli_bin).unwrap();
+    std::fs::create_dir_all(&plugin_bin).unwrap();
+    std::fs::create_dir_all(&toolchain_bin).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let cli_bin = dir.join("cli-bin");
+    let plugin_bin = dir.join("plugin-bin");
+    let toolchain_root = dir.join("toolchain");
+    let toolchain_bin = toolchain_root.join("bin");
+
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+        executable_path: "/bin/sh".into(),
+        edition: ShellEdition::Sh,
+        source: ShellSource::Login,
+        output_encoding: OutputEncoding::Utf8,
+    }))
+    .unwrap();
+    facts.home = dir.clone();
+    facts.env = vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), dir.as_os_str().to_os_string()),
+        ("LANG".into(), "C.UTF-8".into()),
+        ("CARGO_HOME".into(), "/tmp/synthetic-cargo-home".into()),
+        ("HTTP_PROXY".into(), "http://127.0.0.1:7890".into()),
+        (
+            "HTTPS_PROXY".into(),
+            "http://synthetic-user:synthetic-pass@127.0.0.1:7890".into(),
+        ),
+        ("DIM_SENTINEL_TOKEN".into(), "synthetic-value-1".into()),
+        ("AWS_SECRET_ACCESS_KEY".into(), "synthetic-aws".into()),
+        ("DIM_OPTIN_VAR".into(), "synthetic-optin-1".into()),
+        ("FORCE_COLOR".into(), "1".into()),
+        ("TERM".into(), "xterm-256color".into()),
+        (
+            "DIMCODE_CLI_BIN".into(),
+            cli_bin.join("dim").into_os_string(),
+        ),
+        (
+            "DIMCODE_PLUGIN_BIN_DIRS".into(),
+            plugin_bin.clone().into_os_string(),
+        ),
+    ];
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
+        sandbox: false,
+        network: false,
+        env: vec!["DIM_OPTIN_VAR".into()],
+    })));
+    facts.toolchain = Some(ToolchainSourceHost::fixed(vec![InstalledToolchain {
+        bin: toolchain_bin.clone(),
+        root: toolchain_root.clone(),
+    }]));
+    let platform = testing::platform_with(facts);
+
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: "agent-env-exec".into(),
+                command: "env".into(),
+                cwd: path_string(&dir),
+                workspace: path_string(&dir),
+                roots: Vec::new(),
+                output_dir: path_string(&dir),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::Settings,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            WaitRequest {
+                task_id: "agent-env-exec".into(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let output = reply.text.unwrap_or_default();
+    assert!(!output.contains("DIM_SENTINEL_TOKEN"), "{output}");
+    assert!(!output.contains("synthetic-value-1"), "{output}");
+    assert!(!output.contains("AWS_SECRET_ACCESS_KEY"), "{output}");
+    assert!(!output.contains("synthetic-aws"), "{output}");
+    assert!(!output.contains("HTTPS_PROXY="), "{output}");
+    assert!(!output.contains("synthetic-pass"), "{output}");
+    assert!(!output.contains("DIMCODE_CLI_BIN="), "{output}");
+    assert!(!output.contains("DIMCODE_PLUGIN_BIN_DIRS="), "{output}");
+    assert!(!output.contains("FORCE_COLOR="), "{output}");
+    assert!(
+        output.contains("HTTP_PROXY=http://127.0.0.1:7890"),
+        "{output}"
+    );
+    assert!(
+        output.contains("CARGO_HOME=/tmp/synthetic-cargo-home"),
+        "{output}"
+    );
+    assert!(
+        output.contains("DIM_OPTIN_VAR=synthetic-optin-1"),
+        "{output}"
+    );
+    assert!(output.contains("TERM=dumb"), "{output}");
+    assert!(output.contains("NO_COLOR=1"), "{output}");
+    assert!(output.contains("PAGER=cat"), "{output}");
+    assert!(output.contains("GIT_PAGER=cat"), "{output}");
+    assert!(output.contains("GH_PAGER=cat"), "{output}");
+    let path_line = output
+        .lines()
+        .find(|line| line.starts_with("PATH="))
+        .unwrap_or_default();
+    assert!(
+        path_line.contains(&cli_bin.to_string_lossy().into_owned()),
+        "{path_line}"
+    );
+    assert!(
+        path_line.contains(&plugin_bin.to_string_lossy().into_owned()),
+        "{path_line}"
+    );
+    assert!(
+        path_line.contains(&toolchain_bin.to_string_lossy().into_owned()),
+        "{path_line}"
+    );
+    platform
+        .settle(TaskRequest {
+            task_id: "agent-env-exec".into(),
+        })
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_persistent_shell_filters_host_environment_with_sandbox_off() {
+    let dir = std::env::temp_dir().join(unique("dim-agent-env-shell"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+        executable_path: "/bin/sh".into(),
+        edition: ShellEdition::Sh,
+        source: ShellSource::Login,
+        output_encoding: OutputEncoding::Utf8,
+    }))
+    .unwrap();
+    facts.home = dir.clone();
+    facts.env = vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), dir.as_os_str().to_os_string()),
+        ("DIM_SENTINEL_TOKEN".into(), "synthetic-shell-1".into()),
+        (
+            "HTTPS_PROXY".into(),
+            "http://synthetic-user:synthetic-pass@127.0.0.1:7890".into(),
+        ),
+        ("DIM_OPTIN_VAR".into(), "synthetic-optin-shell".into()),
+        ("FORCE_COLOR".into(), "1".into()),
+        ("TERM".into(), "xterm-256color".into()),
+    ];
+    facts.execution = Some(Arc::new(ExecutionSettings::fixed(Switches {
+        sandbox: false,
+        network: false,
+        env: vec!["DIM_OPTIN_VAR".into()],
+    })));
+    let platform = testing::platform_with(facts);
+
+    platform
+        .shell(ShellRequest {
+            task_id: "agent-env-shell".into(),
+            cwd: path_string(&dir),
+            workspace: path_string(&dir),
+            roots: Vec::new(),
+            output_dir: path_string(&dir),
+            cols: 80,
+            rows: 24,
+        })
+        .await
+        .unwrap();
+    let command = "printf '%s%s\\n' '__DIM_START_11112222_' '33334444__'; env; printf '%s%s%d\\n' '__DIM_END_55556666_' '77778888__' 0\n";
+    platform
+        .write(ShellWrite {
+            task_id: "agent-env-shell".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(command.as_bytes()),
+            command: Some(ShellCommandStart {
+                task_id: "agent-env-shell-cmd".into(),
+                start_marker: "__DIM_START_11112222_33334444__".into(),
+                end_marker: "__DIM_END_55556666_77778888__".into(),
+            }),
+            job: None,
+        })
+        .await
+        .unwrap();
+    let terminal = platform
+        .wait(
+            WaitRequest {
+                task_id: "agent-env-shell-cmd".into(),
+                timeout_ms: Some(15_000),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(terminal.status, WaitStatus::Exited);
+    let page = platform
+        .output(OutputRequest {
+            task_id: "agent-env-shell".into(),
+            cursor: None,
+            limit: Some(64 * 1024),
+        })
+        .await
+        .unwrap();
+    let output = page.text;
+    assert!(!output.contains("DIM_SENTINEL_TOKEN"), "{output}");
+    assert!(!output.contains("synthetic-shell-1"), "{output}");
+    assert!(!output.contains("HTTPS_PROXY="), "{output}");
+    assert!(!output.contains("FORCE_COLOR="), "{output}");
+    assert!(
+        output.contains("DIM_OPTIN_VAR=synthetic-optin-shell"),
+        "{output}"
+    );
+    assert!(output.contains("TERM=dumb"), "{output}");
+    assert!(output.contains("NO_COLOR=1"), "{output}");
+    assert!(output.contains("PAGER=cat"), "{output}");
+    assert!(output.contains("GIT_PAGER=cat"), "{output}");
+    assert!(output.contains("GH_PAGER=cat"), "{output}");
+
+    platform
+        .kill(TaskRequest {
+            task_id: "agent-env-shell".into(),
+        })
+        .await
+        .unwrap();
+    platform
+        .settle(TaskRequest {
+            task_id: "agent-env-shell".into(),
+        })
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_agent_spawn_confine_none_and_spawn_with_stdin_preserve_host_environment() {
+    let dir = std::env::temp_dir().join(unique("dim-non-agent-env"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let mut facts = HostFacts::from_process(ShellStatus::Available(ExecShellRuntime {
+        executable_path: "/bin/sh".into(),
+        edition: ShellEdition::Sh,
+        source: ShellSource::Login,
+        output_encoding: OutputEncoding::Utf8,
+    }))
+    .unwrap();
+    facts.home = dir.clone();
+    facts.env = vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), dir.as_os_str().to_os_string()),
+        ("DIM_SENTINEL_TOKEN".into(), "synthetic-non-agent".into()),
+    ];
+    facts.execution = None;
+    let platform = testing::platform_with(facts);
+
+    platform
+        .spawn(
+            SpawnRequest {
+                task_id: "user-bang-cmd".into(),
+                command: "printf '%s' \"$DIM_SENTINEL_TOKEN\"".into(),
+                cwd: path_string(&dir),
+                workspace: path_string(&dir),
+                roots: Vec::new(),
+                output_dir: path_string(&dir),
+                timeout_ms: Some(10_000),
+                confine: SpawnConfine::None,
+                program: None,
+                args: Vec::new(),
+                stdin: SpawnStdin::Null,
+                stdout: StdoutSink::Capture,
+                stderr: StderrSink::Merge,
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let reply = platform
+        .wait(
+            WaitRequest {
+                task_id: "user-bang-cmd".into(),
+                timeout_ms: None,
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply.text.as_deref(), Some("synthetic-non-agent"));
+    platform
+        .settle(TaskRequest {
+            task_id: "user-bang-cmd".into(),
+        })
+        .await
+        .unwrap();
+
+    let stdin_reply = platform
+        .spawn_with_stdin(
+            SpawnWithStdinRequest {
+                command: "printf '%s' \"$DIM_SENTINEL_TOKEN\"".into(),
+                program: None,
+                args: Vec::new(),
+                cwd: path_string(&dir),
+                env: Default::default(),
+                remove_env_prefixes: Vec::new(),
+                stdin: None,
+                timeout_ms: 10_000,
+                limits: OutputLimits {
+                    stdout: 4096,
+                    stderr: 4096,
+                },
+            },
+            never_cancelled(),
+        )
+        .await
+        .unwrap();
+    let stdout = base64::engine::general_purpose::STANDARD
+        .decode(&stdin_reply.stdout)
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&stdout), "synthetic-non-agent");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
