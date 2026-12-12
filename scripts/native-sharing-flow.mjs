@@ -1502,7 +1502,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const admission = {
     admissionId: 'test-admission', accountId: 'account', computerId: 'computer',
     deviceId: 'device', grantId: 'grant', generation: 'one', input: true,
-    controls: ['attachment_slot_resume_v1', 'worktree_group_read_v1', 'catalog_merge_v1', 'approval_withdraw_v1', 'history_resume_v1', 'question_replay_v1', 'session_fork_v1', 'session_fork_anchor_v1', 'permission_preset_read_v1'],
+    controls: ['input_resume_v1', 'attachment_slot_resume_v1', 'worktree_group_read_v1', 'catalog_merge_v1', 'approval_withdraw_v1', 'history_resume_v1', 'question_replay_v1', 'session_fork_v1', 'session_fork_anchor_v1', 'permission_preset_read_v1'],
   };
   let requestId = 0;
   async function receive(runtime, connectionId, method, params, id = ++requestId) {
@@ -1523,6 +1523,8 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const first = await plugin();
   const firstLink = await first.call('open', admission);
   assert.ok(firstLink.ping.capabilities.includes('input_accepted_v1'));
+  assert.equal(firstLink.ping.capabilities.includes('input_resume_v1'),
+    native.hello.features.includes('session.create.launchId'));
   assert.ok(firstLink.ping.capabilities.includes('attachment_slot_resume_v1'));
   assert.ok(firstLink.ping.capabilities.includes('catalog_merge_v1'));
   assert.equal(firstLink.ping.capabilities.includes('worktree_group_read_v1'),
@@ -1535,6 +1537,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   assert.ok(firstLink.ping.capabilities.includes('session_fork_anchor_v1'));
   assert.equal(firstLink.ping.capabilities.includes('permission_preset_read_v1'), product);
   const readOnly = await first.call('open', { ...admission, input: false });
+  assert.ok(!readOnly.ping.capabilities.includes('input_resume_v1'));
   assert.ok(!readOnly.ping.capabilities.includes('question_replay_v1'));
   assert.ok(!readOnly.ping.capabilities.includes('session_fork_v1'));
   assert.ok(!readOnly.ping.capabilities.includes('permission_preset_read_v1'));
@@ -1636,6 +1639,14 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const restartedApp = await startAppServer();
   native = restartedApp.client;
   assert.notEqual(native.hello.instanceId, oldInstance);
+  if (firstLink.ping.capabilities.includes('input_resume_v1')) {
+    const originalLaunch = { launchId: 'mobile-' + created.submissionId, cwd: await realpath(workspace), interactive: true };
+    const replayed = await native.call('session.create', originalLaunch);
+    assert.ifError(replayed.error);
+    assert.equal(replayed.result.sessionId, created.nativeTarget.sessionId);
+    const changed = await native.call('session.create', { ...originalLaunch, interactive: false });
+    assert.equal(changed.error.data.appError, 'session_launch_conflict');
+  }
   const reattached = await native.call('session.attach', { sessionId });
   assert.ifError(reattached.error);
   assert.equal(reattached.result.defaultBranch.branchId, actualBranch);
