@@ -32,6 +32,7 @@ use std::{
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(400);
 const PROGRESS_REPORT_OPS: i32 = 10_000;
+#[cfg(not(windows))]
 const COPY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 const LEASE_MINIMUM_BYTES_PER_SECOND: u64 = 4 * 1024 * 1024;
 const LEASE_MINIMUM_BUDGET: Duration = Duration::from_secs(30);
@@ -495,6 +496,66 @@ fn finish_cutover(
     })
 }
 
+fn path_occupied(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+#[cfg(windows)]
+fn remove_created_file(path: &Path) {
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            permissions.set_readonly(false);
+            let _ = std::fs::set_permissions(path, permissions);
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn remove_file_ignoring_missing(path: &Path) {
+    #[cfg(windows)]
+    remove_created_file(path);
+    #[cfg(not(windows))]
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(windows)]
+fn sync_file(path: &Path, progress: &MigrationProgress) -> Result<()> {
+    let metadata = std::fs::metadata(path).map_err(error)?;
+    let bytes = metadata.len();
+    let was_readonly = metadata.permissions().readonly();
+    if was_readonly {
+        let mut writable = metadata.permissions();
+        writable.set_readonly(false);
+        std::fs::set_permissions(path, writable).map_err(error)?;
+    }
+    let outcome = (|| -> Result<()> {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(error)?;
+        let _lease = progress.lease(bytes);
+        file.sync_all().map_err(error)
+    })();
+    if was_readonly {
+        let mut readonly = metadata.permissions();
+        readonly.set_readonly(true);
+        let restore = std::fs::set_permissions(path, readonly).map_err(error);
+        if outcome.is_ok() {
+            restore?;
+        }
+    }
+    outcome
+}
+
+#[cfg(not(windows))]
+fn sync_file(path: &Path, progress: &MigrationProgress) -> Result<()> {
+    let file = File::open(path).map_err(error)?;
+    let bytes = file.metadata().map_err(error)?.len();
+    let _lease = progress.lease(bytes);
+    file.sync_all().map_err(error)
+}
+
 #[cfg(not(windows))]
 fn create_with_source_permissions(destination: &Path, source: &std::fs::Metadata) -> Result<File> {
     let mut options = std::fs::OpenOptions::new();
@@ -509,15 +570,40 @@ fn create_with_source_permissions(destination: &Path, source: &std::fs::Metadata
 
 #[cfg(windows)]
 fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress) -> Result<()> {
-    let outcome = copy_and_sync_inner(source, destination, progress);
+    let bytes = std::fs::metadata(source).map_err(error)?.len();
+    progress.cancel().checkpoint()?;
+    if path_occupied(destination) {
+        return Err(error(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("destination already exists: {}", destination.display()),
+        )));
+    }
+    let outcome = (|| -> Result<()> {
+        {
+            let _lease = progress.lease(bytes);
+            std::fs::copy(source, destination).map_err(error)?;
+        }
+        progress.cancel().checkpoint()?;
+        sync_file(destination, progress)
+    })();
     if outcome.is_err() {
-        let _ = std::fs::remove_file(destination);
+        remove_created_file(destination);
     }
     outcome
 }
 
 #[cfg(not(windows))]
 fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress) -> Result<()> {
+    copy_and_sync_observing(source, destination, progress, || {})
+}
+
+#[cfg(not(windows))]
+fn copy_and_sync_observing(
+    source: &Path,
+    destination: &Path,
+    progress: &MigrationProgress,
+    mut on_chunk: impl FnMut(),
+) -> Result<()> {
     let mut input = File::open(source).map_err(error)?;
     let metadata = input.metadata().map_err(error)?;
     progress.cancel().checkpoint()?;
@@ -532,6 +618,7 @@ fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress
             }
             output.write_all(&buffer[..count]).map_err(error)?;
             progress.report();
+            on_chunk();
         }
         {
             let _lease = progress.lease(metadata.len());
@@ -547,37 +634,64 @@ fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress
     outcome
 }
 
-#[cfg(windows)]
-fn copy_and_sync_inner(
-    source: &Path,
-    destination: &Path,
-    progress: &MigrationProgress,
-) -> Result<()> {
-    let bytes = std::fs::metadata(source).map_err(error)?.len();
-    progress.cancel().checkpoint()?;
-    {
-        let _lease = progress.lease(bytes);
-        std::fs::copy(source, destination).map_err(error)?;
-    }
-    {
-        let _lease = progress.lease(bytes);
-        File::open(destination)
-            .map_err(error)?
-            .sync_all()
-            .map_err(error)?;
-    }
-    Ok(())
+fn backup_slot_free(candidate: &Path) -> bool {
+    !path_occupied(candidate)
+        && !path_occupied(&wal_path(candidate))
+        && !path_occupied(&shm_path(candidate))
 }
 
 fn choose_backup_path(path: &Path, from: u32) -> PathBuf {
     let default = sibling_with_suffix(path, &format!(".v{from}.bak"));
-    if !default.exists() {
+    if backup_slot_free(&default) {
         return default;
     }
-    sibling_with_suffix(
-        path,
-        &format!(".v{from}.{}.bak", dim_agent_runtime::core::unix_millis()),
-    )
+    let stamp = dim_agent_runtime::core::unix_millis();
+    let timestamped = sibling_with_suffix(path, &format!(".v{from}.{stamp}.bak"));
+    if backup_slot_free(&timestamped) {
+        return timestamped;
+    }
+    for attempt in 1u64.. {
+        let candidate = sibling_with_suffix(path, &format!(".v{from}.{stamp}-{attempt}.bak"));
+        if backup_slot_free(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn create_backup(path: &Path, backup_path: &Path, progress: &MigrationProgress) -> Result<()> {
+    create_backup_with_sync(path, backup_path, progress, sync_parent_dir)
+}
+
+fn create_backup_with_sync(
+    path: &Path,
+    backup_path: &Path,
+    progress: &MigrationProgress,
+    sync_dir: impl FnOnce(&Path, &MigrationProgress) -> Result<()>,
+) -> Result<()> {
+    let backup_wal = wal_path(backup_path);
+    let mut created_main = false;
+    let mut created_wal = false;
+    let outcome = (|| -> Result<()> {
+        copy_and_sync(path, backup_path, progress)?;
+        created_main = true;
+        let source_wal = wal_path(path);
+        if source_wal.is_file() {
+            copy_and_sync(&source_wal, &backup_wal, progress)?;
+            created_wal = true;
+        }
+        sync_dir(backup_path, progress)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        if created_wal {
+            remove_file_ignoring_missing(&backup_wal);
+        }
+        if created_main {
+            remove_file_ignoring_missing(backup_path);
+        }
+    }
+    outcome
 }
 
 #[cfg(unix)]
@@ -1380,12 +1494,7 @@ fn migrate_store_run(
     dest.pragma_update(None, "fullfsync", true).map_err(error)?;
     dest.close().map_err(|(_, failure)| error(failure))?;
 
-    {
-        let staging = File::open(&staging_v62).map_err(error)?;
-        let bytes = staging.metadata().map_err(error)?.len();
-        let _lease = progress.lease(bytes);
-        staging.sync_all().map_err(error)?;
-    }
+    sync_file(&staging_v62, progress)?;
     let _ = std::fs::remove_file(wal_path(&staging_v62));
     let _ = std::fs::remove_file(shm_path(&staging_v62));
 
@@ -1395,21 +1504,7 @@ fn migrate_store_run(
     progress.cancel().checkpoint()?;
 
     let backup_path = choose_backup_path(path, from);
-    let backup_wal = wal_path(&backup_path);
-    let backup_outcome = (|| -> Result<()> {
-        copy_and_sync(path, &backup_path, progress)?;
-        let source_wal = wal_path(path);
-        if source_wal.is_file() {
-            copy_and_sync(&source_wal, &backup_wal, progress)?;
-        }
-        sync_parent_dir(&backup_path, progress)?;
-        Ok(())
-    })();
-    if let Err(failure) = backup_outcome {
-        let _ = std::fs::remove_file(&backup_wal);
-        let _ = std::fs::remove_file(&backup_path);
-        return Err(failure);
-    }
+    create_backup(path, &backup_path, progress)?;
 
     let pending = PendingCutover {
         from,
@@ -1626,7 +1721,7 @@ fn a_cancelled_migration_aborts_watched_statements_at_once() {
     );
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
 #[test]
 fn copy_and_sync_removes_the_partial_destination_on_cancellation() {
     let directory = tempfile::tempdir().unwrap();
@@ -1634,17 +1729,35 @@ fn copy_and_sync_removes_the_partial_destination_on_cancellation() {
     std::fs::write(&source, vec![7u8; COPY_CHUNK_BYTES + 1024]).unwrap();
     let destination = directory.path().join("destination.bin");
     let cancel = MigrationCancel::default();
-    cancel.cancel();
-    let progress = MigrationProgress::with_cancel(None, cancel);
+    let progress = MigrationProgress::with_cancel(None, cancel.clone());
+    let mut saw_first_chunk = false;
 
-    let outcome = copy_and_sync(&source, &destination, &progress);
+    let outcome = copy_and_sync_observing(&source, &destination, &progress, || {
+        if !saw_first_chunk {
+            saw_first_chunk = true;
+            assert!(
+                destination.is_file(),
+                "the first chunk must create the destination file before cancellation"
+            );
+            assert_eq!(
+                std::fs::metadata(&destination).unwrap().len(),
+                COPY_CHUNK_BYTES as u64,
+                "the first chunk must be written before cancelling the copy"
+            );
+            cancel.cancel();
+        }
+    });
+    assert!(
+        saw_first_chunk,
+        "the copy must write at least one chunk before aborting"
+    );
     assert!(
         outcome.is_err(),
-        "a cancelled copy must fail instead of returning a truncated copy"
+        "a copy cancelled after the first chunk must fail instead of returning a truncated copy"
     );
     assert!(
         !destination.exists(),
-        "a failed copy must not leave a partial destination behind"
+        "a copy cancelled after creating a partial destination must remove it"
     );
 }
 
@@ -1784,5 +1897,110 @@ fn copy_and_sync_preserves_a_preexisting_destination_on_failure() {
         std::fs::read(&destination).unwrap(),
         sentinel,
         "refusing an existing destination must leave its bytes untouched"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn create_backup_preserves_preexisting_wal_when_wal_copy_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    std::fs::write(&database, b"db-bytes").unwrap();
+    std::fs::write(wal_path(&database), b"source-wal-bytes").unwrap();
+
+    let backup_path = sibling_with_suffix(&database, ".v61.bak");
+    let backup_wal = wal_path(&backup_path);
+    let sentinel = b"preexisting-wal-do-not-delete";
+    std::fs::write(&backup_wal, sentinel).unwrap();
+
+    let outcome = create_backup(&database, &backup_path, &MigrationProgress::new(None));
+    assert!(
+        outcome.is_err(),
+        "backing up onto a slot with an existing -wal must fail"
+    );
+    assert!(
+        !backup_path.exists(),
+        "rollback must delete the newly created main backup file"
+    );
+    assert_eq!(
+        std::fs::read(&backup_wal).unwrap(),
+        sentinel,
+        "rollback must preserve a pre-existing -wal file that this call did not create"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn create_backup_cleans_up_created_files_when_parent_sync_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    std::fs::write(&database, b"db-bytes").unwrap();
+    std::fs::write(wal_path(&database), b"source-wal-bytes").unwrap();
+
+    let backup_path = sibling_with_suffix(&database, ".v61.bak");
+    let backup_wal = wal_path(&backup_path);
+    let mut saw_both_files = false;
+
+    let outcome = create_backup_with_sync(
+        &database,
+        &backup_path,
+        &MigrationProgress::new(None),
+        |path, _| {
+            assert!(
+                path.is_file(),
+                "main backup must exist before parent directory sync"
+            );
+            assert!(
+                wal_path(path).is_file(),
+                "backup WAL must exist before parent directory sync"
+            );
+            saw_both_files = true;
+            Err(error("injected parent sync failure"))
+        },
+    );
+    assert!(saw_both_files, "backup must reach the parent sync step");
+    assert!(
+        outcome.is_err(),
+        "a parent directory sync failure must fail the backup"
+    );
+    assert!(
+        !backup_path.exists(),
+        "rollback must remove the main backup created before parent sync failed"
+    );
+    assert!(
+        !backup_wal.exists(),
+        "rollback must remove the backup WAL created before parent sync failed"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn create_backup_preserves_preexisting_files_when_main_copy_fails() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    std::fs::write(&database, b"db-bytes").unwrap();
+    std::fs::write(wal_path(&database), b"source-wal-bytes").unwrap();
+
+    let backup_path = sibling_with_suffix(&database, ".v61.bak");
+    let backup_wal = wal_path(&backup_path);
+    let main_sentinel = b"preexisting-main";
+    let wal_sentinel = b"preexisting-wal";
+    std::fs::write(&backup_path, main_sentinel).unwrap();
+    std::fs::write(&backup_wal, wal_sentinel).unwrap();
+
+    let outcome = create_backup(&database, &backup_path, &MigrationProgress::new(None));
+    assert!(
+        outcome.is_err(),
+        "backing up onto an existing main backup must fail"
+    );
+    assert_eq!(
+        std::fs::read(&backup_path).unwrap(),
+        main_sentinel,
+        "rollback must not remove a pre-existing main backup"
+    );
+    assert_eq!(
+        std::fs::read(&backup_wal).unwrap(),
+        wal_sentinel,
+        "rollback must not remove a pre-existing backup WAL"
     );
 }
