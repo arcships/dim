@@ -1,8 +1,8 @@
 use crate::prompt_state::PromptSnapshot;
 use dim_agent_runtime::{
     AgentError, ContextHistory, QueryCursor, QueryEvent, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QuerySelect, QuerySpec, QueryValue, Timeline, TimelineQuery, TimelineQueryReply,
-    TimelineQueryScope,
+    QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline, TimelineQuery,
+    TimelineQueryReply, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use serde::{Deserialize, Serialize};
@@ -858,6 +858,14 @@ impl StreamedFold {
         &self.context
     }
 
+    pub(crate) fn pending_input(&self, id: &str) -> Option<&InputMessageData> {
+        self.state
+            .inputs
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, input)| input)
+    }
+
     pub fn into_context(self) -> StreamedContext {
         self.context
     }
@@ -1397,6 +1405,50 @@ pub(crate) fn projected_messages(
 
 pub fn context_messages(context: &ContextHistory, history: &[HistoryEntry]) -> Vec<Arc<Message>> {
     projected_messages(context_compaction(context), history)
+}
+
+pub async fn read_configuration(
+    timeline: &Timeline,
+    through: u64,
+    reference: Option<&PromptReference>,
+) -> dim_agent_runtime::Result<Option<ContextConfiguredData>> {
+    let field = |path: &str, value: &str| QueryFilter::In {
+        value: QueryOperand::Field { path: path.into() },
+        values: vec![value.into()],
+    };
+    let mut conditions = vec![field("kind", "context/configured")];
+    if let Some(reference) = reference {
+        conditions.extend([
+            field("data.timeline", &reference.timeline),
+            field("data.revision", &reference.revision),
+        ]);
+    }
+    let found = timeline
+        .query(TimelineQuery {
+            scope: TimelineQueryScope::Chain,
+            from: None,
+            through: Some(through),
+            include_publishing: false,
+            query: QuerySpec {
+                filter: Some(QueryFilter::And { conditions }),
+                select: QuerySelect::Events,
+                group_by: vec![],
+                pick: Some(QueryPick::Last),
+                order_by: vec![],
+            },
+            page: Some(QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
+        })
+        .await?;
+    let QueryOutput::Events { events } = found.result else {
+        unreachable!("configuration query selects events");
+    };
+    Ok(events.first().map(|row| match &row.event.kind {
+        EventKind::ContextConfigured(data) => data.clone(),
+        _ => unreachable!("configuration query selects adopted configuration"),
+    }))
 }
 
 pub fn context_configuration(context: &ContextHistory) -> Option<ContextConfiguredData> {

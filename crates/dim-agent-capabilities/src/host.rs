@@ -546,7 +546,7 @@ pub trait RecoverModelConnection: Send + Sync + 'static {
         &'a self,
         _request: &'a ModelRequest,
         _cancel: CancellationToken,
-    ) -> Option<HostFuture<'a, ()>> {
+    ) -> Option<HostFuture<'a, bool>> {
         None
     }
     fn rejection(&self, error: &HostError, phase: CredentialRecoveryPhase) -> CredentialRejection;

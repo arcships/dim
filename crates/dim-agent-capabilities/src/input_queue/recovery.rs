@@ -53,7 +53,7 @@ fn decode<T: DeserializeOwned>(value: QueryValue) -> Result<T> {
 
 impl InputQueue {
     pub(super) fn write(
-        self: &Arc<Self>,
+        &self,
         decisions: Vec<Decision>,
         through: u64,
     ) -> Result<(u64, WithdrawalAnswer)> {
@@ -62,7 +62,6 @@ impl InputQueue {
         }
         let mut deleted = None;
         let mut replacement = None;
-        let mut authorization = None;
         let mut drafts = Vec::new();
         for decision in decisions {
             match decision {
@@ -83,30 +82,11 @@ impl InputQueue {
                         .into(),
                     );
                 }
-                Decision::Authorize(id, policy, cancel) => {
-                    authorization = Some((id, policy, cancel));
-                }
-                Decision::RejectExecution(input_id, reason) => {
-                    drafts.push(
-                        EventKind::InputDeleted(InputDeletedData {
-                            input_id,
-                            reason: Some(reason),
-                        })
-                        .into(),
-                    );
-                }
             }
         }
-        let events = if drafts.is_empty() {
-            Vec::new()
-        } else {
-            self.timeline.append_batch(drafts)?
-        };
-        if let Some((id, policy, cancel)) = authorization {
-            self.authorize(id, policy, cancel);
-        }
+        let events = self.timeline.append_batch(drafts)?;
         Ok((
-            events.last().map_or(through, |event| event.sequence),
+            events.last().expect("nonempty decisions").sequence,
             (
                 deleted.map_or(Withdrawal::NotHeld, |index| Withdrawal::Deleted {
                     sequence: events[index].sequence,
@@ -220,7 +200,7 @@ impl InputQueue {
         Ok(())
     }
 
-    pub(super) async fn rebuild(self: &Arc<Self>, context: &rutis::Ctx) -> Result<u64> {
+    pub(super) async fn rebuild(&self, context: &rutis::Ctx) -> Result<u64> {
         let through = self.timeline.committed();
         self.await_publication(through).await?;
         let mut state = QueueState {
@@ -560,25 +540,22 @@ impl InputQueue {
         for (_, decision) in decisions {
             (published, _) = self.write(vec![decision], published)?;
         }
-        let releases = if state.ending {
+        if state.ending {
             if !matches!(state.turn, TurnSlot::Open(_)) {
                 state.turn = TurnSlot::Idle;
+                let settlement = state.settle();
+                (published, _) = self.write(settlement, published)?;
             }
-            state.settle()
         } else {
-            release
+            let releases = release
                 .into_iter()
                 .flat_map(|id| state.release(&id))
-                .collect()
-        };
-        let published = {
-            let mut current = self.state.lock().unwrap();
-            *current = state;
-            let (published, _) = self.write(releases, published)?;
-            self.publish(published, current.queued);
-            published
-        };
+                .collect();
+            (published, _) = self.write(releases, published)?;
+        }
         self.await_publication(published).await?;
+        self.publish(published, state.queued);
+        *self.state.lock().unwrap() = state;
         Ok(through)
     }
 }

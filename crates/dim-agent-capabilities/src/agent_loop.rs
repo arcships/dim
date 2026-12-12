@@ -2,12 +2,11 @@ pub mod read;
 
 use crate::{
     context_policy::{CompactionStep, ContextPolicy, configured_request},
-    history::{HistoryRenderer, StreamedFold, chain_by_id, render_input},
+    history::{HistoryRenderer, StreamedFold, read_configuration, render_input},
     host::{
         CancelledFn, CompactionStrategyHost, ContextModelHost, HostError, PrepareModelHost,
         ToolExecutionContext, observe_cell,
     },
-    input_queue::read_configuration,
     steer::REPLACED_BY_STEER,
     tool_binding::ToolBinding,
 };
@@ -408,7 +407,8 @@ impl AgentLoop {
             events.push(
                 EventKind::InputDeleted(InputDeletedData {
                     input_id,
-                    reason: Some(InputDeletionReason::ExecutionAuthorizationUnavailable),
+                    reason: (!matches!(outcome, TurnOutcome::Cancelled { .. }))
+                        .then_some(InputDeletionReason::ExecutionAuthorizationUnavailable),
                 })
                 .into(),
             );
@@ -1383,6 +1383,19 @@ impl AgentLoop {
                     streamed.prompt.clone(),
                 );
                 let pinned = match &execution {
+                    Some(authorization) if unconsumed_input.is_some() => {
+                        let active = streamed.configuration.as_ref().ok_or_else(|| {
+                            AgentError::fault("Loop", "missing adopted configuration")
+                        })?;
+                        if active.timeline != authorization.configuration.timeline
+                            || active.revision != authorization.configuration.revision
+                        {
+                            return Err(AgentError::InputBlocked(
+                                "The selected configuration changed before execution".into(),
+                            ));
+                        }
+                        None
+                    }
                     Some(authorization) => {
                         let configuration = read_configuration(
                             &owner.timeline,
@@ -1400,17 +1413,9 @@ impl AgentLoop {
                 let prompt = pinned.as_ref().map_or(prompt, |data| data.prompt.clone());
                 let mut history = prefix.messages(entries);
                 let guarded_operator = if let Some(id) = &unconsumed_input {
-                    let mut query = chain_by_id(id, through, QuerySelect::Events);
-                    query.scope = TimelineQueryScope::Branch;
-                    let QueryOutput::Events { events } = owner.timeline.query(query).await?.result
-                    else {
-                        unreachable!("input query selects events");
-                    };
-                    let Some(EventKind::InputMessage(input)) =
-                        events.first().map(|row| &row.event.kind)
-                    else {
-                        return Err(AgentError::fault("Loop", "the adopted input is missing"));
-                    };
+                    let input = fold.pending_input(id).ok_or_else(|| {
+                        AgentError::fault("Loop", "the adopted input is missing")
+                    })?;
                     history.extend(render_input(id, input).map(|entry| entry.message));
                     Some(history.len() - 1)
                 } else {
@@ -1550,6 +1555,7 @@ impl AgentLoop {
                     .or_else(|| request.replaced.then(|| REPLACED_BY_STEER.to_owned()));
                 request.preparation = None;
                 let mut next_fold = None;
+                let denied = reason.is_none() && matches!(result, Err(AgentError::InputBlocked(_)));
                 let kind = match reason {
                     Some(reason) => EventKind::ModelOutputEnd(ModelOutputEndData {
                         turn_id,
@@ -1579,7 +1585,17 @@ impl AgentLoop {
                         }),
                     },
                 };
-                owner.timeline.append(kind.into())?;
+                if denied && let Some(input_id) = turn.unconsumed_input.take() {
+                    owner.timeline.append_batch(vec![
+                        EventKind::InputDeleted(InputDeletedData {
+                            input_id,
+                            reason: Some(InputDeletionReason::ExecutionAuthorizationDenied),
+                        }).into(),
+                        kind.into(),
+                    ])?;
+                } else {
+                    owner.timeline.append(kind.into())?;
+                }
                 if let Some(fold) = next_fold {
                     *owner.projection.lock().unwrap() = Some(fold);
                 }
