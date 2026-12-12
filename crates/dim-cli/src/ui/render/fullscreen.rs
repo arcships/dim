@@ -1433,7 +1433,8 @@ impl FullScreen {
                         .checked_sub(y)
                         .and_then(|offset| panel.rows.get(offset))
                 {
-                    composite(&base, text, x, cols)
+                    let edge = bar.as_deref().and_then(|b| b.get(first + i));
+                    composite(&base, text, x, cols, edge.map(String::as_str))
                 } else {
                     PaintedRow::Plain(base.into_owned())
                 }
@@ -2179,14 +2180,19 @@ enum PaintedRow {
     },
 }
 
-fn composite(base: &str, row: &str, x: usize, cols: usize) -> PaintedRow {
+fn composite(base: &str, row: &str, x: usize, cols: usize, bar: Option<&str>) -> PaintedRow {
     let plain = strip_escapes(base);
     let width = clip(row, usize::MAX).1;
+    let right = x + width;
+    let right_margin = match bar {
+        Some(bar) if right < cols => format!("{}{}", cells(&plain, right, cols - 1), faint(bar)),
+        _ => cells(&plain, right, cols),
+    };
     let margins = format!(
         "\x1b[?7l\x1b[2m{}\x1b[{}G{}",
         cells(&plain, 0, x),
-        x + width + 1,
-        cells(&plain, x + width, cols),
+        right + 1,
+        right_margin,
     );
     PaintedRow::Panel {
         margins,
