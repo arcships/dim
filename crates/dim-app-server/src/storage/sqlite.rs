@@ -1,7 +1,7 @@
 use super::reclaim::Reclaimed;
 use dim_agent_runtime::{AgentError, ExternalProgress, Result, panic_message};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
-use rutis::host::{CtxHost, ErrorKind};
+use rutis::host::{CtxHost, ErrorKind, FiberState};
 use rutis::{Ctx, Plugin};
 use rutis_bridge::session::{
     Error as BridgeError, HostDispatch, Reply, Value as BridgeValue, host_key,
@@ -13,10 +13,7 @@ use std::{
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{
-        Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Condvar, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -2976,12 +2973,25 @@ impl SqliteStoragePlugin {
                     .map_err(open_failed)?
             }
         };
-        let published = Arc::new(AtomicBool::new(false));
-        let close_published = published.clone();
+        let instance = ctx.instance();
+        let loading_view = ctx
+            .diagnostics()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.instance == instance)
+            .and_then(|plugin| ctx.view(plugin.id))
+            .and_then(|view| {
+                let (seq, snapshot) = view.sequenced_state();
+                (snapshot.state == FiberState::Loading).then_some((view, snapshot.generation, seq))
+            });
         let close_path = self.path.clone();
         let owned = db.clone();
         if let Err(error) = ctx.effect(move || async move {
-            if close_published.load(Ordering::SeqCst) {
+            let activated = loading_view.is_some_and(|(view, generation, loading_seq)| {
+                let (seq, snapshot) = view.sequenced_state();
+                snapshot.generation == generation && seq >= loading_seq.saturating_add(2)
+            });
+            if activated {
                 owned.close().await.map_err(Into::into)
             } else {
                 close_storage_within_budget(&close_path, owned, close_budget).await
@@ -3005,7 +3015,6 @@ impl SqliteStoragePlugin {
         if let Some(assembly) = &self.assembly {
             assembly.store_opened();
         }
-        published.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
@@ -3393,7 +3402,7 @@ async fn a_shutdown_after_apply_before_activation_bounds_the_registered_close_ef
     );
     assert_eq!(
         plugin.state().state,
-        rutis::host::FiberState::Disposed,
+        FiberState::Disposed,
         "a plugin closed before activation must unload to Disposed"
     );
     assert!(
