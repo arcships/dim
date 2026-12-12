@@ -1276,4 +1276,366 @@ describe("branch title UI", () => {
     expect(detailText).toContain("b-late-blank")
     expect(detailText).not.toContain("TAIL")
   })
+
+  async function runLegacySidebarCase(mode: "loading" | "failed" | "queue") {
+    connection.hello = makeHello([
+      "session.branch_create",
+      "session.fork",
+      "session.branches",
+      "session.branch.get",
+      "session.history.latestTurn",
+      "session.methods",
+    ])
+    const queue = mode === "queue"
+    const holders = queue ? ["one", "two", "three", "four"] : []
+    const held = deferred()
+    const historyRead = deferred()
+    const blankReadDone = deferred()
+    const boundaryReadDone = deferred()
+    const olderReadDone = deferred()
+    const branchGetCalls: string[] = []
+    let holdHistory = false
+    let failHistory = false
+
+    const summary: SessionSummary = {
+      sessionId: "s-1",
+      cwd: "/repo/dim",
+      model: { providerId: "p", modelId: "m" },
+      createdAt: 1,
+      updatedAt: 2,
+      running: false,
+      sequence: 5,
+      title: "Session one",
+      titleSource: "manual",
+      titleRevision: 1,
+    }
+    sessions.summaries = [summary]
+    sessions.byId.set("s-1", summary)
+    sessions.loaded = true
+    window.history.replaceState(null, "", "/chat/new")
+
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "session.branches") {
+        const reply = {
+          branches: [
+            { branchId: ROOT_BRANCH_ID, state: "open", head: 2 + holders.length },
+            ...holders.map((branchId) => ({ branchId, parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 1 })),
+            { branchId: "b-legacy-blank", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 3 },
+            { branchId: "b-legacy-boundary", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 3 },
+            ...(queue ? [{ branchId: "b-legacy-older", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 1 }] : []),
+          ],
+          defaultBranchId: ROOT_BRANCH_ID,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.branch.get") {
+        const id = String(params.branchId)
+        branchGetCalls.push(id)
+        if (holders.includes(id)) {
+          await held.promise
+          const reply = { branchId: id, parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 1, purpose: "Held" }
+          return read ? read(reply) : reply
+        }
+        if (id === "b-legacy-older") {
+          const reply = { branchId: id, parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 1, purpose: "Older summary" }
+          olderReadDone.resolve()
+          return read ? read(reply) : reply
+        }
+        const reply = { branchId: id, parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 3, purpose: "TAIL" }
+        if (id === "b-legacy-blank") blankReadDone.resolve()
+        if (id === "b-legacy-boundary") boundaryReadDone.resolve()
+        return read ? read(reply) : reply
+      }
+      if (method === "session.attach") return read ? read({ model: { providerId: "p", modelId: "m" } }) : { model: { providerId: "p", modelId: "m" } }
+      if (method === "session.methods") {
+        const reply = { methods: [{ name: "session.input.pending" }, { name: "session.question.pending" }, { name: "session.turn.get" }] }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.history") {
+        if (holdHistory) {
+          historyRead.resolve()
+          await held.promise
+        }
+        if (failHistory) throw new Error("history unavailable")
+        const events = params.branchId === ROOT_BRANCH_ID
+          ? [
+              ...holders.map((branch, index) => ({
+                id: `e-holder-${branch}`,
+                sequence: index + 1,
+                create_at: index + 1,
+                type: "branch",
+                name: "create",
+                data: {
+                  branch,
+                  at: { kind: "sequence", sequence: 0 },
+                  prompt: "Held",
+                  source: { kind: "user", operation_id: `op-${branch}` },
+                },
+              })),
+              {
+                id: "e-1",
+                sequence: holders.length + 1,
+                create_at: holders.length + 1,
+                type: "branch",
+                name: "create",
+                data: {
+                  branch: "b-legacy-blank",
+                  at: { kind: "sequence", sequence: 0 },
+                  prompt: `${" ".repeat(120)}TAIL`,
+                  source: { kind: "user", operation_id: "op-1" },
+                },
+              },
+              {
+                id: "e-2",
+                sequence: holders.length + 2,
+                create_at: holders.length + 2,
+                type: "branch",
+                name: "create",
+                data: {
+                  branch: "b-legacy-boundary",
+                  at: { kind: "sequence", sequence: 0 },
+                  prompt: `${" ".repeat(119)}TAIL`,
+                  source: { kind: "user", operation_id: "op-2" },
+                },
+              },
+            ]
+          : []
+        const reply = { events, through: events.length, nextAfter: events.length, done: true }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.input.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 2, inputs: [], next: null }) : { branchId: params.branchId, through: params.through ?? 2, inputs: [], next: null }
+      if (method === "session.question.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 2, batches: [], next: null }) : { branchId: params.branchId, through: params.through ?? 2, batches: [], next: null }
+      if (method === "session.turn.get") return read ? read({ branchId: params.branchId, through: params.through ?? 2, turn: null, output: null }) : { branchId: params.branchId, through: params.through ?? 2, turn: null, output: null }
+      if (method === "schedule.list") return read ? read({ jobs: [] }) : { jobs: [] }
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      if (method === "provider.models.query") return { models: [], next: null }
+      if (method === "session.model.preview") return { model: { providerId: "p", modelId: "m" } }
+      return {}
+    })
+
+    await render(createElement(WorkspaceApp))
+    const sidebarLabels = () => [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]
+      .map((button) => button.textContent?.trim())
+    const pairLabels = () => {
+      const labels = sidebarLabels()
+      return queue ? labels.slice(-3, -1) : labels.slice(-2)
+    }
+
+    if (queue) {
+      await waitForDom(container, () => container.querySelectorAll(".rw-directory-member").length === holders.length + 3)
+      expect(branchGetCalls).toEqual(holders)
+    } else {
+      await act(async () => {
+        await Promise.all([blankReadDone.promise, boundaryReadDone.promise])
+      })
+      await waitForDom(container, () => pairLabels().join(",") === "TAIL,TAIL")
+      expect(pairLabels()).toEqual(["TAIL", "TAIL"])
+    }
+
+    const sessionRow = container.querySelector<HTMLButtonElement>('.rw-directory-session[aria-label="Session one"]')!
+    await act(async () => {
+      sessionRow.click()
+    })
+    await waitForState(() => chat.views["s-1"] !== undefined && chat.views["s-1"].status !== "loading")
+    const view = chat.views["s-1"]!
+    expect(view.status).toBe("ready")
+    const expected = ["Untitled branch", "T"]
+    expect(pairLabels()).toEqual(expected)
+    expect(view.lines.filter((line) => line.id === "b-legacy-blank" || line.id === "b-legacy-boundary")
+      .map((line) => [line.id, line.rawPurpose, line.purpose])).toEqual([
+      ["b-legacy-blank", true, ""],
+      ["b-legacy-boundary", true, "T"],
+    ])
+    branchGetCalls.length = 0
+
+    let reconnect: Promise<void> | undefined
+    if (queue) {
+      await act(async () => {
+        held.resolve()
+        await olderReadDone.promise
+      })
+      await waitForDom(container, () => sidebarLabels().at(-1) === "Older summary")
+    } else {
+      await act(async () => {
+        connection.phase = "reconnecting"
+      })
+      holdHistory = mode === "loading"
+      failHistory = mode === "failed"
+      await act(async () => {
+        connection.phase = "connected"
+        reconnect = chat.resync()
+        await (holdHistory ? historyRead.promise : reconnect)
+      })
+      await act(async () => {})
+      expect(view.status).toBe(mode)
+    }
+
+    const overview = [...container.querySelectorAll<HTMLButtonElement>(".rw-branch-shortcut")]
+      .map((button) => button.querySelector("span")?.textContent)
+    const timeline = [...container.querySelectorAll<HTMLButtonElement>(".rw-line-link")]
+      .map((button) => button.textContent?.trim())
+    expect(queue ? overview.slice(-3, -1) : overview.slice(-2)).toEqual(expected)
+    expect(timeline).toEqual([...holders.map(() => "Held"), ...expected])
+    expect(pairLabels()).toEqual(expected)
+    expect(branchGetCalls).toEqual(queue ? ["b-legacy-older"] : [])
+
+    const searchInput = container.querySelector<HTMLInputElement>('.rw-directory-search input[type="search"]')!
+    await act(async () => {
+      setInputValue(searchInput, "TAIL")
+    })
+    expect([...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]).toEqual([])
+    await act(async () => {
+      setInputValue(searchInput, "")
+    })
+
+    if (mode === "loading") {
+      await act(async () => {
+        held.resolve()
+        await reconnect
+      })
+      expect(view.status).toBe("ready")
+      expect(pairLabels()).toEqual(expected)
+      expect(branchGetCalls).toEqual([])
+    }
+    if (mode === "failed") {
+      failHistory = false
+      await act(async () => {
+        chat.retryCentre("s-1")
+        await waitForState(() => !view.retryingCentre)
+      })
+      expect(view.status).toBe("ready")
+      expect(pairLabels()).toEqual(expected)
+      expect(branchGetCalls).toEqual([])
+    }
+  }
+
+  it("keeps known raw branch summaries in the sidebar while reconnect history is loading without refetching details", async () => {
+    await runLegacySidebarCase("loading")
+  })
+
+  it("keeps known raw branch summaries in the sidebar when reconnect history fails and recovers cleanly on retry", async () => {
+    await runLegacySidebarCase("failed")
+  })
+
+  it("skips queued sidebar branch detail reads once raw summaries are loaded while still fetching unknown branches", async () => {
+    await runLegacySidebarCase("queue")
+  })
+
+  it("does not block initial sidebar branch discovery while a newly opened session is loading or fails before reading its directory", async () => {
+    const attachHeld = deferred()
+    const summaryOne: SessionSummary = {
+      sessionId: "s-1",
+      cwd: "/repo/dim",
+      model: { providerId: "p", modelId: "m" },
+      createdAt: 1,
+      updatedAt: 2,
+      running: false,
+      sequence: 5,
+      title: "Session loading",
+      titleSource: "manual",
+      titleRevision: 1,
+    }
+    const summaryTwo: SessionSummary = {
+      sessionId: "s-2",
+      cwd: "/repo/dim",
+      model: { providerId: "p", modelId: "m" },
+      createdAt: 1,
+      updatedAt: 3,
+      running: false,
+      sequence: 5,
+      title: "Session failing",
+      titleSource: "manual",
+      titleRevision: 1,
+    }
+    const summaryThree: SessionSummary = {
+      sessionId: "s-3",
+      cwd: "/repo/dim",
+      model: { providerId: "p", modelId: "m" },
+      createdAt: 1,
+      updatedAt: 1,
+      running: false,
+      sequence: 5,
+      title: "Session idle",
+      titleSource: "manual",
+      titleRevision: 1,
+    }
+    sessions.summaries = [summaryOne, summaryTwo, summaryThree]
+    sessions.byId.set("s-1", summaryOne)
+    sessions.byId.set("s-2", summaryTwo)
+    sessions.byId.set("s-3", summaryThree)
+    sessions.loaded = true
+    window.history.replaceState(null, "", "/chat/s-1")
+
+    const branchCalls: string[] = []
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "session.attach") {
+        if (params.sessionId === "s-2") throw new Error("attach unavailable")
+        await attachHeld.promise
+        return read ? read({ model: { providerId: "p", modelId: "m" } }) : { model: { providerId: "p", modelId: "m" } }
+      }
+      if (method === "session.branches") {
+        const sid = String(params.sessionId)
+        branchCalls.push(sid)
+        const reply = {
+          branches: [
+            { branchId: ROOT_BRANCH_ID, state: "open", head: 1 },
+            { branchId: `b-${sid}`, parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 2, title: `Branch ${sid}` },
+          ],
+          defaultBranchId: ROOT_BRANCH_ID,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "schedule.list") return read ? read({ jobs: [] }) : { jobs: [] }
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      if (method === "provider.models.query") return { models: [], next: null }
+      if (method === "session.model.preview") return { model: { providerId: "p", modelId: "m" } }
+      return {}
+    })
+
+    try {
+      await render(createElement(WorkspaceApp))
+      await waitForDom(container, () =>
+        [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")].some((button) => button.textContent?.trim() === "Branch s-3"),
+      )
+      expect(chat.views["s-1"]?.status).toBe("loading")
+      expect(chat.views["s-1"]?.lines).toEqual([])
+      expect(branchCalls.sort()).toEqual(["s-1", "s-2", "s-3"])
+      expect([...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")].map((button) => button.textContent?.trim())).toEqual([
+        "Branch s-2",
+        "Branch s-1",
+        "Branch s-3",
+      ])
+
+      const secondRow = container.querySelector<HTMLButtonElement>('.rw-directory-session[aria-label="Session failing"]')!
+      await act(async () => {
+        secondRow.click()
+        await waitForState(() => chat.views["s-2"]?.status === "failed")
+      })
+      expect(chat.views["s-2"]?.lines.map((line) => line.id)).toEqual([ROOT_BRANCH_ID])
+
+      branchCalls.length = 0
+      await act(async () => {
+        connection.phase = "reconnecting"
+      })
+      await act(async () => {
+        connection.phase = "connected"
+      })
+      await waitForDom(container, () =>
+        [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")].some((button) => button.textContent?.trim() === "Branch s-3"),
+      )
+      expect(branchCalls.sort()).toEqual(["s-1", "s-2", "s-3"])
+      expect([...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")].map((button) => button.textContent?.trim())).toEqual([
+        "Branch s-2",
+        "Branch s-1",
+        "Branch s-3",
+      ])
+    } finally {
+      await act(async () => {
+        root.unmount()
+      })
+      root = createRoot(container)
+      attachHeld.resolve()
+      chat.forget("s-2")
+    }
+  })
 })
