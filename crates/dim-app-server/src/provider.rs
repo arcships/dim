@@ -4024,20 +4024,18 @@ impl RecoverModelConnection for PluginRecovery {
         &'a self,
         request: &'a ModelRequest,
         cancel: CancellationToken,
-    ) -> Option<HostFuture<'a, ()>> {
+    ) -> Option<HostFuture<'a, bool>> {
         let metadata = request.metadata.as_ref()?;
         let binding = metadata.execution_authorization.as_ref()?;
         Some(Box::pin(async move {
-            let denied = || {
-                HostError::classified(
-                    HostErrorKind::InvalidRequest,
-                    "Store execution authorization no longer matches the account or model",
-                )
-            };
-            let (submission, _) = binding.split_once('.').ok_or_else(denied)?;
-            let session = metadata.session_id.as_deref().ok_or_else(denied)?;
             let account = &self.lease.account;
-            let view = account.account.as_ref().ok_or_else(denied)?;
+            let (Some((submission, _)), Some(session), Some(view)) = (
+                binding.split_once('.'),
+                metadata.session_id.as_deref(),
+                account.account.as_ref(),
+            ) else {
+                return Ok(false);
+            };
             let identity = crate::managed_provider::StoreExecutionIdentity {
                 owner: format!("{}/{}", account.credential_epoch, account.generation),
                 issuer: view.issuer.clone(),
@@ -4048,13 +4046,24 @@ impl RecoverModelConnection for PluginRecovery {
                 model_id: request.model_id.clone(),
             };
             if *binding != store_execution_id(submission, session, &target, &identity) {
-                return Err(denied());
+                return Ok(false);
             }
-            self.owner
+            match self
+                .owner
                 .oauth
                 .authorize_store_execution(&self.lease, &target, &identity, &cancel)
                 .await
-                .map_err(|_| denied())
+            {
+                Ok(()) => Ok(true),
+                Err(error) => match error.code {
+                    "execution_authorization_denied"
+                    | "account_changed"
+                    | "account_required"
+                    | "account_identity_rejected" => Ok(false),
+                    "account_cancelled" => Err(HostError::Cancelled(error.message.into())),
+                    _ => Err(failure(error)),
+                },
+            }
         }))
     }
 

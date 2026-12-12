@@ -2,11 +2,11 @@ use super::*;
 use crate::mcp_identity::ToolIdentities;
 use crate::session_tree::ended_head;
 use crate::tree_protocol as wire;
+use dim_agent_capabilities::history::read_configuration;
 use dim_agent_capabilities::host::{SessionFileErrorCode, SessionFiles, cancelled_on};
 use dim_agent_capabilities::images::RequestImageBudget;
 use dim_agent_capabilities::input_queue::{
     SubmitCheckAnswer, SubmitCheckError, SubmitCheckRequest, SubmitChecks, SubmitEntry,
-    read_configuration,
 };
 use dim_agent_capabilities::prompt::Prompt;
 use dim_agent_capabilities::timeline_tree::TimelineTree;
