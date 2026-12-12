@@ -858,13 +858,8 @@ pub fn migrate_store_prepare_with_fault(
             )));
         }
     };
-    prepare_store(
-        &path,
-        OfflineMigration::Allow,
-        fault,
-        progress,
-        MigrationCancel::default(),
-    )
+    let progress = MigrationProgress::new(progress);
+    prepare_store_with_progress(&path, OfflineMigration::Allow, fault, &progress)
 }
 
 fn migrate_store_locked(
@@ -988,17 +983,6 @@ fn migration_fault_point(fault: Option<fn(&str) -> Result<()>>, stage: &'static 
         fault(stage)?;
     }
     Ok(())
-}
-
-pub(super) fn prepare_store(
-    path: &Path,
-    offline_migration: OfflineMigration,
-    fault: Option<fn(&str) -> Result<()>>,
-    progress: Option<ExternalProgress>,
-    cancel: MigrationCancel,
-) -> Result<()> {
-    let progress = MigrationProgress::with_cancel(progress, cancel);
-    prepare_store_with_progress(path, offline_migration, fault, &progress)
 }
 
 pub(super) fn prepare_store_with_progress(

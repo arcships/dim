@@ -11234,11 +11234,13 @@ async fn a_slow_format_57_migration_still_hands_a_full_budget_to_modality() {
     std::fs::create_dir_all(&socket_dir).unwrap();
 
     let downstream_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut config = dim_app_server::ServerConfig::default();
-    config.database_path = Some(database.clone());
-    config.product_home = Some(directory.path().join("product"));
-    config.startup_timeout = Duration::from_secs(1);
-    config.testing_migration_fault = Some(stall_before_quick_check);
+    let config = dim_app_server::ServerConfig {
+        database_path: Some(database.clone()),
+        product_home: Some(directory.path().join("product")),
+        startup_timeout: Duration::from_secs(1),
+        testing_migration_fault: Some(stall_before_quick_check),
+        ..Default::default()
+    };
     let ran = downstream_ran.clone();
     let server = tokio::time::timeout(
         Duration::from_secs(120),

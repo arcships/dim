@@ -1656,8 +1656,7 @@ impl SqliteStorage {
             super::OfflineMigration::Allow,
             || Ok(()),
             None,
-            None,
-            super::migrate::MigrationCancel::default(),
+            super::migrate::MigrationProgress::new(None),
         )
     }
 
@@ -1667,9 +1666,8 @@ impl SqliteStorage {
         session_postgres_store: Option<&str>,
         offline_migration: super::OfflineMigration,
         admit_target: impl FnOnce() -> Result<()>,
-        startup_progress: Option<ExternalProgress>,
         migration_fault: Option<fn(&str) -> Result<()>>,
-        migration_cancel: super::migrate::MigrationCancel,
+        migration_progress: super::migrate::MigrationProgress,
     ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
@@ -1700,8 +1698,6 @@ impl SqliteStorage {
             }
         };
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
-        let migration_progress =
-            super::migrate::MigrationProgress::with_cancel(startup_progress, migration_cancel);
         migration_progress.cancel().checkpoint()?;
         if let Err(failure) = super::migrate::prepare_store_with_progress(
             &path,
@@ -2872,9 +2868,8 @@ impl Plugin for SqliteStoragePlugin {
                     Some(pg) => runtime.block_on(pg.admit()),
                     None => Ok(()),
                 },
-                startup_progress,
                 migration_fault,
-                migration_cancel,
+                super::migrate::MigrationProgress::with_cancel(startup_progress, migration_cancel),
             );
             let _ = opened.send(result);
         });

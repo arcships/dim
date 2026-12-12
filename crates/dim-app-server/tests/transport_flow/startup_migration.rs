@@ -316,9 +316,11 @@ async fn a_migrating_store_with_progress_outlives_a_small_startup_timeout() {
     let database = directory.path().join("dimcode.sqlite");
     make_v61_store(&database, 16_000).await;
 
-    let mut config = ServerConfig::default();
-    config.database_path = Some(database);
-    config.startup_timeout = Duration::from_millis(600);
+    let config = ServerConfig {
+        database_path: Some(database),
+        startup_timeout: Duration::from_millis(600),
+        ..ServerConfig::default()
+    };
     let server = tokio::time::timeout(
         Duration::from_secs(120),
         try_launch_server(socket_dir_in(socket_dir.path()), config),
@@ -343,9 +345,11 @@ async fn a_store_that_needs_no_migration_starts_within_the_same_budget() {
     existing.close().await.unwrap();
     assert_eq!(stored_format(&database), Some(64));
 
-    let mut config = ServerConfig::default();
-    config.database_path = Some(database.clone());
-    config.startup_timeout = Duration::from_secs(5);
+    let config = ServerConfig {
+        database_path: Some(database.clone()),
+        startup_timeout: Duration::from_secs(5),
+        ..ServerConfig::default()
+    };
     let started = std::time::Instant::now();
     let server = tokio::time::timeout(
         Duration::from_secs(30),
@@ -470,11 +474,13 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
     make_v61_store(&database, 64).await;
     assert_eq!(stored_format(&database), Some(61));
 
-    let mut config = ServerConfig::default();
-    config.database_path = Some(database.clone());
-    config.output_root = Some(directory.path().join("output"));
-    config.startup_timeout = Duration::from_millis(500);
-    config.testing_migration_fault = Some(stalls_after_copy);
+    let config = ServerConfig {
+        database_path: Some(database.clone()),
+        output_root: Some(directory.path().join("output")),
+        startup_timeout: Duration::from_millis(500),
+        testing_migration_fault: Some(stalls_after_copy),
+        ..ServerConfig::default()
+    };
     let started = std::time::Instant::now();
     let failure = match try_launch_server(socket_dir_in(socket_dir.path()), config).await {
         Ok(server) => {
@@ -508,9 +514,11 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
         "the cancelled migration must clean its staging database before releasing the lease"
     );
 
-    let mut restart = ServerConfig::default();
-    restart.database_path = Some(database.clone());
-    restart.output_root = Some(directory.path().join("output"));
+    let restart = ServerConfig {
+        database_path: Some(database.clone()),
+        output_root: Some(directory.path().join("output")),
+        ..ServerConfig::default()
+    };
     let server = tokio::time::timeout(
         Duration::from_secs(30),
         try_launch_server(socket_dir_in(socket_dir.path()), restart),
@@ -629,9 +637,11 @@ async fn a_large_store_with_a_fast_row_copy_still_outlives_a_small_startup_timeo
     make_v61_store_with_delta(&database, 30, |_| "x".repeat(4 * 1024 * 1024)).await;
 
     let socket_dir = tempfile::tempdir().unwrap();
-    let mut config = ServerConfig::default();
-    config.database_path = Some(database);
-    config.startup_timeout = Duration::from_secs(1);
+    let config = ServerConfig {
+        database_path: Some(database),
+        startup_timeout: Duration::from_secs(1),
+        ..ServerConfig::default()
+    };
     let server = tokio::time::timeout(
         Duration::from_secs(120),
         try_launch_server(socket_dir_in(socket_dir.path()), config),
@@ -655,11 +665,13 @@ async fn a_lease_covers_the_post_commit_verification_of_the_installed_store() {
     let database = directory.path().join("dimcode.sqlite");
     make_v61_store(&database, 64).await;
 
-    let mut config = ServerConfig::default();
-    config.database_path = Some(database);
-    config.output_root = Some(directory.path().join("output"));
-    config.startup_timeout = Duration::from_millis(800);
-    config.testing_migration_fault = Some(stalls_before_quick_check);
+    let config = ServerConfig {
+        database_path: Some(database),
+        output_root: Some(directory.path().join("output")),
+        startup_timeout: Duration::from_millis(800),
+        testing_migration_fault: Some(stalls_before_quick_check),
+        ..ServerConfig::default()
+    };
     let server = tokio::time::timeout(
         Duration::from_secs(60),
         try_launch_server(socket_dir_in(socket_dir.path()), config),
