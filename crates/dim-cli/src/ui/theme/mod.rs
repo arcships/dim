@@ -267,4 +267,138 @@ mod tests {
         let activity = parse_hex(&theme.palette.activity).unwrap();
         assert!(contrast::contrast_ratio(activity, white) >= COLORED_TEXT.ratio);
     }
+
+    #[test]
+    fn scrollbar_colors_derive_rgb_for_truecolor_and_fall_back_for_lower_color_modes() {
+        let track_min = 1.25;
+        let thumb_min = NON_TEXT.ratio;
+        let thumb_track_min = 2.0;
+
+        for (appearance, backgrounds, ids) in [
+            (
+                Appearance::Light,
+                ["#ffffff", "#f5f5f5", "#fdf6e3", "#d0d0d0", "#767676"],
+                ["system", "dim-light", "monokai-light"],
+            ),
+            (
+                Appearance::Dark,
+                ["#000000", "#0a0a0a", "#1e1e1e", "#002b36", "#757575"],
+                ["system", "dim-dark", "monokai-dark"],
+            ),
+        ] {
+            for bg_hex in backgrounds {
+                let bg = parse_hex(bg_hex).unwrap();
+                for id in ids {
+                    let theme = Theme::named(id, ColorMode::TrueColor, appearance, Some(bg_hex));
+                    let thumb_spec = ansi::spec(&theme.palette.scroll_thumb);
+                    let track_spec = ansi::spec(&theme.palette.scroll_track);
+                    assert!(
+                        matches!(thumb_spec, Some(ansi::Spec::Rgb(..))),
+                        "{id} {appearance:?} {bg_hex}: thumb={}",
+                        theme.palette.scroll_thumb
+                    );
+                    assert!(
+                        matches!(track_spec, Some(ansi::Spec::Rgb(..))),
+                        "{id} {appearance:?} {bg_hex}: track={}",
+                        theme.palette.scroll_track
+                    );
+                    let thumb = parse_hex(&theme.palette.scroll_thumb).unwrap();
+                    let track = parse_hex(&theme.palette.scroll_track).unwrap();
+                    assert!(
+                        contrast::contrast_ratio(track, bg) >= track_min,
+                        "{id} {appearance:?} {bg_hex}: track={}",
+                        theme.palette.scroll_track
+                    );
+                    assert!(
+                        contrast::contrast_ratio(thumb, bg) >= thumb_min,
+                        "{id} {appearance:?} {bg_hex}: thumb={}",
+                        theme.palette.scroll_thumb
+                    );
+                    assert!(
+                        contrast::contrast_ratio(thumb, track) >= thumb_track_min,
+                        "{id} {appearance:?} {bg_hex}: thumb={} track={}",
+                        theme.palette.scroll_thumb,
+                        theme.palette.scroll_track
+                    );
+                }
+            }
+        }
+
+        let white = Theme::system(ColorMode::TrueColor, Appearance::Light, Some("#ffffff"));
+        let cream = Theme::system(ColorMode::TrueColor, Appearance::Light, Some("#fdf6e3"));
+        assert_ne!(white.palette.scroll_track, cream.palette.scroll_track);
+        let near_black = Theme::named(
+            "dim-dark",
+            ColorMode::TrueColor,
+            Appearance::Dark,
+            Some("#0a0a0a"),
+        );
+        let charcoal = Theme::named(
+            "dim-dark",
+            ColorMode::TrueColor,
+            Appearance::Dark,
+            Some("#1e1e1e"),
+        );
+        assert_ne!(near_black.palette.scroll_track, charcoal.palette.scroll_track);
+
+        for (id, appearance, expected_bg) in [
+            ("system", Appearance::Light, "#f5f5f5"),
+            ("system", Appearance::Dark, "#0a0a0a"),
+        ] {
+            let theme = Theme::named(id, ColorMode::TrueColor, appearance, None);
+            let bg = parse_hex(expected_bg).unwrap();
+            let thumb = parse_hex(&theme.palette.scroll_thumb).expect("rgb thumb");
+            let track = parse_hex(&theme.palette.scroll_track).expect("rgb track");
+            assert!(contrast::contrast_ratio(track, bg) >= track_min);
+            assert!(contrast::contrast_ratio(thumb, bg) >= thumb_min);
+            assert!(contrast::contrast_ratio(thumb, track) >= thumb_track_min);
+        }
+        for entry in themes::THEMES {
+            let appearance = if entry.dark {
+                Appearance::Dark
+            } else {
+                Appearance::Light
+            };
+            let theme = Theme::named(entry.id, ColorMode::TrueColor, appearance, None);
+            let bg = parse_hex(entry.background).unwrap();
+            let thumb = parse_hex(&theme.palette.scroll_thumb).expect("rgb thumb");
+            let track = parse_hex(&theme.palette.scroll_track).expect("rgb track");
+            assert!(contrast::contrast_ratio(track, bg) >= track_min);
+            assert!(contrast::contrast_ratio(thumb, bg) >= thumb_min);
+            assert!(contrast::contrast_ratio(thumb, track) >= thumb_track_min);
+        }
+
+        let mut env = detect::Env::new();
+        env.insert("COLORTERM".into(), "truecolor".into());
+        let (id, light) = Theme::detect(&env, true, Some("#ffffff"));
+        assert_eq!(id, "system");
+        assert!(matches!(ansi::spec(&light.palette.scroll_track), Some(ansi::Spec::Rgb(..))));
+        let (id, dark) = Theme::detect(&env, true, Some("#1e1e1e"));
+        assert_eq!(id, "dim-dark");
+        assert!(matches!(ansi::spec(&dark.palette.scroll_thumb), Some(ansi::Spec::Rgb(..))));
+
+        for mode in [ColorMode::Ansi256, ColorMode::Ansi16] {
+            for (appearance, bg, ids) in [
+                (Appearance::Light, Some("#ffffff"), ["system", "dim-light", "monokai-light"]),
+                (Appearance::Dark, Some("#1e1e1e"), ["system", "dim-dark", "monokai-dark"]),
+            ] {
+                let raw = palette::terminal_palette(mode, appearance);
+                assert_eq!(raw.scroll_track, "dim");
+                assert_eq!(raw.scroll_thumb, "default");
+                for id in ids {
+                    for background in [None, bg] {
+                        let theme = Theme::named(id, mode, appearance, background);
+                        assert_eq!(
+                            theme.palette.scroll_track, "dim",
+                            "{id} {mode:?} {appearance:?} {background:?}"
+                        );
+                        assert_eq!(
+                            theme.palette.scroll_thumb, "default",
+                            "{id} {mode:?} {appearance:?} {background:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

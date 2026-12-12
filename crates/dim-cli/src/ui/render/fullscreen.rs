@@ -4098,6 +4098,268 @@ mod tests {
         assert_eq!(plain(scrollbar(4, 8, 1, &palette).unwrap()), "▄█▄ ");
     }
 
+    #[derive(Clone, Default)]
+    struct StyledCell {
+        ch: char,
+        fg: Option<String>,
+        has_bg: bool,
+        faint: bool,
+    }
+
+    fn capture_styled_cells(bytes: &[u8], cols: usize, rows: usize) -> Vec<Vec<StyledCell>> {
+        use unicode_width::UnicodeWidthChar;
+        let blank = StyledCell {
+            ch: ' ',
+            ..StyledCell::default()
+        };
+        let mut grid = vec![vec![blank; cols]; rows];
+        let mut row = 0usize;
+        let mut col = 0usize;
+        let mut fg: Option<String> = None;
+        let mut has_bg = false;
+        let mut faint = false;
+        let text = String::from_utf8_lossy(bytes);
+        let chars: Vec<char> = text.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'[') {
+                let mut end = i + 2;
+                while end < chars.len() && !('\u{40}'..='\u{7e}').contains(&chars[end]) {
+                    end += 1;
+                }
+                if end >= chars.len() {
+                    break;
+                }
+                let params: String = chars[i + 2..end].iter().collect();
+                let final_byte = chars[end];
+                i = end + 1;
+                if params.starts_with('?') {
+                    continue;
+                }
+                let nums: Vec<usize> = if params.is_empty() {
+                    vec![0]
+                } else {
+                    params.split(';').map(|p| p.parse().unwrap_or(0)).collect()
+                };
+                match final_byte {
+                    'H' | 'f' => {
+                        let r = nums.first().copied().filter(|&n| n > 0).unwrap_or(1);
+                        let c = nums.get(1).copied().filter(|&n| n > 0).unwrap_or(1);
+                        row = (r - 1).min(rows - 1);
+                        col = (c - 1).min(cols - 1);
+                    }
+                    'G' => {
+                        let c = nums.first().copied().filter(|&n| n > 0).unwrap_or(1);
+                        col = (c - 1).min(cols - 1);
+                    }
+                    'K' => {
+                        let mode = nums.first().copied().unwrap_or(0);
+                        let range = match mode {
+                            1 => 0..(col + 1).min(cols),
+                            2 => 0..cols,
+                            _ => col.min(cols)..cols,
+                        };
+                        for cell in &mut grid[row][range] {
+                            *cell = StyledCell {
+                                ch: ' ',
+                                fg: fg.clone(),
+                                has_bg,
+                                faint,
+                            };
+                        }
+                    }
+                    'm' => {
+                        let mut k = 0;
+                        while k < nums.len() {
+                            match nums[k] {
+                                0 => {
+                                    fg = None;
+                                    has_bg = false;
+                                    faint = false;
+                                    k += 1;
+                                }
+                                2 => {
+                                    faint = true;
+                                    k += 1;
+                                }
+                                22 => {
+                                    faint = false;
+                                    k += 1;
+                                }
+                                7 => {
+                                    has_bg = true;
+                                    k += 1;
+                                }
+                                27 => {
+                                    has_bg = false;
+                                    k += 1;
+                                }
+                                30..=37 | 90..=97 => {
+                                    fg = Some(nums[k].to_string());
+                                    k += 1;
+                                }
+                                39 => {
+                                    fg = None;
+                                    k += 1;
+                                }
+                                40..=47 | 100..=107 => {
+                                    has_bg = true;
+                                    k += 1;
+                                }
+                                49 => {
+                                    has_bg = false;
+                                    k += 1;
+                                }
+                                38 if nums.get(k + 1) == Some(&5) && k + 2 < nums.len() => {
+                                    fg = Some(format!("38;5;{}", nums[k + 2]));
+                                    k += 3;
+                                }
+                                38 if nums.get(k + 1) == Some(&2) && k + 4 < nums.len() => {
+                                    let (r, g, b) = (nums[k + 2], nums[k + 3], nums[k + 4]);
+                                    fg = Some(format!("38;2;{r};{g};{b}"));
+                                    k += 5;
+                                }
+                                48 if nums.get(k + 1) == Some(&5) && k + 2 < nums.len() => {
+                                    has_bg = true;
+                                    k += 3;
+                                }
+                                48 if nums.get(k + 1) == Some(&2) && k + 4 < nums.len() => {
+                                    has_bg = true;
+                                    k += 5;
+                                }
+                                _ => k += 1,
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if chars[i] == '\x1b' {
+                i += 2;
+                continue;
+            }
+            let ch = chars[i];
+            i += 1;
+            let width = ch.width().unwrap_or(0);
+            if width > 0 && col < cols {
+                grid[row][col] = StyledCell {
+                    ch,
+                    fg: fg.clone(),
+                    has_bg,
+                    faint,
+                };
+                col += width;
+            }
+        }
+        grid
+    }
+
+    #[test]
+    fn scrollbar_renders_foreground_thin_lines_without_right_edge_background() {
+        let mut doc = Doc::new();
+        for i in 0..10 {
+            doc.say(&[&format!("\x1b[48;2;230;230;230mrow {i}")]);
+        }
+        let last_col = SIZE.0 as usize - 1;
+        for mode in [ColorMode::TrueColor, ColorMode::Ansi256, ColorMode::Ansi16] {
+            for (appearance, bg, ids) in [
+                (Appearance::Light, Some("#ffffff"), ["system", "dim-light"]),
+                (Appearance::Dark, Some("#1e1e1e"), ["system", "dim-dark"]),
+            ] {
+                for id in ids {
+                    let theme = crate::ui::theme::Theme::named(id, mode, appearance, bg);
+                    let mut screen = FullScreen::new(SIZE, false);
+                    let bytes = screen.render(&frame(&[], &DOCK), SIZE, &theme.palette, &doc);
+                    assert!(screen.pinned.is_none());
+                    let grid = capture_styled_cells(&bytes, SIZE.0 as usize, SIZE.1 as usize);
+                    let edge: Vec<&StyledCell> = (0..6).map(|y| &grid[y][last_col]).collect();
+                    assert!(
+                        edge.iter().all(|cell| !cell.has_bg),
+                        "{id} {mode:?} {appearance:?}: rightmost column must not paint background"
+                    );
+                    assert!(
+                        edge.iter().all(|cell| matches!(cell.ch, '│' | '┃')),
+                        "{id} {mode:?} {appearance:?}: {:?}",
+                        edge.iter().map(|c| c.ch).collect::<String>()
+                    );
+                    assert_eq!(edge[0].ch, '│');
+                    assert_eq!(edge[5].ch, '┃');
+                    match mode {
+                        ColorMode::TrueColor => {
+                            assert!(
+                                edge.iter().all(|cell| {
+                                    cell.fg
+                                        .as_deref()
+                                        .is_some_and(|fg| fg.starts_with("38;2;"))
+                                }),
+                                "{id} {appearance:?}: expected RGB foreground"
+                            );
+                            assert_ne!(edge[0].fg, edge[5].fg);
+                        }
+                        ColorMode::Ansi256 | ColorMode::Ansi16 => {
+                            for cell in &edge {
+                                assert!(
+                                    cell.fg.is_none(),
+                                    "{id} {mode:?} {appearance:?}: unexpected fg {:?}",
+                                    cell.fg
+                                );
+                                assert_eq!(cell.faint, cell.ch == '│');
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_overlay_dims_the_scrollbar_along_with_the_transcript() {
+        let mut doc = Doc::new();
+        for i in 0..10 {
+            doc.say(&[&format!("row {i}")]);
+        }
+        let last_col = SIZE.0 as usize - 1;
+        for (mode, appearance, id, bg) in [
+            (ColorMode::TrueColor, Appearance::Light, "system", Some("#ffffff")),
+            (ColorMode::TrueColor, Appearance::Dark, "dim-dark", Some("#1e1e1e")),
+            (ColorMode::Ansi256, Appearance::Light, "system", Some("#ffffff")),
+            (ColorMode::Ansi16, Appearance::Dark, "system", None),
+        ] {
+            let theme = crate::ui::theme::Theme::named(id, mode, appearance, bg);
+            let mut screen = FullScreen::new(SIZE, false);
+            let mut f = frame(&[], &DOCK);
+            f.overlay = Some(Overlay {
+                rows: vec!["┌──┐".into(), "│> │".into(), "└──┘".into()],
+                cursor: Some((1, 2)),
+            });
+            let bytes = screen.render(&f, SIZE, &theme.palette, &doc);
+            let grid = capture_styled_cells(&bytes, SIZE.0 as usize, SIZE.1 as usize);
+            for (y, row) in grid.iter().enumerate().take(6) {
+                let cell = &row[last_col];
+                assert!(
+                    matches!(cell.ch, '│' | '┃'),
+                    "{mode:?} {appearance:?} row {y}: {:?}",
+                    cell.ch
+                );
+                assert!(
+                    cell.faint,
+                    "{mode:?} {appearance:?} row {y} scrollbar cell should be faint under overlay"
+                );
+                assert!(
+                    !cell.has_bg,
+                    "{mode:?} {appearance:?} row {y} scrollbar cell should have no background"
+                );
+            }
+            f.overlay = None;
+            let after = screen.render(&f, SIZE, &theme.palette, &doc);
+            let grid = capture_styled_cells(&after, SIZE.0 as usize, SIZE.1 as usize);
+            assert_eq!(grid[5][last_col].ch, '┃');
+            assert!(!grid[5][last_col].faint);
+            assert!(!grid[5][last_col].has_bg);
+        }
+    }
+
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
