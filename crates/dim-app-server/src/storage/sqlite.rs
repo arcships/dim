@@ -3031,6 +3031,11 @@ async fn close_storage_within_budget_times_out_while_keeping_the_lease_locked() 
 
     let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
     struct HoldOnDrop(Arc<(Mutex<(bool, bool)>, Condvar)>);
+    impl HoldOnDrop {
+        fn keep(&self) -> i64 {
+            1
+        }
+    }
     impl Drop for HoldOnDrop {
         fn drop(&mut self) {
             let (lock, cv) = &*self.0;
@@ -3061,10 +3066,7 @@ async fn close_storage_within_budget_times_out_while_keeping_the_lease_locked() 
                 "dim_test_hold_close",
                 0,
                 rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-                move |_| {
-                    let _keep = &hold;
-                    Ok(1i64)
-                },
+                move |_| Ok(hold.keep()),
             )
             .unwrap();
     }

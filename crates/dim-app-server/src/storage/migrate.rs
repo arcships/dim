@@ -650,13 +650,14 @@ fn choose_backup_path(path: &Path, from: u32) -> PathBuf {
     if backup_slot_free(&timestamped) {
         return timestamped;
     }
-    for attempt in 1u64.. {
+    let mut attempt = 1u64;
+    loop {
         let candidate = sibling_with_suffix(path, &format!(".v{from}.{stamp}-{attempt}.bak"));
         if backup_slot_free(&candidate) {
             return candidate;
         }
+        attempt += 1;
     }
-    unreachable!()
 }
 
 fn create_backup(path: &Path, backup_path: &Path, progress: &MigrationProgress) -> Result<()> {
@@ -983,7 +984,8 @@ pub fn migrate_store_prepare_with_fault(
         }
     };
     let progress = MigrationProgress::new(progress);
-    prepare_store_with_progress(&path, OfflineMigration::Allow, fault, &progress).map(|_| ())
+    prepare_store_with_progress(&path, OfflineMigration::Allow, fault, &progress)?;
+    Ok(())
 }
 
 fn migrate_store_locked(
@@ -1771,6 +1773,11 @@ fn cancel_does_not_block_on_a_closing_connection_interrupt_lock() {
 
     let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
     struct HoldOnDrop(Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>);
+    impl HoldOnDrop {
+        fn keep(&self) -> i64 {
+            1
+        }
+    }
     impl Drop for HoldOnDrop {
         fn drop(&mut self) {
             let (lock, cv) = &*self.0;
@@ -1798,10 +1805,7 @@ fn cancel_does_not_block_on_a_closing_connection_interrupt_lock() {
             "dim_test_hold_close",
             0,
             rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
-            move |_| {
-                let _keep = &hold;
-                Ok(1i64)
-            },
+            move |_| Ok(hold.keep()),
         )
         .unwrap();
 
