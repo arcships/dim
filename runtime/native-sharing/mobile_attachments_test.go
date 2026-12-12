@@ -54,7 +54,8 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 	dir := t.TempDir()
 	ticket := accountTicket{AccountID: "owner", ComputerID: "host", ClientDeviceID: "phone", AuthorizedClientID: "grant", Generation: "g1", ClientPolicy: policy}
 	data := []byte{0, 10, 255, 128, 9}
-	var imports, sends atomic.Int32
+	var imports, sends, attempts atomic.Int32
+	var lookupUnavailable atomic.Bool
 	nativeID := newMobileInputStore(dir, ticket).nativeID(uuid.MustParse(fixtureInputID)).String()
 	expectReceipt := fmt.Sprintf(`{"status":"accepted","event":{"id":"written","type":"input","name":"message","data":{"submission_id":%q}}}`, nativeID)
 	authorizedReceipt := strings.Replace(expectReceipt, `"status":"accepted"`, `"status":"accepted","executionAuthorized":true`, 1)
@@ -64,12 +65,18 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 		dispatch = mobileIOSSubmitMethod
 	}
 	handle := func(request mobileInputTestRequest) string {
-		if policy != nil && request.Method == "session.input_lookup" {
+		if request.Method == "session.input_lookup" {
 			var lookup v4MobileInputLookup
 			if err := json.Unmarshal(request.Params, &lookup); err != nil || lookup.UUID != nativeID ||
-				lookup.SessionID != "s" || lookup.BranchID != "real-branch" || sends.Load() != 1 {
+				lookup.SessionID != "s" || lookup.BranchID != "real-branch" {
 				t.Errorf("lookup lost the submitted attachment identity: %+v, %v", lookup, err)
 				return ""
+			}
+			if lookupUnavailable.Load() {
+				return `{"code":-32000,"data":{"appError":"service_reloading"}}`
+			}
+			if sends.Load() == 0 {
+				return `{"status":"unknown"}`
 			}
 			if authorized.Load() {
 				return authorizedReceipt
@@ -86,6 +93,9 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 		}
 		if policy != nil && (input.Identity.Owner != "credential/1" || input.Identity.Issuer != policy.Issuer || input.Identity.Subject != policy.Subject) {
 			t.Errorf("Store attachment lost its execution authority: %+v", input.Identity)
+			return ""
+		}
+		if attempts.Add(1) == 1 {
 			return ""
 		}
 		sends.Add(1)
@@ -168,6 +178,22 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 		failure.Data.Kind != "attachment_staging_expired" || failure.Data.NextOffset == nil || *failure.Data.NextOffset != 2 {
 		t.Fatalf("acknowledged an earlier chunk without its bytes: %+v", failure)
 	}
+	if got := inputTestCall(t, reconnected, "session.send_input", params); got.State != "unknown" || attempts.Load() != 1 {
+		t.Fatalf("lost submission settled unexpectedly: %+v", got)
+	}
+	status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
+	reconnected = configure(ticket)
+	if got := inputTestCall(t, reconnected, "session.send_status", status); got.State != "unknown" || attempts.Load() != 1 {
+		t.Fatalf("status dispatched a missing input: %+v", got)
+	}
+	lookupUnavailable.Store(true)
+	if got := inputTestCall(t, reconnected, "session.send_input", params); got.State != "unknown" || attempts.Load() != 1 {
+		t.Fatalf("unavailable lookup was treated as proof of absence: %+v", got)
+	}
+	lookupUnavailable.Store(false)
+	if got := inputTestCall(t, replaced, "session.send_input", params); got.State != "unknown" || attempts.Load() != 1 {
+		t.Fatalf("retried on another branch: %+v", got)
+	}
 	if policy != nil {
 		if got := inputTestCall(t, reconnected, "session.send_input", params); got.State != "unknown" {
 			t.Fatalf("Store attachment was acknowledged before authorization: %+v", got)
@@ -180,7 +206,10 @@ func checkMobileAttachmentRecovery(t *testing.T, policy *accountIOSPolicy) {
 			t.Fatalf("attached input receipt: %+v", got)
 		}
 	}
-	if imports.Load() != 1 || sends.Load() != 1 {
+	if got := inputTestCall(t, configure(ticket), "session.send_status", status); got.Event != "written" || got.State != "accepted" {
+		t.Fatalf("original receipt missing after recovery: %+v", got)
+	}
+	if imports.Load() != 1 || sends.Load() != 1 || attempts.Load() != 2 {
 		t.Fatalf("imported %d times, submitted %d times", imports.Load(), sends.Load())
 	}
 }
@@ -249,11 +278,15 @@ func TestMobileAttachmentExpiredStagingRestartsWithoutCreatingASession(t *testin
 }
 
 func TestMobileAttachmentCreationStagesBeforeCreatingAndWaitsForImport(t *testing.T) {
-	t.Run("confirmed", func(t *testing.T) { testMobileAttachmentCreatedInput(t, false) })
-	t.Run("lost receipt", func(t *testing.T) { testMobileAttachmentCreatedInput(t, true) })
+	for _, interruption := range []string{"none", "session.create", "session.attach", "import", "session.submit"} {
+		t.Run(interruption, func(t *testing.T) { testMobileAttachmentCreatedInput(t, interruption) })
+	}
 }
 
-func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
+func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
+	lostReceipt := interruption == "import"
+	var interrupted atomic.Bool
+	var firstLaunch atomic.Value
 	dir := t.TempDir()
 	workspace := filepath.Join(dir, "project")
 	hash, _ := mobileWorkspaceIdentity(workspace)
@@ -264,17 +297,45 @@ func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
 		case "session.workspace.summaries":
 			return fmt.Sprintf(`{"workspaces":[{"cwd":%q,"nonAcpSessionCount":1}]}`, workspace)
 		case "session.create":
-			created.Add(1)
+			var launch v4MobileCreate
+			if json.Unmarshal(request.Params, &launch) != nil || launch.LaunchID == "" ||
+				launch.Model == nil || launch.Model.Model != "model" || launch.Preferences == nil ||
+				launch.Preferences.ReasoningEffort != "high" || launch.Preferences.ServiceTier != "priority" ||
+				launch.Worktree == nil || launch.Worktree.Base != "main" {
+				t.Errorf("missing original launch choices: %s", request.Params)
+				return ""
+			}
+			if previous := firstLaunch.Load(); previous == nil {
+				firstLaunch.Store(string(request.Params))
+				created.Add(1)
+			} else if previous != string(request.Params) || interruption != "session.create" {
+				t.Errorf("unexpected replay or changed launch: %s", request.Params)
+				return ""
+			}
+			if interruption == request.Method && interrupted.CompareAndSwap(false, true) {
+				return ""
+			}
 			return `{"sessionId":"new"}`
 		case "session.catalog":
 			return fmt.Sprintf(`{"sessions":[{"sessionId":"new","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
 		case "session.detach":
 			return "{}"
 		case "session.attach":
+			if interruption == request.Method && interrupted.CompareAndSwap(false, true) {
+				return ""
+			}
 			return fmt.Sprintf(`{"sessionId":"new","cwd":%q,"defaultBranch":{"branchId":"main","sequence":0}}`, workspace)
 		case "session.history.mobile":
 			return `{"items":[],"through":0,"nextAfter":0,"done":true,"historySource":"live_owner","execution":"idle"}`
+		case "session.input_lookup":
+			if interruption != "session.submit" || submitted.Load() != 0 {
+				t.Errorf("unexpected lookup: %s", request.Params)
+			}
+			return `{"status":"unknown"}`
 		case "session.submit":
+			if interruption == request.Method && interrupted.CompareAndSwap(false, true) {
+				return ""
+			}
 			submitted.Add(1)
 			var input v4MobileSubmit
 			if lostReceipt || imported.Load() != 1 || json.Unmarshal(request.Params, &input) != nil ||
@@ -293,6 +354,8 @@ func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
 	}
 	configure := func() *mobileBusiness {
 		b := inputTestBusiness(t, store, handle)
+		b.controls = []string{mobileInputResumeCapability, mobileCreatePreferencesCapability, mobileCreateWorktreeCapability}
+		b.active = nil
 		b.attachments = &mobileAttachmentStore{dir}
 		b.fileImport = func(_ context.Context, header mobileNativeUploadHeader, _ io.Reader, _ func(context.Context) error) (mobileNativeFile, bool, error) {
 			imported.Add(1)
@@ -323,7 +386,36 @@ func testMobileAttachmentCreatedInput(t *testing.T, lostReceipt bool) {
 		t.Fatalf("an unknown workspace was admitted: %+v", failure)
 	}
 	ref, _ := json.Marshal(mobileInputAttachment{staged.ID, "file.txt", "text/plain", uint64(len(data))})
-	params := fmt.Sprintf(`{"target":{"workspaceId":%q},"clientMessageId":%q,"message":"keep this draft","attachments":[%s]}`, hash, fixtureInputID, ref)
+	params := fmt.Sprintf(`{"target":{"workspaceId":%q,"model":{"providerId":"route","modelId":"model"},"modelPreferences":{"reasoningEffort":"high","serviceTier":"priority"},"worktree":{"base":"main"}},"clientMessageId":%q,"message":"keep this draft","attachments":[%s]}`, hash, fixtureInputID, ref)
+	if interruption != "none" && !lostReceipt {
+		pending := mobileInputReply{State: "unknown", ID: fixtureInputID}
+		switch interruption {
+		case "session.attach":
+			pending.State, pending.Session, pending.Input = "created", "new", "notSubmitted"
+		case "session.submit":
+			pending.State, pending.Session, pending.Branch, pending.Input = "created", "new", "main", "unknown"
+		}
+		if got := inputTestCall(t, first, "session.send_input", params); got != pending {
+			t.Fatalf("lost initial receipt: %+v", got)
+		}
+		status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
+		for range 3 {
+			if got := inputTestCall(t, configure(), "session.send_status", status); got != pending || submitted.Load() != 0 {
+				t.Fatalf("status mutated the initial outcome: %+v", got)
+			}
+		}
+		changed := strings.Replace(params, `"priority"`, `"flex"`, 1)
+		if got := inputTestCall(t, configure(), "session.send_input", changed); got.State != "conflict" {
+			t.Fatalf("changed creation options reused an upload: %+v", got)
+		}
+		if interruption == "session.create" {
+			legacy := configure()
+			legacy.controls = []string{mobileCreatePreferencesCapability, mobileCreateWorktreeCapability}
+			if got := inputTestCall(t, legacy, "session.send_input", params); got != pending || imported.Load() != 0 {
+				t.Fatalf("lost launch retried without negotiation: %+v", got)
+			}
+		}
+	}
 	want := mobileInputReply{State: "created", ID: fixtureInputID, Session: "new", Branch: "main", Input: "notSubmitted"}
 	wantSubmits := int32(0)
 	if !lostReceipt {

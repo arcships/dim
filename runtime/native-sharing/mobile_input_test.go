@@ -470,18 +470,26 @@ func TestStoreInputResumesAfterJournaledSubmitLosesTheNativeConnection(t *testin
 }
 
 func TestRestrictedMobileFirstInputCreatesWithAnEligibleModel(t *testing.T) {
-	ticket := accountTicket{AccountID: "owner", Generation: "g1", ClientPolicy: &accountIOSPolicy{Name: iosNanoPolicy, Issuer: "account", Subject: "owner"}}
+	t.Run("legacy", func(t *testing.T) { checkMobileRestrictedCreation(t, iosNanoPolicy) })
+	t.Run("Store launch receipt lost", func(t *testing.T) { checkMobileRestrictedCreation(t, iosStorePolicy) })
+}
+
+func checkMobileRestrictedCreation(t *testing.T, policy string) {
+	ticket := accountTicket{AccountID: "owner", Generation: "g1", ClientPolicy: &accountIOSPolicy{Name: policy, Issuer: "account", Subject: "owner"}}
 	dir := t.TempDir()
 	workspace := filepath.Join(dir, "project")
 	hash, _ := mobileWorkspaceIdentity(workspace)
 	store := newMobileInputStore(dir, ticket)
 	nativeID := store.nativeID(uuid.MustParse(fixtureInputID)).String()
 	event := fmt.Sprintf(`"event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}`, nativeID)
-	var calls atomic.Int32
-	b := inputTestBusiness(t, store, func(request mobileInputTestRequest) string {
+	var calls, launches atomic.Int32
+	handle := func(request mobileInputTestRequest) string {
 		calls.Add(1)
 		switch request.Method {
 		case mobileModelQuery:
+			if launches.Load() > 0 {
+				return `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Official","model":{"id":"other","name":"Other"}},{"providerId":"dimcode-api-oauth","providerName":"Official","model":{"id":"allowed","name":"Allowed"}}],"next":null}`
+			}
 			return `{"models":[{"providerId":"dimcode-api-oauth","providerName":"Official","model":{"id":"denied","name":"Denied"}},{"providerId":"dimcode-api-oauth","providerName":"Official","model":{"id":"allowed","name":"Allowed"}}],"next":null}`
 		case "session.create":
 			var params v4MobileCreate
@@ -489,6 +497,16 @@ func TestRestrictedMobileFirstInputCreatesWithAnEligibleModel(t *testing.T) {
 				params.Model == nil || *params.Model != (v4MobileCreateModel{"dimcode-api-oauth", "allowed"}) {
 				t.Errorf("created with a non-eligible model: %s", request.Params)
 				return ""
+			}
+			if policy == iosStorePolicy {
+				if params.LaunchID != "mobile-"+nativeID {
+					t.Errorf("lost the scoped launch id: %s", request.Params)
+				}
+				if launches.Add(1) == 1 {
+					return ""
+				}
+			} else if params.LaunchID != "" {
+				t.Errorf("unnegotiated launchId: %s", request.Params)
 			}
 			return `{"sessionId":"created"}`
 		case "session.catalog":
@@ -514,17 +532,34 @@ func TestRestrictedMobileFirstInputCreatesWithAnEligibleModel(t *testing.T) {
 			t.Errorf("unexpected backend method: %s", request.Method)
 			return ""
 		}
-	})
-	b.eligibility = &accountIOSEligibility{
-		Owner: "epoch/1", ClientPolicy: *ticket.ClientPolicy,
-		ProviderID: "dimcode-api-oauth", AllowedModels: []string{"allowed"},
 	}
-	b.directory.workspace = map[string]string{hash: workspace}
+	open := func() *mobileBusiness {
+		b := inputTestBusiness(t, store, handle)
+		b.eligibility = &accountIOSEligibility{
+			Owner: "epoch/1", ClientPolicy: *ticket.ClientPolicy,
+			ProviderID: "dimcode-api-oauth", AllowedModels: []string{"allowed", "other"},
+		}
+		b.directory.workspace = map[string]string{hash: workspace}
+		b.controls = negotiateMobileControls([]string{"input_resume_v1"}, []string{"session.create.launchId"}, ticket.ClientPolicy, true)
+		return b
+	}
+	b := open()
 	params := fmt.Sprintf(`{"target":{"workspaceId":%q,"model":{"providerId":"dimcode-api-oauth","modelId":"denied"}},"clientMessageId":%q,"message":"first"}`, hash, fixtureInputID)
 	if reply := inputTestCall(t, b, "session.send_input", params); reply.State != "notWritten" || calls.Load() != 0 {
 		t.Fatalf("an ineligible choice reached the backend: %+v", reply)
 	}
 	params = fmt.Sprintf(`{"target":{"workspaceId":%q},"clientMessageId":%q,"message":"first"}`, hash, fixtureInputID)
+	if policy == iosStorePolicy {
+		if got := inputTestCall(t, b, "session.send_input", params); got.State != "unknown" || launches.Load() != 1 {
+			t.Fatalf("lost creation was settled prematurely: %+v", got)
+		}
+		b = open()
+		b.eligibility.AllowedModels = []string{"other"}
+		if got := inputTestCall(t, b, "session.send_input", params); got.State != "unknown" || launches.Load() != 1 {
+			t.Fatalf("resume substituted a different eligible model: %+v", got)
+		}
+		b = open()
+	}
 	want := mobileInputReply{State: "accepted", ID: fixtureInputID, Session: "created", Branch: "created-branch", Event: "saved"}
 	if reply := inputTestCall(t, b, "session.send_input", params); reply != want {
 		t.Fatalf("restricted first input did not use the newly created target: %+v", reply)
@@ -650,7 +685,7 @@ func TestMobileFirstInputDoesNotRecreateAfterAnInterruptedCreate(t *testing.T) {
 				t.Fatalf("first input lost the distinction between creation and submission: %+v", reply)
 			}
 			reopened := inputTestBusiness(t, newMobileInputStore(dir, scope), dispatch)
-			reopened.controls = b.controls
+			reopened.controls = append(b.controls, mobileInputResumeCapability)
 			for method, body := range map[string]string{"session.send_input": params, "session.send_status": status} {
 				if reply := inputTestCall(t, reopened, method, body); reply != want {
 					t.Fatalf("%s did not recover the original creation outcome: %+v", method, reply)

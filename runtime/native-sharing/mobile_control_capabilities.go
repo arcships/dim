@@ -10,6 +10,7 @@ type mobileControl struct {
 }
 
 var mobileControls = []mobileControl{
+	{capability: mobileInputResumeCapability, native: []string{"session.create.launchId"}, requiresInput: true},
 	{mobileModelSelectCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}, true, true},
 	{mobileCancelCapability, []string{mobileNativeStop}, false, true},
 	{mobileSteerCapability, []string{"session.submit", "session.input_lookup"}, false, true},
@@ -38,7 +39,7 @@ func negotiateMobileControls(request, features []string, policy *accountIOSPolic
 	for _, control := range mobileControls {
 		store := policy != nil && policy.Name == iosStorePolicy
 		storeAttachment := store && control.capability == mobileAttachmentCapability
-		storeControl := store && (storeAttachment || control.capability == mobileApprovalCapability)
+		storeControl := store && (storeAttachment || control.capability == mobileApprovalCapability || control.capability == mobileInputResumeCapability)
 		if (policy != nil && !control.restricted && !storeControl) || (control.requiresInput && !input) || !slices.Contains(request, control.capability) {
 			continue
 		}

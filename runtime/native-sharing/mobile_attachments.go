@@ -131,8 +131,10 @@ func (b *mobileBusiness) validateInputAttachments(operation mobileInputRecord, r
 	if b.attachments == nil || operation.Steer {
 		return errMobileAttachmentParams
 	}
-	target := operation.Original
-	target.Model = nil
+	target := mobileInputTarget{
+		SessionID: operation.Original.SessionID, BranchID: operation.Original.BranchID,
+		WorkspaceID: operation.Original.WorkspaceID,
+	}
 	for index, ref := range refs {
 		if ref.ID != mobileAttachmentID(operation.NativeID, uint64(index)) {
 			return errMobileAttachmentConflict
@@ -150,7 +152,7 @@ func (b *mobileBusiness) validateInputAttachments(operation mobileInputRecord, r
 		if saved.Importing != nil && saved.Imported == nil {
 			return errMobileAttachmentPending
 		}
-		if target.SessionID != "" && (saved.Imported == nil || *saved.Importing != operation.Target) {
+		if operation.Phase == inputSubmitting && (saved.Imported == nil || *saved.Importing != operation.Target) {
 			return errMobileAttachmentConflict
 		}
 	}
