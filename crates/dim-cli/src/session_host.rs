@@ -1640,16 +1640,21 @@ impl Worker {
         sandbox: bool,
         network: bool,
     ) {
-        if self.isolation_env.is_none()
-            && let Ok(value) = self
+        if self.isolation_env.is_none() {
+            match self
                 .client
                 .typed::<serde_json::Value>(
                     "settings.read",
                     json!({"source": "execution", "scope": "user"}),
                 )
                 .await
-        {
-            self.isolation_env = Some(execution_env(&value));
+            {
+                Ok(value) => self.isolation_env = Some(execution_env(&value)),
+                Err(error) => {
+                    self.send(Update::Isolation(Err(error.to_string())));
+                    return;
+                }
+            }
         }
         let document = isolation_update_document(sandbox, network, self.isolation_env.as_deref());
         let response = self
@@ -6711,6 +6716,18 @@ async fn test_worker_answering(
                         return;
                     }
                 }
+                if request["method"] == "settings.read" {
+                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                        "code":-32603,"message":"the test daemon refuses settings.read"
+                    }});
+                    if writer
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
                 if request["method"] == "session.detach" {
                     let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{}});
                     if writer
@@ -8125,5 +8142,36 @@ mod tests {
             isolation_update_document(true, false, Some(&[])),
             json!({"sandbox": true, "network": false})
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_isolation_save_aborts_when_fallback_read_fails() {
+        let (mut worker, updates, sent) = test_worker(&TEST_FEATURES).await;
+        sent.lock().unwrap().clear();
+
+        worker
+            .command(Command::SaveIsolation {
+                expected_revision: "r1".into(),
+                sandbox: true,
+                network: false,
+            })
+            .await
+            .expect("the command is handled");
+
+        let requests = sent.lock().unwrap().clone();
+        assert!(
+            requests.iter().any(|r| r["method"] == "settings.read"),
+            "fallback read is attempted: {requests:?}"
+        );
+        assert!(
+            !requests.iter().any(|r| r["method"] == "settings.update"),
+            "settings.update must not run when fallback read fails: {requests:?}"
+        );
+        let update = updates
+            .try_iter()
+            .find(|u| matches!(u, Update::Isolation(_)))
+            .expect("isolation error update is sent");
+        assert!(matches!(update, Update::Isolation(Err(_))));
     }
 }
