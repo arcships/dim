@@ -3058,6 +3058,9 @@ async fn an_ordinary_v64_open_does_not_arm_a_migration_lease() {
 type BeforeProvideHook = Box<dyn FnOnce(&SqliteStorage) + Send>;
 
 #[cfg(test)]
+type AfterApplyHook = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
 type CloseBlockerGate = Arc<(Mutex<(bool, bool)>, Condvar)>;
 
 #[cfg(test)]
@@ -3148,6 +3151,7 @@ struct HookedSqliteStoragePlugin {
     inner: SqliteStoragePlugin,
     close_budget: Duration,
     before_provide: Mutex<Option<BeforeProvideHook>>,
+    after_apply: Mutex<Option<AfterApplyHook>>,
 }
 
 #[cfg(test)]
@@ -3158,9 +3162,16 @@ impl Plugin for HookedSqliteStoragePlugin {
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         let before_provide = self.before_provide.lock().unwrap().take();
-        self.inner
+        let outcome = self
+            .inner
             .apply_with_close_budget(ctx, self.close_budget, before_provide)
-            .await
+            .await;
+        if outcome.is_ok()
+            && let Some(after_apply) = self.after_apply.lock().unwrap().take()
+        {
+            after_apply();
+        }
+        outcome
     }
 }
 
@@ -3230,6 +3241,7 @@ async fn a_shutdown_before_provide_bounds_the_registered_close_effect() {
             install_close_blocker(db, blocker_gate);
             let _ = hook_tx.send(shutdown_root.shutdown());
         }))),
+        after_apply: Mutex::new(None),
     });
 
     let shutdown = tokio::time::timeout(Duration::from_secs(5), hook_rx)
@@ -3295,6 +3307,7 @@ async fn a_published_store_still_uses_unbounded_close_on_normal_shutdown() {
         before_provide: Mutex::new(Some(Box::new(move |db| {
             install_close_blocker(db, blocker_gate);
         }))),
+        after_apply: Mutex::new(None),
     });
     (&plugin)
         .await
@@ -3322,5 +3335,91 @@ async fn a_published_store_still_uses_unbounded_close_on_normal_shutdown() {
         .expect("normal shutdown must finish once the close unblocks")
         .unwrap()
         .expect("normal shutdown must succeed cleanly after close finishes");
+    wait_for_database_unlock(&canonical).await;
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_after_apply_before_activation_bounds_the_registered_close_effect() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let seed = SqliteStorage::open(path.clone()).unwrap();
+    let canonical = seed.path.clone();
+    seed.close().await.unwrap();
+
+    let captured_errors = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink_errors = captured_errors.clone();
+    let root = Ctx::root_with_sink(
+        tokio::runtime::Handle::current(),
+        Arc::new(move |error| {
+            sink_errors.lock().unwrap().push(error.to_string());
+        }),
+    );
+    let (gate, release) = close_blocker_gate();
+    let blocker_gate = gate.clone();
+    let (hook_tx, hook_rx) = tokio::sync::oneshot::channel();
+    let shutdown_root = root.clone();
+    let plugin = root.plugin(HookedSqliteStoragePlugin {
+        inner: SqliteStoragePlugin::new(path),
+        close_budget: Duration::from_millis(200),
+        before_provide: Mutex::new(Some(Box::new(move |db| {
+            install_close_blocker(db, blocker_gate);
+        }))),
+        after_apply: Mutex::new(Some(Box::new(move || {
+            let _ = hook_tx.send(shutdown_root.shutdown());
+        }))),
+    });
+
+    let shutdown = tokio::time::timeout(Duration::from_secs(5), hook_rx)
+        .await
+        .expect("the storage plugin must reach the post-apply pre-activation point")
+        .expect("the post-apply hook must run");
+
+    let started = Instant::now();
+    let shutdown_result = match tokio::time::timeout(Duration::from_secs(2), shutdown).await {
+        Ok(result) => result,
+        Err(_) => {
+            drop(release);
+            let _ = root.shutdown().await;
+            panic!(
+                "root shutdown after apply returned Ok before activation must stay within the cancellation budget instead of waiting unboundedly on close"
+            );
+        }
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "root shutdown must finish near the cancellation budget: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        plugin.state().state,
+        rutis::host::FiberState::Disposed,
+        "a plugin closed before activation must unload to Disposed"
+    );
+    assert!(
+        root.get::<SqliteStorage>().is_none(),
+        "a plugin closed before activation must not leave SqliteStorage available"
+    );
+    let mut reported = captured_errors.lock().unwrap().clone();
+    if let Err(error) = shutdown_result {
+        reported.push(error.to_string());
+    }
+    assert!(
+        reported
+            .iter()
+            .any(|message| message.contains("cancellation budget")),
+        "a blocked close after post-apply pre-activation shutdown must report the cancellation budget: {reported:?}"
+    );
+    tokio::task::spawn_blocking({
+        let gate = gate.clone();
+        move || wait_for_close_blocker_entry(&gate)
+    })
+    .await
+    .unwrap();
+    assert!(
+        matches!(try_lock_database(&canonical).unwrap(), Err(())),
+        "the hung close thread must keep the database lease locked until close completes"
+    );
+    drop(release);
     wait_for_database_unlock(&canonical).await;
 }
