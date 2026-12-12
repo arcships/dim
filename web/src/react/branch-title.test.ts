@@ -227,7 +227,7 @@ describe("branch title UI", () => {
       earlier: false,
       loadingEarlier: false,
       lines: [
-        { id: ROOT_BRANCH_ID, parentId: null, purpose: "", state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
+        { id: ROOT_BRANCH_ID, parentId: null, purpose: "", rawPurpose: false, state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
       ],
       branches: {},
       approvals: [],
@@ -484,10 +484,10 @@ describe("branch title UI", () => {
   it("shows line titles across timeline cross-line notices, overview, header, scheduled reminders, and real delegation panels", async () => {
     const rawExpected = "🎉".repeat(116)
     const lines: LineView[] = [
-      { id: ROOT_BRANCH_ID, parentId: null, purpose: "", state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
-      { id: "b-titled", parentId: ROOT_BRANCH_ID, title: "CI watch", purpose: "Check cold start", state: { kind: "waiting" }, cut: { sequence: 1, messages: undefined }, depth: 1 },
-      { id: "b-purpose", parentId: ROOT_BRANCH_ID, purpose: "Fallback task", state: { kind: "waiting" }, cut: { sequence: 2, messages: undefined }, depth: 1 },
-      { id: "b-raw", parentId: ROOT_BRANCH_ID, purpose: `${rawExpected}TAIL`, state: { kind: "waiting" }, cut: { sequence: 3, messages: undefined }, depth: 1 },
+      { id: ROOT_BRANCH_ID, parentId: null, purpose: "", rawPurpose: false, state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
+      { id: "b-titled", parentId: ROOT_BRANCH_ID, title: "CI watch", purpose: "Check cold start", rawPurpose: false, state: { kind: "waiting" }, cut: { sequence: 1, messages: undefined }, depth: 1 },
+      { id: "b-purpose", parentId: ROOT_BRANCH_ID, purpose: "Fallback task", rawPurpose: false, state: { kind: "waiting" }, cut: { sequence: 2, messages: undefined }, depth: 1 },
+      { id: "b-raw", parentId: ROOT_BRANCH_ID, purpose: `${rawExpected}TAIL`, rawPurpose: false, state: { kind: "waiting" }, cut: { sequence: 3, messages: undefined }, depth: 1 },
     ]
     const opened: string[] = []
     await render(createElement(Timeline, {
@@ -850,5 +850,430 @@ describe("branch title UI", () => {
       "b-unknown · pending failed",
     ])
     expect(inventory.tasks).toEqual([])
+  })
+
+  it("keeps blank authoritative titles unnamed without fetching branch.get and ignores trimmed detail purpose", async () => {
+    const blankTitle = " ".repeat(120)
+    const branchGetCalls: string[] = []
+    const blankDetailDone = deferred()
+    const failReadDone = deferred()
+    const summary: SessionSummary = {
+      sessionId: "s-1",
+      cwd: "/repo/dim",
+      model: { providerId: "p", modelId: "m" },
+      createdAt: 1,
+      updatedAt: 2,
+      running: false,
+      sequence: 5,
+      title: "Session one",
+      titleSource: "manual",
+      titleRevision: 1,
+    }
+    sessions.summaries = [summary]
+    sessions.byId.set("s-1", summary)
+    sessions.loaded = true
+    window.history.replaceState(null, "", "/chat/new")
+
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "session.branches") {
+        const reply = {
+          branches: [
+            { branchId: ROOT_BRANCH_ID, state: "open", head: 1 },
+            { branchId: "b-titled", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 2, title: "CI watch" },
+            { branchId: "b-blank-dir", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 3, title: blankTitle },
+            { branchId: "b-blank-detail", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 3 },
+            { branchId: "b-legacy-fail", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 4 },
+          ],
+          defaultBranchId: ROOT_BRANCH_ID,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.branch.get") {
+        const id = String(params.branchId)
+        branchGetCalls.push(id)
+        if (id === "b-legacy-fail") {
+          failReadDone.resolve()
+          throw new Error("detail unavailable")
+        }
+        const reply = {
+          branchId: id,
+          parentBranchId: ROOT_BRANCH_ID,
+          branchPoint: 0,
+          state: "open",
+          head: 3,
+          title: blankTitle,
+          purpose: "TAIL",
+        }
+        if (id === "b-blank-detail") blankDetailDone.resolve()
+        return read ? read(reply) : reply
+      }
+      if (method === "session.attach") return read ? read({ model: { providerId: "p", modelId: "m" } }) : { model: { providerId: "p", modelId: "m" } }
+      if (method === "session.methods") {
+        const reply = { methods: [{ name: "session.input.pending" }, { name: "session.question.pending" }, { name: "session.turn.get" }] }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.history") {
+        const events = params.branchId === ROOT_BRANCH_ID
+          ? [{
+              id: "e-1",
+              sequence: 1,
+              create_at: 1,
+              type: "branch",
+              name: "create",
+              data: {
+                branch: "b-blank-dir",
+                at: { kind: "sequence", sequence: 0 },
+                prompt: `${blankTitle}TAIL`,
+                source: { kind: "user", operation_id: "op-1" },
+              },
+            }]
+          : []
+        const reply = { events, through: 1, nextAfter: 1, done: true }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.input.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 1, inputs: [], next: null }) : { branchId: params.branchId, through: params.through ?? 1, inputs: [], next: null }
+      if (method === "session.question.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 1, batches: [], next: null }) : { branchId: params.branchId, through: params.through ?? 1, batches: [], next: null }
+      if (method === "session.turn.get") return read ? read({ branchId: params.branchId, through: params.through ?? 1, turn: null, output: null }) : { branchId: params.branchId, through: params.through ?? 1, turn: null, output: null }
+      if (method === "schedule.list") return read ? read({ jobs: [] }) : { jobs: [] }
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      if (method === "provider.models.query") return { models: [], next: null }
+      if (method === "session.model.preview") return { model: { providerId: "p", modelId: "m" } }
+      return {}
+    })
+
+    await render(createElement(WorkspaceApp))
+    await act(async () => {
+      await Promise.all([blankDetailDone.promise, failReadDone.promise])
+    })
+    await waitForDom(container, () => container.querySelectorAll(".rw-directory-member").length === 4)
+
+    expect(branchGetCalls.sort()).toEqual(["b-blank-detail", "b-legacy-fail"])
+    expect([...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")].map((button) => button.textContent?.trim())).toEqual([
+      "CI watch",
+      "Untitled branch",
+      "Untitled branch",
+      "Untitled branch",
+    ])
+
+    const sessionRow = container.querySelector<HTMLButtonElement>('.rw-directory-session[aria-label="Session one"]')!
+    await act(async () => {
+      sessionRow.click()
+    })
+    await waitForState(() => chat.views["s-1"] !== undefined && chat.views["s-1"].status !== "loading")
+    expect(chat.views["s-1"]?.status).toBe("ready")
+    await waitForDom(container, () => container.querySelectorAll(".rw-branch-shortcut").length === 5)
+
+    expect([...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")].map((button) => button.textContent?.trim())).toEqual([
+      "CI watch",
+      "Untitled branch",
+      "Untitled branch",
+      "Untitled branch",
+    ])
+    expect([...container.querySelectorAll<HTMLButtonElement>(".rw-branch-shortcut")].map((button) => button.querySelector("span")?.textContent)).toEqual([
+      "Root branch",
+      "CI watch",
+      "Untitled branch",
+      "Untitled branch",
+      "Untitled branch",
+    ])
+    expect(container.querySelector(".rw-line-link")?.textContent?.trim()).toBe("Untitled branch")
+    expect(branchGetCalls.sort()).toEqual(["b-blank-detail", "b-legacy-fail"])
+  })
+
+  it("drops cached legacy sidebar names once a blank raw creation summary is loaded, while keeping 119-space boundary names", async () => {
+    const branchGetCalls: string[] = []
+    const blankReadDone = deferred()
+    const boundaryReadDone = deferred()
+    const failReadDone = deferred()
+    const summary: SessionSummary = {
+      sessionId: "s-1",
+      cwd: "/repo/dim",
+      model: { providerId: "p", modelId: "m" },
+      createdAt: 1,
+      updatedAt: 2,
+      running: false,
+      sequence: 5,
+      title: "Session one",
+      titleSource: "manual",
+      titleRevision: 1,
+    }
+    sessions.summaries = [summary]
+    sessions.byId.set("s-1", summary)
+    sessions.loaded = true
+    window.history.replaceState(null, "", "/chat/new")
+
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "session.branches") {
+        const reply = {
+          branches: [
+            { branchId: ROOT_BRANCH_ID, state: "open", head: 1 },
+            { branchId: "b-titled", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 2, title: "CI watch" },
+            { branchId: "b-legacy-blank", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 3 },
+            { branchId: "b-legacy-boundary", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 3 },
+            { branchId: "b-legacy-fail", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 4 },
+          ],
+          defaultBranchId: ROOT_BRANCH_ID,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.branch.get") {
+        const id = String(params.branchId)
+        branchGetCalls.push(id)
+        if (id === "b-legacy-fail") {
+          failReadDone.resolve()
+          throw new Error("detail unavailable")
+        }
+        const reply = {
+          branchId: id,
+          parentBranchId: ROOT_BRANCH_ID,
+          branchPoint: 0,
+          state: "open",
+          head: 3,
+          purpose: "TAIL",
+        }
+        if (id === "b-legacy-blank") blankReadDone.resolve()
+        if (id === "b-legacy-boundary") boundaryReadDone.resolve()
+        return read ? read(reply) : reply
+      }
+      if (method === "session.attach") return read ? read({ model: { providerId: "p", modelId: "m" } }) : { model: { providerId: "p", modelId: "m" } }
+      if (method === "session.methods") {
+        const reply = { methods: [{ name: "session.input.pending" }, { name: "session.question.pending" }, { name: "session.turn.get" }] }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.history") {
+        const events = params.branchId === ROOT_BRANCH_ID
+          ? [
+              {
+                id: "e-1",
+                sequence: 1,
+                create_at: 1,
+                type: "branch",
+                name: "create",
+                data: {
+                  branch: "b-legacy-blank",
+                  at: { kind: "sequence", sequence: 0 },
+                  prompt: `${" ".repeat(120)}TAIL`,
+                  source: { kind: "user", operation_id: "op-1" },
+                },
+              },
+              {
+                id: "e-2",
+                sequence: 2,
+                create_at: 2,
+                type: "branch",
+                name: "create",
+                data: {
+                  branch: "b-legacy-boundary",
+                  at: { kind: "sequence", sequence: 0 },
+                  prompt: `${" ".repeat(119)}TAIL`,
+                  source: { kind: "user", operation_id: "op-2" },
+                },
+              },
+            ]
+          : []
+        const reply = { events, through: 2, nextAfter: 2, done: true }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.input.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 2, inputs: [], next: null }) : { branchId: params.branchId, through: params.through ?? 2, inputs: [], next: null }
+      if (method === "session.question.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 2, batches: [], next: null }) : { branchId: params.branchId, through: params.through ?? 2, batches: [], next: null }
+      if (method === "session.turn.get") return read ? read({ branchId: params.branchId, through: params.through ?? 2, turn: null, output: null }) : { branchId: params.branchId, through: params.through ?? 2, turn: null, output: null }
+      if (method === "schedule.list") return read ? read({ jobs: [] }) : { jobs: [] }
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      if (method === "provider.models.query") return { models: [], next: null }
+      if (method === "session.model.preview") return { model: { providerId: "p", modelId: "m" } }
+      return {}
+    })
+
+    await render(createElement(WorkspaceApp))
+    await act(async () => {
+      await Promise.all([blankReadDone.promise, boundaryReadDone.promise, failReadDone.promise])
+    })
+    await waitForDom(container, () =>
+      [...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")].filter((button) => button.textContent?.trim() === "TAIL").length === 2,
+    )
+    expect(branchGetCalls.sort()).toEqual(["b-legacy-blank", "b-legacy-boundary", "b-legacy-fail"])
+
+    const sessionRow = container.querySelector<HTMLButtonElement>('.rw-directory-session[aria-label="Session one"]')!
+    await act(async () => {
+      sessionRow.click()
+    })
+    await waitForState(() => chat.views["s-1"] !== undefined && chat.views["s-1"].status !== "loading")
+    expect(chat.views["s-1"]?.status).toBe("ready")
+    await waitForDom(container, () => container.querySelectorAll(".rw-branch-shortcut").length === 5)
+
+    expect([...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")].map((button) => button.textContent?.trim())).toEqual([
+      "CI watch",
+      "Untitled branch",
+      "T",
+      "Untitled branch",
+    ])
+    expect([...container.querySelectorAll<HTMLButtonElement>(".rw-branch-shortcut")].map((button) => button.querySelector("span")?.textContent)).toEqual([
+      "Root branch",
+      "CI watch",
+      "Untitled branch",
+      "T",
+      "Untitled branch",
+    ])
+    expect([...container.querySelectorAll<HTMLButtonElement>(".rw-line-link")].map((button) => button.textContent?.trim())).toEqual([
+      "Untitled branch",
+      "T",
+    ])
+
+    const searchInput = container.querySelector<HTMLInputElement>('.rw-directory-search input[type="search"]')!
+    await act(async () => {
+      setInputValue(searchInput, "TAIL")
+    })
+    expect([...container.querySelectorAll<HTMLButtonElement>(".rw-directory-member")]).toEqual([])
+  })
+
+  it("does not fall back to stale trimmed names in delegations when a branch has a blank authoritative summary", async () => {
+    const blankTitle = " ".repeat(120)
+    const collabDone = deferred()
+    let branchCalls = 0
+    vi.spyOn(connection.client, "call").mockImplementation(async (method: string, params: Record<string, unknown>, read?: (value: unknown) => unknown) => {
+      if (method === "session.attach") return read ? read({ model: { providerId: "p", modelId: "m" } }) : { model: { providerId: "p", modelId: "m" } }
+      if (method === "session.methods") {
+        const reply = {
+          methods: [
+            { name: "session.input.pending" },
+            { name: "session.question.pending" },
+            { name: "session.turn.get" },
+            { name: "session.collaboration.pending" },
+            { name: "session.collaboration.finished" },
+          ],
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.history") {
+        const events = params.branchId === ROOT_BRANCH_ID
+          ? [{
+              id: "e-raw-blank",
+              sequence: 1,
+              create_at: 1,
+              type: "branch",
+              name: "create",
+              data: {
+                branch: "b-raw-blank",
+                at: { kind: "sequence", sequence: 0 },
+                prompt: `${blankTitle}TAIL`,
+                source: { kind: "user", operation_id: "op-raw-blank" },
+              },
+            }]
+          : []
+        const reply = { events, through: 1, nextAfter: 1, done: true }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.input.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 1, inputs: [], next: null }) : { branchId: params.branchId, through: params.through ?? 1, inputs: [], next: null }
+      if (method === "session.question.pending") return read ? read({ branchId: params.branchId, through: params.through ?? 1, batches: [], next: null }) : { branchId: params.branchId, through: params.through ?? 1, batches: [], next: null }
+      if (method === "session.turn.get") return read ? read({ branchId: params.branchId, through: params.through ?? 1, turn: null, output: null }) : { branchId: params.branchId, through: params.through ?? 1, turn: null, output: null }
+      if (method === "session.branches") {
+        branchCalls++
+        const reply = {
+          branches: [
+            { branchId: ROOT_BRANCH_ID, state: "open", head: 1 },
+            { branchId: "b-blank-dir", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 2, title: blankTitle, purpose: "TAIL" },
+            { branchId: "b-raw-blank", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 2, purpose: "TAIL" },
+            { branchId: "b-late-blank", parentBranchId: ROOT_BRANCH_ID, branchPoint: 0, state: "open", head: 2, purpose: "TAIL" },
+          ],
+          defaultBranchId: ROOT_BRANCH_ID,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.collaboration.pending") {
+        const reply = params.branchId === ROOT_BRANCH_ID
+          ? { through: 1, next: null, requests: [] }
+          : {
+              through: 1,
+              next: null,
+              requests: [{
+                eventId: `t-${String(params.branchId)}`,
+                startedAt: 1,
+                request: { title: `Task ${String(params.branchId)}`, prompt: "Inspect" },
+                delivery: { status: "ok", agent_id: `a:${String(params.branchId)}` },
+              }],
+            }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.collaboration.finished") {
+        if (params.branchId === "b-late-blank") collabDone.resolve()
+        return read ? read({ requests: [] }) : { requests: [] }
+      }
+      if (method === "schedule.list") return read ? read({ jobs: [] }) : { jobs: [] }
+      if (method === "ui.extensions.list") return { revision: 1, extensions: [], errors: [] }
+      throw new Error(`Unexpected call: ${method}`)
+    })
+
+    chat.open("s-1")
+    await waitForState(() => chat.views["s-1"] !== undefined && chat.views["s-1"].status !== "loading")
+    expect(chat.views["s-1"]?.status).toBe("ready")
+
+    const direct = await readDelegationInventory("s-1", () => false)
+    expect(direct.tasks.map((task) => [task.branchId, task.line])).toEqual([
+      ["b-blank-dir", "b-blank-dir"],
+      ["b-raw-blank", "b-raw-blank"],
+      ["b-late-blank", "TAIL"],
+    ])
+    expect(branchCalls).toBe(2)
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })
+    await render(createElement(SessionPane, {
+      id: "s-1",
+      active: true,
+      readOnly: true,
+      sessionDirectoryError: "",
+      connected: true,
+      openSession: () => {},
+      openMember: () => {},
+      openBranch: () => {},
+      newSession: () => {},
+      scheduled: () => {},
+      openSettings: () => {},
+    }))
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+      await collabDone.promise
+    })
+    await waitForDom(container, () =>
+      [...container.querySelectorAll<HTMLButtonElement>(".rw-dock-chip")].some((button) => button.textContent?.includes("Subagents")),
+    )
+
+    chat.receive({
+      method: "session.event",
+      sessionId: "s-1",
+      branchId: ROOT_BRANCH_ID,
+      event: {
+        id: "e-late-blank",
+        sequence: 2,
+        createAt: 2,
+        content: {
+          kind: "branch-create",
+          branchId: "b-late-blank",
+          at: 0,
+          prompt: `${blankTitle}TAIL`,
+          source: { kind: "user", operationId: "op-late-blank" },
+        },
+      },
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    const subagentsTrigger = [...container.querySelectorAll<HTMLButtonElement>(".rw-dock-chip")]
+      .find((button) => button.textContent?.includes("Subagents"))!
+    await act(async () => {
+      subagentsTrigger.click()
+    })
+    const rowButtons = [...document.body.querySelectorAll<HTMLButtonElement>(".rw-delegation-row")]
+    const rows = rowButtons.map((button) => button.textContent ?? "")
+    expect(rows.some((text) => text.includes("Task b-blank-dir") && text.includes("b-blank-dir") && !text.includes("TAIL"))).toBe(true)
+    expect(rows.some((text) => text.includes("Task b-raw-blank") && text.includes("b-raw-blank") && !text.includes("TAIL"))).toBe(true)
+    expect(rows.some((text) => text.includes("Task b-late-blank") && text.includes("b-late-blank") && !text.includes("TAIL"))).toBe(true)
+    const lateRow = rowButtons.find((button) => button.textContent?.includes("Task b-late-blank"))!
+    await act(async () => {
+      lateRow.click()
+    })
+    const detailText = document.body.querySelector(".rw-delegation-list .rw-muted")?.textContent ?? ""
+    expect(detailText).toContain("b-late-blank")
+    expect(detailText).not.toContain("TAIL")
   })
 })

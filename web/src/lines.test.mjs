@@ -152,7 +152,9 @@ test("lines keep titles from directory, detail and creation events, and fall bac
   assert.equal(byId["b-untitled"].title, undefined)
   assert.equal(byId["b-untitled"].purpose, "review docs")
   assert.equal(lineDisplayName(byId["b-untitled"]), "review docs")
-  assert.equal(lineDisplayName({ title: "   ", purpose: "first line\nsecond line" }), "first line")
+  assert.equal(lineDisplayName({ title: undefined, purpose: "first line\nsecond line" }), "first line")
+  assert.equal(lineDisplayName({ title: "   ", purpose: "first line\nsecond line" }), "")
+  assert.equal(lineDisplayName({ title: " ".repeat(120), purpose: "TAIL" }), "")
 })
 
 test("prepareBranchTitle enforces non-empty single-line titles up to 120 Unicode scalar values and rejects boundary separators", async () => {
@@ -334,4 +336,86 @@ test("ending detail with an end record stays ending until the line finishes endi
     end: { source: { kind: "tool", turnId: "t", requestId: "r", callId: "c" } },
   })
   assert.deepEqual(lines.views()[1].state, { kind: "ended-itself" })
+})
+
+test("blank authoritative directory or detail titles set rawPurpose and do not fall back to trimmed purpose", async () => {
+  const { lineDisplayName } = await import("./lines.ts")
+  const blankTitle = " ".repeat(120)
+
+  const fromDir = new Lines()
+  fromDir.directory([
+    { branchId: "b-blank", parentBranchId: "main", branchPoint: 0, state: "open", head: 3, title: blankTitle },
+    { branchId: "b-legacy", parentBranchId: "main", branchPoint: 0, state: "open", head: 3 },
+  ])
+  const dirById = Object.fromEntries(fromDir.views().map((line) => [line.id, line]))
+  assert.equal(dirById["b-blank"].title, undefined)
+  assert.equal(dirById["b-blank"].purpose, "")
+  assert.equal(dirById["b-blank"].rawPurpose, true)
+  assert.equal(lineDisplayName(dirById["b-blank"]), "")
+  assert.equal(dirById["b-legacy"].rawPurpose, false)
+
+  fromDir.detail({ branchId: "b-blank", parentBranchId: "main", branchPoint: 0, state: "open", head: 3, title: blankTitle, purpose: "TAIL" })
+  assert.equal(fromDir.views().find((line) => line.id === "b-blank")?.purpose, "")
+  assert.equal(fromDir.views().find((line) => line.id === "b-blank")?.rawPurpose, true)
+
+  fromDir.directory([{ branchId: "b-blank", parentBranchId: "main", branchPoint: 0, state: "open", head: 4 }])
+  fromDir.detail({ branchId: "b-blank", parentBranchId: "main", branchPoint: 0, state: "open", head: 4, purpose: "TAIL" })
+  assert.equal(fromDir.views()[1].purpose, "")
+  assert.equal(fromDir.views()[1].rawPurpose, true)
+
+  const upgradedByDetail = new Lines()
+  upgradedByDetail.directory([{ branchId: "b1", parentBranchId: "main", branchPoint: 0, state: "open", head: 2 }])
+  upgradedByDetail.detail({ branchId: "b1", parentBranchId: "main", branchPoint: 0, state: "open", head: 2, purpose: "TAIL" })
+  assert.equal(upgradedByDetail.views()[1].purpose, "TAIL")
+  assert.equal(upgradedByDetail.views()[1].rawPurpose, false)
+  upgradedByDetail.detail({ branchId: "b1", parentBranchId: "main", branchPoint: 0, state: "open", head: 2, title: blankTitle, purpose: "TAIL" })
+  assert.equal(upgradedByDetail.views()[1].purpose, "")
+  assert.equal(upgradedByDetail.views()[1].rawPurpose, true)
+
+  const upgradedByReload = new Lines()
+  upgradedByReload.directory([{ branchId: "b2", parentBranchId: "main", branchPoint: 0, state: "open", head: 2 }])
+  upgradedByReload.detail({ branchId: "b2", parentBranchId: "main", branchPoint: 0, state: "open", head: 2, purpose: "TAIL" })
+  upgradedByReload.directory([{ branchId: "b2", parentBranchId: "main", branchPoint: 0, state: "open", head: 3, title: blankTitle }])
+  assert.equal(upgradedByReload.views()[1].purpose, "")
+  assert.equal(upgradedByReload.views()[1].rawPurpose, true)
+})
+
+test("a live branch-create event without a prior directory entry retains its raw summary after a trimmed detail", async () => {
+  const { lineDisplayName } = await import("./lines.ts")
+  const expected = "🎉".repeat(116)
+  const prompt = `    ${expected}TAIL\nbody`
+  const lines = new Lines()
+  lines.apply("main", event(2, {
+    kind: "branch-create",
+    branchId: "live-new",
+    at: 0,
+    prompt,
+    source: { kind: "user", operationId: "op-live-new" },
+  }))
+  assert.equal(lines.views()[1].purpose, expected)
+  lines.detail({
+    branchId: "live-new",
+    parentBranchId: "main",
+    branchPoint: 0,
+    state: "open",
+    head: 1,
+    purpose: `${expected}TAIL`,
+  })
+  assert.equal(lines.views()[1].purpose, expected)
+  assert.equal(lineDisplayName(lines.views()[1]), expected)
+  assert.equal(lines.views()[1].rawPurpose, true)
+})
+
+test("directory reloads preserve previously learned titles when later entries omit title", async () => {
+  const { lineDisplayName } = await import("./lines.ts")
+  const lines = new Lines()
+  lines.directory([
+    { branchId: "worker", parentBranchId: "main", branchPoint: 1, state: "open", head: 2, title: "CI watch" },
+  ])
+  assert.equal(lines.views()[1].title, "CI watch")
+  lines.directory([
+    { branchId: "worker", parentBranchId: "main", branchPoint: 1, state: "open", head: 3 },
+  ])
+  assert.equal(lines.views()[1].title, "CI watch")
+  assert.equal(lineDisplayName(lines.views()[1]), "CI watch")
 })

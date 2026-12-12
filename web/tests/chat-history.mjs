@@ -2764,3 +2764,64 @@ test("opening a child with a trimmed legacy detail does not overwrite the raw cr
   await reverse.loadEarlier("session", "main")
   assert.equal(reverse.views.session.lines[1].purpose, expected)
 })
+
+test("a new child first learned live retains its raw summary after opening", async t => {
+  const expected = "🎉".repeat(116)
+  const prompt = `    ${expected}TAIL\nbody`
+  const { readBranchDetail } = await import("../src/rpc/read.ts")
+  const chat = session(t, () => page([], 1), {
+    "session.branches": () => readBranches({ branches: [{ branchId: "main", state: "open", head: 1 }], defaultBranchId: "main" }),
+    "session.branch.get": ({ branchId }) => readBranchDetail({
+      branchId,
+      parentBranchId: "main",
+      branchPoint: 0,
+      head: 1,
+      state: "open",
+      purpose: `${expected}TAIL`,
+    }),
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  const view = chat.views.session
+  await until(() => view.status === "ready")
+  assert.equal(view.status, "ready")
+  assert.deepEqual(view.lines.map(line => line.id), ["main"])
+
+  receive(chat, "main", event(2, { kind: "branch-create", branchId: "new", at: 0, prompt, source: { kind: "user", operationId: "op" } }))
+  await until(() => view.lines.length === 2)
+  assert.equal(view.lines[1].purpose, expected)
+  const before = [...view.lines[1].purpose].length
+
+  chat.ensureLine("session", "new")
+  await until(() => view.branches.new?.status === "ready")
+  assert.equal(view.branches.new?.status, "ready")
+  const after = [...view.lines[1].purpose].length
+  const timeline = [...view.rows[0].purpose].length
+  assert.deepEqual([before, after, timeline], [116, 116, 116])
+  assert.equal(view.lines[1].purpose, expected)
+  assert.equal(view.lines[1].rawPurpose, true)
+})
+
+test("a directory reload without title retains a previously learned title", async t => {
+  const { lineDisplayName } = await import("../src/lines.ts")
+  const dir = { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }
+  let initial = true
+  const chat = session(t, () => page([], 1), {
+    "session.branches": () => readBranches({
+      branches: [initial ? { ...dir, title: "CI watch" } : dir],
+      defaultBranchId: "main",
+    }),
+  })
+
+  const view = chat.views.session
+  await until(() => view.status === "ready")
+  assert.equal(view.status, "ready")
+  assert.equal(view.lines[1].title, "CI watch")
+
+  initial = false
+  await chat.resync()
+  assert.equal(view.status, "ready")
+  assert.equal(view.lines[1].title, "CI watch")
+  assert.equal(lineDisplayName(view.lines[1]), "CI watch")
+})

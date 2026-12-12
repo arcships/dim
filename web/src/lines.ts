@@ -32,8 +32,7 @@ export function branchPurposeSummary(text: string): string {
 }
 
 export function lineDisplayName(line: { title?: string; purpose?: string }): string {
-  const title = nonEmptyTitle(line.title)
-  if (title !== undefined) return title
+  if (line.title !== undefined) return line.title.trim()
   return line.purpose ? branchPurposeSummary(line.purpose) : ""
 }
 
@@ -43,6 +42,7 @@ export type LineView = {
   title?: string
   /** The first line of the purpose the line opened with. */
   purpose: string
+  rawPurpose: boolean
   state: LineState
   /** Where it was cut from its parent; `null` for main. */
   cut: { sequence: number; messages: number | undefined } | null
@@ -85,7 +85,7 @@ export class Lines {
       if (previous.rawPurpose) {
         node.purpose = previous.purpose
         node.rawPurpose = true
-      } else if (node.purpose === "" && previous.purpose !== "") {
+      } else if (!node.rawPurpose && node.purpose === "" && previous.purpose !== "") {
         node.purpose = previous.purpose
       }
     }
@@ -95,13 +95,17 @@ export class Lines {
     if (entry.branchId === ROOT_BRANCH_ID) return
     this.snapshot = undefined
     const previous = this.nodes.get(entry.branchId)
-    const title = nonEmptyTitle(entry.title) ?? previous?.title
-    const rawPurpose = previous?.rawPurpose ?? false
-    const purpose = rawPurpose
-      ? previous!.purpose
-      : entry.purpose === undefined
-        ? previous?.purpose ?? ""
-        : branchPurposeSummary(entry.purpose)
+    const entryTitle = nonEmptyTitle(entry.title)
+    const blankTitle = entry.title !== undefined && entryTitle === undefined
+    const title = entryTitle ?? previous?.title
+    const rawPurpose = blankTitle || (previous?.rawPurpose ?? false)
+    const purpose = blankTitle
+      ? ""
+      : previous?.rawPurpose
+        ? previous.purpose
+        : entry.purpose === undefined
+          ? previous?.purpose ?? ""
+          : branchPurposeSummary(entry.purpose)
     const previousTerminal = previous?.ended !== undefined && previous.ended.kind !== "ending" ? previous.ended : undefined
     const ended = entry.state === "ending"
       ? (previousTerminal ?? { kind: "ending" as const })
@@ -208,7 +212,7 @@ export class Lines {
   views(): LineView[] {
     if (this.snapshot) return this.snapshot
     const out: LineView[] = [
-      { id: ROOT_BRANCH_ID, parentId: null, purpose: "", state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
+      { id: ROOT_BRANCH_ID, parentId: null, purpose: "", rawPurpose: false, state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
     ]
     const children = new Map<string, LineNode[]>()
     for (const node of this.nodes.values()) {
@@ -219,20 +223,24 @@ export class Lines {
     for (const siblings of children.values()) {
       siblings.sort((left, right) => left.at - right.at || left.order - right.order)
     }
+    const push = (node: LineNode, depth: number): void => {
+      out.push({
+        id: node.id,
+        parentId: node.parentId,
+        ...(node.title === undefined ? {} : { title: node.title }),
+        purpose: node.purpose,
+        rawPurpose: node.rawPurpose,
+        state: this.stateOf(node),
+        cut: { sequence: node.at, messages: node.cutMessages },
+        depth,
+      })
+    }
     const seen = new Set<string>()
     const walk = (parent: string, depth: number): void => {
       for (const node of children.get(parent) ?? []) {
         if (seen.has(node.id)) continue
         seen.add(node.id)
-        out.push({
-          id: node.id,
-          parentId: node.parentId,
-          ...(node.title === undefined ? {} : { title: node.title }),
-          purpose: node.purpose,
-          state: this.stateOf(node),
-          cut: { sequence: node.at, messages: node.cutMessages },
-          depth,
-        })
+        push(node, depth)
         walk(node.id, depth + 1)
       }
     }
@@ -240,15 +248,7 @@ export class Lines {
     for (const node of this.nodes.values()) {
       if (seen.has(node.id)) continue
       seen.add(node.id)
-      out.push({
-        id: node.id,
-        parentId: node.parentId,
-        ...(node.title === undefined ? {} : { title: node.title }),
-        purpose: node.purpose,
-        state: this.stateOf(node),
-        cut: { sequence: node.at, messages: node.cutMessages },
-        depth: 1,
-      })
+      push(node, 1)
       walk(node.id, 2)
     }
     this.snapshot = out

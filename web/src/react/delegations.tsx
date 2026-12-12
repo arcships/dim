@@ -43,7 +43,11 @@ async function readBranchInventory<T>(sessionId: string, directory: Promise<Retu
     const knownLine = branchId === ROOT_BRANCH_ID ? undefined : chat.views[sessionId]?.lines.find(({ id }) => id === branchId)
     const line = branchId === ROOT_BRANCH_ID
       ? undefined
-      : lineDisplayName({ title: branch.title }) || (knownLine ? lineDisplayName(knownLine) : "") || lineDisplayName(branch) || branchId
+      : branch.title !== undefined
+        ? lineDisplayName(branch) || branchId
+        : knownLine !== undefined
+          ? lineDisplayName(knownLine) || (knownLine.rawPurpose ? branchId : lineDisplayName(branch) || branchId)
+          : lineDisplayName(branch) || branchId
     try {
       const first = await connection.client.call(`${method}.pending`, params, pending)
       if (cancelled()) break
@@ -216,7 +220,9 @@ export function useDelegations({ sessionId, session, active, connected, openMemb
   function taskLine(task: Task): string | undefined {
     if (task.branchId === ROOT_BRANCH_ID) return undefined
     const entry = session?.lines.find(({ id }) => id === task.branchId)
-    return (entry && lineDisplayName(entry)) || task.line
+    return entry !== undefined
+      ? lineDisplayName(entry) || (entry.rawPurpose ? task.branchId : task.line)
+      : task.line
   }
 
   function taskList(group: Task[], area: Area, overview?: boolean) {
