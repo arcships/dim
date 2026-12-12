@@ -4311,7 +4311,10 @@ mod tests {
             assert!(overlaid[1..5].iter().any(|cell| cell.ch == '│'));
             assert!(overlaid[1..5].iter().any(|cell| cell.ch == '┃'));
             assert_eq!(emu.emu.screen[1][13..17].iter().collect::<String>(), "┌──┐");
-            assert_eq!(emu.emu.screen[1][20..25].iter().collect::<String>(), "right");
+            assert_eq!(
+                emu.emu.screen[1][20..25].iter().collect::<String>(),
+                "right"
+            );
             assert!(emu.emu.row(1).starts_with("row 7"));
             for (y, (cell, base)) in overlaid.iter().zip(&baseline).enumerate() {
                 assert_eq!(cell.ch, base.ch, "{mode:?} {appearance:?} row {y}");
