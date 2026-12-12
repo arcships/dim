@@ -309,12 +309,32 @@ fn is_proxy_url_var(name: &OsStr) -> bool {
         .any(|key| name.to_string_lossy().eq_ignore_ascii_case(key))
 }
 
+fn strip_proxy_scheme(text: &str) -> &str {
+    let Some((prefix, rest)) = text.split_once(':') else {
+        return text;
+    };
+    let mut chars = prefix.chars();
+    let valid_scheme = chars.next().is_some_and(|ch| ch.is_ascii_alphabetic())
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'));
+    if valid_scheme { rest } else { text }
+}
+
 fn proxy_has_userinfo(value: &OsStr) -> bool {
     let Some(text) = value.to_str() else {
         return true;
     };
     let trimmed = text.trim();
-    let after_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_ascii_control() && !matches!(ch, '\t' | '\n' | '\r'))
+    {
+        return true;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|ch| !matches!(ch, '\t' | '\n' | '\r'))
+        .collect();
+    let after_scheme = strip_proxy_scheme(cleaned.trim()).trim_start_matches([' ', '/', '\\']);
     let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
     authority.contains('@')
 }
