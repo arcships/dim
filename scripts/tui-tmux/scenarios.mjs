@@ -652,7 +652,7 @@ const scenarios = [
       await terminal.waitFor('▾ ✓ Ran 1 command');
       await terminal.waitFor('▸ $ seq 1 15');
 
-      const outputRow = (n) => new RegExp(`^ {4,}${n}(?:\\s*[\\u2581-\\u2588])?\\s*$`, 'm');
+      const outputRow = (n) => new RegExp(`^ {4,}${n}(?:\\s*[\\u2502\\u2503])?\\s*$`, 'm');
       click(cellOf('▸ $ seq 1 15', 'seq 1 15'));
       await terminal.waitFor('▾ $ seq 1 15');
       await terminal.waitFor(outputRow(5), {describe: 'expanded seq output row 5'});
