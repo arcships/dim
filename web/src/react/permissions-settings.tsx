@@ -4,7 +4,7 @@ import { Plus, Trash2 } from "lucide-react"
 import { useEffect, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import {
-  readExecutionSettings, readRevision, readRules, readSandboxBackend,
+  buildIsolationDocument, readExecutionSettings, readRevision, readRules, readSandboxBackend,
   type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend,
 } from "../rpc/general-settings"
 import { connection, errorMessage, readPhase, useDirtyGuard, useStoreValue } from "./stores"
@@ -119,7 +119,7 @@ export function PermissionsSettings({ text, onDirty }: {
 
   async function saveIsolation(reset = false) {
     if (!execution || disabled || isolationConflict || !canSetIsolation || (!reset && !isolationDirty)) return
-    const document = reset ? { sandbox: false, network: false } : { sandbox: isolation.sandbox, network: isolation.network }
+    const document = buildIsolationDocument(execution, isolation, reset)
     const widens = execution.sandbox && (!document.sandbox || (!execution.network && document.network))
     if ((reset || widens) && !window.confirm(reset
       ? text("Reset process isolation to Off? New commands will run without sandbox isolation.", "将进程隔离恢复为关闭？新命令将不使用沙盒隔离。")

@@ -359,6 +359,7 @@ struct Worker {
     compact_requests: Vec<u64>,
     suggestion_methods: Option<bool>,
     suggestion_throttle_noted: bool,
+    isolation_env: Option<Vec<String>>,
 }
 
 struct MemberDetailRead {
@@ -941,6 +942,7 @@ impl Worker {
             compact_requests: Vec::new(),
             suggestion_methods: None,
             suggestion_throttle_noted: false,
+            isolation_env: None,
         }
     }
 
@@ -1630,6 +1632,43 @@ impl Worker {
         self.poll_task_history().await?;
         self.changed();
         Ok(())
+    }
+
+    async fn save_or_reset_isolation(
+        &mut self,
+        expected_revision: String,
+        sandbox: bool,
+        network: bool,
+    ) {
+        if self.isolation_env.is_none()
+            && let Ok(value) = self
+                .client
+                .typed::<serde_json::Value>(
+                    "settings.read",
+                    json!({"source": "execution", "scope": "user"}),
+                )
+                .await
+        {
+            self.isolation_env = Some(execution_env(&value));
+        }
+        let document = isolation_update_document(sandbox, network, self.isolation_env.as_deref());
+        let response = self
+            .client
+            .typed::<serde_json::Value>(
+                "settings.update",
+                json!({
+                    "source": "execution",
+                    "scope": "user",
+                    "expectedRevision": expected_revision,
+                    "document": document,
+                }),
+            )
+            .await
+            .map_err(|error| error.to_string());
+        if let Ok(value) = &response {
+            self.isolation_env = Some(execution_env(value));
+        }
+        self.send(Update::Isolation(response.and_then(execution_snapshot)));
     }
 
     async fn suggestion_offered(&mut self) -> bool {
@@ -2443,16 +2482,18 @@ impl Worker {
                         "This daemon does not support execution settings".into(),
                     )));
                 } else {
-                    let result = self
+                    let response = self
                         .client
-                        .typed(
+                        .typed::<serde_json::Value>(
                             "settings.read",
                             json!({"source": "execution", "scope": "user"}),
                         )
                         .await
-                        .map_err(|error| error.to_string())
-                        .and_then(execution_snapshot);
-                    self.send(Update::Isolation(result));
+                        .map_err(|error| error.to_string());
+                    if let Ok(value) = &response {
+                        self.isolation_env = Some(execution_env(value));
+                    }
+                    self.send(Update::Isolation(response.and_then(execution_snapshot)));
                     if self.client.supports(&["host.execution.backend"]) {
                         let backend = self
                             .client
@@ -2468,38 +2509,12 @@ impl Worker {
                 sandbox,
                 network,
             } => {
-                let result = self
-                    .client
-                    .typed(
-                        "settings.update",
-                        json!({
-                            "source": "execution",
-                            "scope": "user",
-                            "expectedRevision": expected_revision,
-                            "document": {"sandbox": sandbox, "network": network},
-                        }),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(execution_snapshot);
-                self.send(Update::Isolation(result));
+                self.save_or_reset_isolation(expected_revision, sandbox, network)
+                    .await;
             }
             Command::ResetIsolation(expected_revision) => {
-                let result = self
-                    .client
-                    .typed(
-                        "settings.update",
-                        json!({
-                            "source": "execution",
-                            "scope": "user",
-                            "expectedRevision": expected_revision,
-                            "document": {"sandbox": false, "network": false},
-                        }),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(execution_snapshot);
-                self.send(Update::Isolation(result));
+                self.save_or_reset_isolation(expected_revision, false, false)
+                    .await;
             }
             Command::Suggest { turn_id } => {
                 let offered = match self.suggestion_methods {
@@ -6528,6 +6543,32 @@ struct SessionSummary {
     closed: bool,
 }
 
+fn execution_env(value: &serde_json::Value) -> Vec<String> {
+    value
+        .get("document")
+        .and_then(|document| document.get("env"))
+        .and_then(|env| env.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn isolation_update_document(
+    sandbox: bool,
+    network: bool,
+    env: Option<&[String]>,
+) -> serde_json::Value {
+    let mut document = json!({"sandbox": sandbox, "network": network});
+    if let Some(env) = env.filter(|env| !env.is_empty()) {
+        document["env"] = json!(env);
+    }
+    document
+}
+
 fn execution_snapshot(value: serde_json::Value) -> Result<ExecutionSnapshot, String> {
     let revision = value
         .get("revision")
@@ -8062,5 +8103,27 @@ mod tests {
             .await
             .expect("a replayed approval is applied");
         assert_eq!(worker.projection.approvals().len(), 1);
+    }
+
+    #[test]
+    fn isolation_update_document_preserves_configured_env_across_save_and_reset() {
+        let read = json!({
+            "revision": "r1",
+            "document": {"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]}
+        });
+        let env = execution_env(&read);
+        assert_eq!(env, vec!["DIM_OPTIN_VAR".to_string()]);
+        assert_eq!(
+            isolation_update_document(true, false, Some(&env)),
+            json!({"sandbox": true, "network": false, "env": ["DIM_OPTIN_VAR"]})
+        );
+        assert_eq!(
+            isolation_update_document(false, false, Some(&env)),
+            json!({"sandbox": false, "network": false, "env": ["DIM_OPTIN_VAR"]})
+        );
+        assert_eq!(
+            isolation_update_document(true, false, Some(&[])),
+            json!({"sandbox": true, "network": false})
+        );
     }
 }

@@ -4642,7 +4642,7 @@ async fn collect_agent_exec_env(platform: &HostPlatform, dir: &std::path::Path) 
                 command: "env".into(),
                 cwd: path_string(dir),
                 workspace: path_string(dir),
-                roots: Vec::new(),
+                roots: vec![path_string(dir)],
                 output_dir: path_string(dir),
                 timeout_ms: Some(10_000),
                 confine: SpawnConfine::Settings,

@@ -292,11 +292,30 @@ export function readModelRecording(value: unknown): ModelRecording {
   return { revision: string(source.revision), enabled: boolean(object(source.document).enabled) }
 }
 
-export type ExecutionSettings = { revision: string; sandbox: boolean; network: boolean }
+export type ExecutionSettings = { revision: string; sandbox: boolean; network: boolean; env?: string[] }
 export function readExecutionSettings(value: unknown): ExecutionSettings {
   const source = object(value)
   const document = object(source.document)
-  return { revision: string(source.revision), sandbox: boolean(document.sandbox), network: boolean(document.network) }
+  const env = document.env === undefined ? undefined : array(document.env, string)
+  return {
+    revision: string(source.revision),
+    sandbox: boolean(document.sandbox),
+    network: boolean(document.network),
+    ...(env !== undefined ? { env } : {}),
+  }
+}
+export function buildIsolationDocument(
+  execution: Pick<ExecutionSettings, "env">,
+  isolation: Pick<ExecutionSettings, "sandbox" | "network">,
+  reset: boolean,
+): { sandbox: boolean; network: boolean; env?: string[] } {
+  const document: { sandbox: boolean; network: boolean; env?: string[] } = reset
+    ? { sandbox: false, network: false }
+    : { sandbox: isolation.sandbox, network: isolation.network }
+  if (execution.env && execution.env.length > 0) {
+    document.env = execution.env
+  }
+  return document
 }
 
 export type SandboxBackend = { available: true } | { available: false; reason: string }
