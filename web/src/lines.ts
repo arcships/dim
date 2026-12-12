@@ -31,28 +31,9 @@ export function branchPurposeSummary(text: string): string {
   return [...first].slice(0, BRANCH_TITLE_LIMIT).join("").trim()
 }
 
-export type LineNameSource = {
-  title?: string
-  purpose?: string
-  rawPurpose?: boolean
-}
-
-function knownLineName(line: LineNameSource): string | undefined {
+export function lineDisplayName(line: { title?: string; purpose?: string }): string {
   if (line.title !== undefined) return line.title.trim()
-  const purpose = line.purpose ? branchPurposeSummary(line.purpose) : ""
-  if (purpose !== "" || line.rawPurpose) return purpose
-  return undefined
-}
-
-export function lineDisplayName(line: LineNameSource, fallback?: string | LineNameSource): string {
-  const known = knownLineName(line)
-  if (known !== undefined) return known
-  if (fallback === undefined) return ""
-  return typeof fallback === "string" ? fallback : lineDisplayName(fallback)
-}
-
-export function needsBranchName(line: LineView, fetched?: ReadonlyMap<string, string>): boolean {
-  return line.id !== ROOT_BRANCH_ID && line.state.kind !== "creation-failed" && !fetched?.has(line.id) && knownLineName(line) === undefined
+  return line.purpose ? branchPurposeSummary(line.purpose) : ""
 }
 
 export type LineView = {

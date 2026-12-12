@@ -3,7 +3,7 @@ import { Archive, ArrowDownUp, ChevronRight, Ellipsis, Folder, GitFork, Plus, Se
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react"
 import { sortKey } from "../components/sidebar-sort"
 import { ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
-import { lineDisplayName, needsBranchName, type LineView } from "../lines"
+import { lineDisplayName, type LineView } from "../lines"
 import type { ConnectionPhase } from "../rpc/client"
 import type { Workspace } from "../stores/sessions"
 import { useUiStore } from "../stores/ui"
@@ -18,6 +18,14 @@ export function titleFor(session: SessionSummary | undefined, fallback?: string)
 }
 
 export type BranchDirectory = { lines: readonly LineView[]; defaultBranchId: string }
+
+function sidebarLineName(line: LineView, names: ReadonlyMap<string, string> | undefined): string {
+  return lineDisplayName(line) || (line.rawPurpose ? "" : names?.get(line.id) ?? "")
+}
+
+function needsBranchName(line: LineView, fetched: ReadonlyMap<string, string> | undefined): boolean {
+  return line.id !== ROOT_BRANCH_ID && !line.rawPurpose && !lineDisplayName(line) && !fetched?.has(line.id) && line.state.kind !== "creation-failed"
+}
 
 type DirectoryBranches = {
   branchDirectories: ReadonlyMap<string, BranchDirectory>
@@ -72,7 +80,7 @@ export function SessionDirectory({ workspaces, active, phase, loaded, error, que
       const names = branchProps.branchNames.get(session.sessionId)
       const lines = directory?.lines.filter((line) => line.id !== ROOT_BRANCH_ID || directory.defaultBranchId !== ROOT_BRANCH_ID) ?? []
       const visibleIds = new Set(lines.filter((line) => (!runningOnly || line.state.kind === "working")
-        && (matchParent || includes(lineDisplayName(line, names?.get(line.id)) || line.id))).map((line) => line.id))
+        && (matchParent || includes(sidebarLineName(line, names) || line.id))).map((line) => line.id))
       for (const line of [...lines].reverse()) {
         if (line.parentId !== null && visibleIds.has(line.id)) visibleIds.add(line.parentId)
       }
@@ -243,7 +251,7 @@ function SessionGroup({ workspace, rows, active, filtered, phase, activeSurface,
             {(hasChildren || discoveryError) && <ul className="rw-member-list" id={`${listId}-children-${sessionId}`} hidden={!childrenOpen}>
               {directory && branches.map((line) => {
                 const isRoot = line.id === ROOT_BRANCH_ID
-                const name = isRoot ? translate("lines.rootBranch") : lineDisplayName(line, branchNames.get(sessionId)?.get(line.id)) || translate("lines.untitledBranch")
+                const name = isRoot ? translate("lines.rootBranch") : sidebarLineName(line, branchNames.get(sessionId)) || translate("lines.untitledBranch")
                 const running = line.state.kind === "working"
                 return <li key={line.id} className="rw-branch-row" style={{ marginInlineStart: `${Math.max(0, Math.min(line.depth - 1, 3)) * .65}rem` }}>
                   <button type="button" className="rw-directory-session rw-directory-member" aria-label={name} aria-description={running ? "Running" : undefined}

@@ -33,7 +33,7 @@ import { PluginSettings } from "./plugin-settings"
 import { ProviderSettings } from "./provider-settings"
 import { archive, chat, connection, errorMessage, readHiddenBranches, readLocale, readPhase, sessions, useStoreValue } from "./stores"
 import { SessionDirectory, titleFor, type BranchDirectory } from "./sidebar"
-import { BRANCH_TITLE_LIMIT, lineDisplayName, Lines, needsBranchName, prepareBranchTitle } from "../lines"
+import { BRANCH_TITLE_LIMIT, lineDisplayName, Lines, prepareBranchTitle } from "../lines"
 import { readBranchDetail, readBranches, readDisplayHistory } from "../rpc/read"
 import { SkillSettings } from "./skill-settings"
 import { ScheduledSettings, type SchedulePage } from "./scheduled-settings"
@@ -42,17 +42,8 @@ import { WorkspaceChangesShortcut } from "./workspace-changes"
 
 const ui = useUiStore()
 const readSessions = () => sessions.summaries.filter((session) => !archive.hidden.includes(session.sessionId)).map((session) => ({ ...session }))
-function attachedDirectoryFor(view: SessionView | undefined): BranchDirectory | undefined {
-  if (view === undefined || view.status === "closed") return undefined
-  return view.status === "ready" || view.lines.some((line) => line.id !== ROOT_BRANCH_ID)
-    ? { lines: view.lines, defaultBranchId: view.defaultBranchId }
-    : undefined
-}
-
-const readAttachedBranches = () => new Map<string, BranchDirectory>(Object.values(chat.views).flatMap((view) => {
-  const directory = attachedDirectoryFor(view)
-  return directory === undefined ? [] : [[view.sessionId, directory]]
-}))
+const readAttachedBranches = () => new Map<string, BranchDirectory>(Object.values(chat.views).flatMap((view) =>
+  view.status === "ready" ? [[view.sessionId, { lines: view.lines, defaultBranchId: view.defaultBranchId }]] : []))
 const readDirectoryError = () => sessions.error
 const readDirectorySettled = () => sessions.loaded || sessions.error !== ""
 const readSidebarCollapsed = () => ui.sidebarCollapsed
@@ -300,8 +291,6 @@ export function WorkspaceApp() {
 
   const attachedBranchesRef = useRef(attachedBranches)
   attachedBranchesRef.current = attachedBranches
-  const discoveredBranchesRef = useRef(discoveredBranches)
-  discoveredBranchesRef.current = discoveredBranches
   const branchNamesRef = useRef(branchNames)
   branchNamesRef.current = branchNames
 
@@ -332,19 +321,9 @@ export function WorkspaceApp() {
     if (loadingBranchNames.current.has(key)) return
     loadingBranchNames.current.add(key)
     try {
-      const name = await readSidebar(async () => {
-        if (connection.phase !== "connected" || !connection.supports("session.branch.get")) return undefined
-        const view = chat.views[sessionId]
-        if (view?.status === "closed") return undefined
-        const directory = attachedDirectoryFor(view) ?? discoveredBranchesRef.current.get(sessionId)
-        const current = directory?.lines.find(({ id }) => id === branchId)
-        if (current === undefined || !needsBranchName(current, branchNamesRef.current.get(sessionId))) return undefined
-        return connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail)
-          .then((detail) => lineDisplayName(detail), () => "")
-      })
-      if (name !== undefined) {
-        setBranchNames((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, name)))
-      }
+      const name = await readSidebar(() => connection.client.call("session.branch.get", { sessionId, branchId }, readBranchDetail))
+        .then((detail) => lineDisplayName(detail), () => "")
+      setBranchNames((previous) => new Map(previous).set(sessionId, new Map(previous.get(sessionId)).set(branchId, name)))
     } finally {
       loadingBranchNames.current.delete(key)
     }
