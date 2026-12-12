@@ -1699,17 +1699,20 @@ impl SqliteStorage {
         };
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
         migration_progress.cancel().checkpoint()?;
-        if let Err(failure) = super::migrate::prepare_store_with_progress(
+        let mut migrated = match super::migrate::prepare_store_with_progress(
             &path,
             offline_migration,
             migration_fault,
             &migration_progress,
         ) {
-            return Err(storage(format!(
-                "native store at {} could not be migrated to v{FORMAT}: {failure}",
-                path.display()
-            )));
-        }
+            Ok(migrated) => migrated,
+            Err(failure) => {
+                return Err(storage(format!(
+                    "native store at {} could not be migrated to v{FORMAT}: {failure}",
+                    path.display()
+                )));
+            }
+        };
         migration_progress.cancel().checkpoint()?;
         let mut connection = Connection::open(&path).map_err(storage)?;
         let opening_progress = &migration_progress;
@@ -1759,6 +1762,7 @@ impl SqliteStorage {
                 return Err(unsupported_version());
             }
             if version < FORMAT {
+                migrated = true;
                 upgrade_additive_format_in_place(&connection, version)?;
                 if known_format(&schema(&connection)?, Some(i64::from(FORMAT))) != Some(FORMAT) {
                     return Err(storage("upgraded native store has an unexpected schema"));
@@ -1794,18 +1798,19 @@ impl SqliteStorage {
         admit_target()?;
         migration_progress.cancel().checkpoint()?;
         {
-            let _lease = migration_progress.lease(store_bytes(&path));
+            let _lease = migrated.then(|| migration_progress.lease(store_bytes(&path)));
             connection.execute_batch("COMMIT").map_err(storage)?;
         }
         if let Some(id) = session_postgres_store.filter(|_| needs_binding) {
             super::binding::claim(&path, id)?;
         }
         {
-            let _lease = migration_progress.lease(store_bytes(&path));
+            let _lease = migrated.then(|| migration_progress.lease(store_bytes(&path)));
             connection
                 .pragma_update(None, "journal_mode", "WAL")
                 .map_err(storage)?;
         }
+        migration_progress.cancel().checkpoint()?;
         connection
             .pragma_update(None, "synchronous", "FULL")
             .map_err(storage)?;

@@ -859,7 +859,7 @@ pub fn migrate_store_prepare_with_fault(
         }
     };
     let progress = MigrationProgress::new(progress);
-    prepare_store_with_progress(&path, OfflineMigration::Allow, fault, &progress)
+    prepare_store_with_progress(&path, OfflineMigration::Allow, fault, &progress).map(|_| ())
 }
 
 fn migrate_store_locked(
@@ -990,7 +990,7 @@ pub(super) fn prepare_store_with_progress(
     offline_migration: OfflineMigration,
     fault: Option<fn(&str) -> Result<()>>,
     progress: &MigrationProgress,
-) -> Result<()> {
+) -> Result<bool> {
     let pending = has_pending_cutover(path);
     let from = if pending {
         None
@@ -998,7 +998,7 @@ pub(super) fn prepare_store_with_progress(
         format_needing_offline_migration(path)?
     };
     if !pending && from.is_none() {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(from) = from
         && !matches!(offline_migration, OfflineMigration::Allow)
@@ -1016,7 +1016,7 @@ pub(super) fn prepare_store_with_progress(
         return Err(error("offline migration requires confirmation"));
     }
     match migrate_store_inner(path, None, fault, progress) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         Err(failure) => {
             let backup = from
                 .map(|from| sibling_with_suffix(path, &format!(".v{from}.bak")))

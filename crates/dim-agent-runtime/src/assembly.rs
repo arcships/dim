@@ -90,11 +90,13 @@ pub struct ExternalProgress(Arc<Mutex<ExternalState>>);
 
 impl ExternalProgress {
     pub fn report(&self) {
-        self.0.lock().unwrap().reported = Some(tokio::time::Instant::now());
+        let mut state = self.0.lock().unwrap();
+        state.reported = Some(tokio::time::Instant::now());
     }
 
     pub fn lease(&self, budget: Duration) {
-        self.0.lock().unwrap().lease_deadline = Some(tokio::time::Instant::now() + budget);
+        let mut state = self.0.lock().unwrap();
+        state.lease_deadline = Some(tokio::time::Instant::now() + budget);
     }
 
     pub fn release(&self) {
@@ -198,6 +200,7 @@ impl StartupProgress {
                 .into_iter()
                 .flat_map(|id| subtree(&snapshot, id))
                 .collect();
+            let now = tokio::time::Instant::now();
             let last = {
                 let active = self.active.lock().unwrap();
                 let by_plugin = members
@@ -225,7 +228,7 @@ impl StartupProgress {
                 deadline = deadline.max(lease_deadline);
             }
             drop(external);
-            if deadline <= tokio::time::Instant::now() {
+            if deadline <= now {
                 return None;
             }
         }
