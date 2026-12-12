@@ -41,6 +41,29 @@ pub(crate) async fn settled<T>(what: &str, fact: impl std::future::Future<Output
         .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
 }
 
+pub(crate) fn private_temp_dir(prefix: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("a temporary directory under /tmp")
+}
+
+pub(crate) fn temp_dir(prefix: &str) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .expect("a temporary directory")
+}
+
+pub(crate) fn hold_temp_dir(dir: tempfile::TempDir) {
+    tokio::spawn(async move {
+        let _dir = dir;
+        std::future::pending::<()>().await;
+    });
+}
+
 fn logs() -> Arc<std::sync::Mutex<Vec<u8>>> {
     static LOGS: std::sync::OnceLock<Arc<std::sync::Mutex<Vec<u8>>>> = std::sync::OnceLock::new();
     LOGS.get_or_init(|| {
@@ -665,13 +688,11 @@ async fn session_create_rejects_trace_and_rolls_back_a_failed_main_branch() {
             }),
         );
         builder.startup_timeout(Duration::from_secs(1));
+        let socket_dir = private_temp_dir("dim-rollback-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(
-                    std::path::PathBuf::from("/tmp")
-                        .join(format!("dim-rollback-{}/server.sock", uuid::Uuid::new_v4())),
-                ),
+                unix_path: Some(socket_dir.path().join("server.sock")),
                 ..Default::default()
             },
         )
@@ -1445,11 +1466,9 @@ async fn both_transports_report_stop_failure_instead_of_success() {
                 Ok(Box::new(FailInterrupt::new(names)?))
             }),
     );
+    let socket_dir = private_temp_dir("dim-stop-failure-");
     let config = ServerConfig {
-        unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-            "dim-stop-failure-{}/server.sock",
-            uuid::Uuid::new_v4()
-        ))),
+        unix_path: Some(socket_dir.path().join("server.sock")),
         ..Default::default()
     };
     let server = serve(builder, config).await.unwrap();
@@ -2016,8 +2035,8 @@ async fn large_live_event_has_no_32mib_outbound_cap_and_slow_client_is_local() {
             }),
         );
     dim_agent_capabilities::defaults::tool_host(&mut builder, Arc::new(MockTools));
-    let socket =
-        std::path::PathBuf::from("/tmp").join(format!("dim-large-{}/s", uuid::Uuid::new_v4()));
+    let socket_dir = private_temp_dir("dim-large-");
+    let socket = socket_dir.path().join("s");
     let server = serve(
         builder,
         ServerConfig {
@@ -2179,13 +2198,11 @@ async fn attach_replies_first_and_replays_only_current_pending_approvals() {
                 seen: Arc::new(Mutex::new(vec![])),
             }),
         );
+        let socket_dir = private_temp_dir("dim-attach-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(
-                    std::path::PathBuf::from("/tmp")
-                        .join(format!("dim-attach-{}/s", uuid::Uuid::new_v4())),
-                ),
+                unix_path: Some(socket_dir.path().join("s")),
                 ..Default::default()
             },
         )

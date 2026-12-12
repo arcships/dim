@@ -29,15 +29,14 @@ fn configured_models() -> Arc<dim_agent_aimux::AimuxModels> {
     )
 }
 
-fn config(home: &Path) -> ServerConfig {
+fn config(home: &Path) -> (ServerConfig, tempfile::TempDir) {
     let models = configured_models();
     let model = models.default_model().clone();
-    ServerConfig {
+    let socket_dir = private_temp_dir("dws-");
+    let config = ServerConfig {
         model_catalog: Some(models),
         target_home: Some(home.to_owned()),
-        unix_path: Some(
-            PathBuf::from("/tmp").join(format!("dws-{}/server.sock", uuid::Uuid::new_v4())),
-        ),
+        unix_path: Some(socket_dir.path().join("server.sock")),
         session_defaults: dim_agent_runtime::SessionConfig {
             model: dim_agent_types::ModelSelection {
                 provider_id: model.provider_id,
@@ -50,11 +49,12 @@ fn config(home: &Path) -> ServerConfig {
             ..Default::default()
         },
         ..Default::default()
-    }
+    };
+    (config, socket_dir)
 }
 
 async fn launch_server(home: &Path, web_assets: Option<PathBuf>) -> RunningServer {
-    let mut config = config(home);
+    let (mut config, socket_dir) = config(home);
     config.web_assets = web_assets;
     let mut builder = AgentBuilder::new(AgentConfig::default());
     defaults::install_local_execution(
@@ -68,7 +68,9 @@ async fn launch_server(home: &Path, web_assets: Option<PathBuf>) -> RunningServe
     );
     dim_app_server::permission_rules::install(&mut builder);
     defaults::mock_model_hosts(&mut builder);
-    serve(builder, config).await.unwrap()
+    let server = serve(builder, config).await.unwrap();
+    hold_temp_dir(socket_dir);
+    server
 }
 
 async fn launch(home: &Path) -> RunningServer {

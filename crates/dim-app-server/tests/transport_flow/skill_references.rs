@@ -104,12 +104,11 @@ impl Recording {
 }
 
 fn home(name: &str) -> std::path::PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let home = std::path::PathBuf::from("/tmp")
-        .join(format!("dim-skill-refs-{name}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(home.join("rust")).unwrap();
-    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
-    home.canonicalize().unwrap()
+    let home = private_temp_dir(&format!("dim-skill-refs-{name}-"));
+    std::fs::create_dir_all(home.path().join("rust")).unwrap();
+    let path = home.path().canonicalize().unwrap();
+    hold_temp_dir(home);
+    path
 }
 
 fn project_skill(
@@ -178,19 +177,19 @@ fn build(
 }
 
 async fn serve_with(builder: AgentBuilder, database: Option<std::path::PathBuf>) -> RunningServer {
-    serve(
+    let socket_dir = private_temp_dir("dim-skill-refs-");
+    let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-skill-refs-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             database_path: database,
             ..Default::default()
         },
     )
     .await
-    .unwrap()
+    .unwrap();
+    hold_temp_dir(socket_dir);
+    server
 }
 
 async fn prepare_catalog(

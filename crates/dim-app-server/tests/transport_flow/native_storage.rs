@@ -1535,9 +1535,8 @@ async fn storage_report_counts_the_pages_the_offline_vacuum_returns() {
             .unwrap()
     }
 
-    let directory = std::env::temp_dir().join(format!("dim-report-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let database = directory.join("dimcode.sqlite");
+    let directory = temp_dir("dim-report-");
+    let database = directory.path().join("dimcode.sqlite");
     let config = ServerConfig {
         database_path: Some(database.clone()),
         ..Default::default()
@@ -1613,7 +1612,6 @@ async fn storage_report_counts_the_pages_the_offline_vacuum_returns() {
     drop(agent);
     server.shutdown();
     server.join().await.unwrap();
-    tokio::fs::remove_dir_all(directory).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

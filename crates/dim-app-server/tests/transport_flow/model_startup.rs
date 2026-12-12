@@ -104,13 +104,11 @@ async fn start(home: &Path) -> RunningServer {
     );
     defaults::tool_host(&mut builder, Arc::new(MockTools));
     dim_app_server::collaboration::install(&mut builder);
-    serve(
+    let socket_dir = private_temp_dir("dim-startup-sock-");
+    let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                "dim-startup-sock-{}/server.sock",
-                uuid::Uuid::new_v4()
-            ))),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             product_home: Some(home.to_owned()),
             target_home: Some(home.join("native")),
             idle_unload_after: Duration::from_secs(3600),
@@ -118,7 +116,9 @@ async fn start(home: &Path) -> RunningServer {
         },
     )
     .await
-    .unwrap()
+    .unwrap();
+    hold_temp_dir(socket_dir);
+    server
 }
 
 fn startup(base: &str, format: &str, credential: &str) -> Value {
@@ -248,8 +248,8 @@ async fn model_preview_resolves_startup_without_creating_sessions_or_saving_choi
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn temporary_startup_connections_execute_all_formats_without_sharing_or_persisting_secrets() {
-    let home = std::env::temp_dir().join(format!("dim-startup-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&home).unwrap();
+    let home_dir = temp_dir("dim-startup-");
+    let home = home_dir.path().to_path_buf();
     use base64::Engine;
     let png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR42mP4zwAE/xkgFAAb8gP9PpddpAAAAABJRU5ErkJggg==";
     let image_path = home.join("image.png");
@@ -562,7 +562,6 @@ async fn temporary_startup_connections_execute_all_formats_without_sharing_or_pe
     }
     stop.cancel();
     fixture.await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1815,8 +1814,8 @@ async fn an_opened_branch_returns_its_environment_snapshots_and_admits_a_tempora
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attached_restored_branch_adopts_its_temporary_route_without_an_idle() {
-    let home = std::env::temp_dir().join(format!("dim-attach-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&home).unwrap();
+    let home_dir = temp_dir("dim-attach-");
+    let home = home_dir.path().to_path_buf();
     let server = start(&home).await;
     let mut client = Client::new_version(&server, false, 3).await;
     let view = client
@@ -1870,7 +1869,6 @@ async fn an_attached_restored_branch_adopts_its_temporary_route_without_an_idle(
 
     server.shutdown();
     server.join().await.unwrap();
-    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

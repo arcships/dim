@@ -66,13 +66,11 @@ async fn failed_branch_build_keeps_private_details_off_both_transports() {
                 Ok(Box::new(FailChildBuild::new(names)?))
             },
         ));
+        let socket_dir = private_temp_dir("dim-build-error-");
         let server = serve(
             builder,
             ServerConfig {
-                unix_path: Some(std::path::PathBuf::from("/tmp").join(format!(
-                    "dim-build-error-{}/server.sock",
-                    uuid::Uuid::new_v4()
-                ))),
+                unix_path: Some(socket_dir.path().join("server.sock")),
                 ..Default::default()
             },
         )

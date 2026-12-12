@@ -583,17 +583,8 @@ async fn launch_prompt_sources(
     store: &Store,
     today: Arc<std::sync::Mutex<String>>,
 ) -> (RunningServer, dim_agent_runtime::Agent, std::path::PathBuf) {
-    let home = std::env::temp_dir().join(format!(
-        "dp-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
-    ));
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&home)
-            .unwrap();
-    }
+    let home_dir = private_temp_dir("dp-");
+    let home = home_dir.path().to_path_buf();
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(dim_agent_runtime::TimelineStoreBinding::new(Arc::new(
         dim_agent_runtime::MemoryTimelineStore::default(),
@@ -618,6 +609,7 @@ async fn launch_prompt_sources(
     let mut config = store.config();
     config.unix_path = Some(home.join("server.sock"));
     let server = serve(builder, config).await.unwrap();
+    hold_temp_dir(home_dir);
     let agent = server.agent().unwrap();
     (server, agent, home)
 }

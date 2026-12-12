@@ -102,7 +102,8 @@ pub(super) async fn web_client(address: &str, cookie: &str) -> Client {
 }
 
 pub(super) fn frontend_fixture() -> std::path::PathBuf {
-    let assets = std::env::temp_dir().join(format!("dim-web-{}", uuid::Uuid::new_v4()));
+    let dir = temp_dir("dim-web-");
+    let assets = dir.path().to_path_buf();
     std::fs::create_dir_all(assets.join("assets")).unwrap();
     std::fs::write(
         assets.join("index.html"),
@@ -115,6 +116,7 @@ pub(super) fn frontend_fixture() -> std::path::PathBuf {
         r#"{"version":"0.0.1","protocolVersion":4,"sourceCommit":"x"}"#,
     )
     .unwrap();
+    hold_temp_dir(dir);
     assets
 }
 
@@ -306,14 +308,9 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
         model_provider::ModelProviderPlugin, workspace_tools::WorkspaceToolsConfig,
     };
     use dim_agent_runtime::SessionConfig;
-    use std::os::unix::fs::DirBuilderExt;
 
-    let home = std::path::PathBuf::from("/tmp").join(format!("dw-{}", uuid::Uuid::new_v4()));
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&home)
-        .unwrap();
+    let home_dir = private_temp_dir("dw-");
+    let home = home_dir.path().to_path_buf();
     let native = home.join("rust");
     let assets = home.join("web");
     std::fs::create_dir_all(assets.join("assets")).unwrap();
@@ -354,6 +351,7 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
     )
     .await
     .unwrap();
+    hold_temp_dir(home_dir);
     let mut local = Client::new_version(&server, false, 3).await;
     let caps = dim_agent_types::CatalogCapabilities::with_limits(32000, 2048);
     assert_ok(&local.rpc("provider.create", json!({"providerId":"018ec73f-0000-7000-8000-000000000011","displayName":"Fixture","connection":{"driverKind":"openai-compatible","baseUrl":"http://127.0.0.1:1/v1","auth":{"type":"bearer"},"credential":{"action":"set","value":"fixture-secret"}},"models":[{"modelId":"alpha","displayName":"alpha","status":"active","capabilities":caps}],"enabled":true})).await);

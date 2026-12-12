@@ -89,18 +89,17 @@ async fn setup(ws: bool) -> (RunningServer, Client, String, Arc<Gate>) {
                 Ok(Box::new(DelayPlugin::new(names, plugin_gate.clone())?))
             }),
     );
+    let socket_dir = private_temp_dir("dim-barrier-");
     let server = serve(
         builder,
         ServerConfig {
-            unix_path: Some(
-                std::path::PathBuf::from("/tmp")
-                    .join(format!("dim-barrier-{}/server.sock", uuid::Uuid::new_v4())),
-            ),
+            unix_path: Some(socket_dir.path().join("server.sock")),
             ..Default::default()
         },
     )
     .await
     .unwrap();
+    hold_temp_dir(socket_dir);
     let mut client = Client::new_version(&server, ws, 2).await;
     let created = client
         .rpc("session.create", json!({"cwd":std::env::temp_dir()}))
