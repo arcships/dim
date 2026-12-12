@@ -289,6 +289,7 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	var firstLaunch atomic.Value
 	dir := t.TempDir()
 	workspace := filepath.Join(dir, "project")
+	child := filepath.Join(dir, "managed", "feature")
 	hash, _ := mobileWorkspaceIdentity(workspace)
 	store := newMobileInputStore(dir, accountTicket{AccountID: "owner", Generation: "g1"})
 	var created, submitted, imported atomic.Int32
@@ -316,15 +317,22 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 				return ""
 			}
 			return `{"sessionId":"new"}`
+		case "worktree.list":
+			return fmt.Sprintf(`{"worktrees":[{"root":%q,"sourceCwd":%q,"branch":"feature","sessions":["new"],"missing":false,"gitMissing":false,"unknown":false,"unregistered":false}]}`, child, workspace)
 		case "session.catalog":
-			return fmt.Sprintf(`{"sessions":[{"sessionId":"new","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
+			return fmt.Sprintf(`{"sessions":[{"sessionId":"new","cwd":%q,"sourceCwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, child, workspace)
 		case "session.detach":
 			return "{}"
 		case "session.attach":
+			var attach v4MobileAttach
+			if json.Unmarshal(request.Params, &attach) != nil || attach.Cwd != child || attach.SessionID != "new" {
+				t.Errorf("created session did not attach its managed worktree: %s", request.Params)
+				return ""
+			}
 			if interruption == request.Method && interrupted.CompareAndSwap(false, true) {
 				return ""
 			}
-			return fmt.Sprintf(`{"sessionId":"new","cwd":%q,"defaultBranch":{"branchId":"main","sequence":0}}`, workspace)
+			return fmt.Sprintf(`{"sessionId":"new","cwd":%q,"defaultBranch":{"branchId":"main","sequence":0}}`, child)
 		case "session.history.mobile":
 			return `{"items":[],"through":0,"nextAfter":0,"done":true,"historySource":"live_owner","execution":"idle"}`
 		case "session.input_lookup":
@@ -354,7 +362,8 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 	}
 	configure := func() *mobileBusiness {
 		b := inputTestBusiness(t, store, handle)
-		b.controls = []string{mobileInputResumeCapability, mobileCreatePreferencesCapability, mobileCreateWorktreeCapability}
+		b.controls = []string{mobileInputResumeCapability, mobileCreatePreferencesCapability, mobileCreateWorktreeCapability, mobileWorktreeGroupCapability}
+		b.directory.groupWorktrees = true
 		b.active = nil
 		b.attachments = &mobileAttachmentStore{dir}
 		b.fileImport = func(_ context.Context, header mobileNativeUploadHeader, _ io.Reader, _ func(context.Context) error) (mobileNativeFile, bool, error) {
@@ -410,7 +419,7 @@ func testMobileAttachmentCreatedInput(t *testing.T, interruption string) {
 		}
 		if interruption == "session.create" {
 			legacy := configure()
-			legacy.controls = []string{mobileCreatePreferencesCapability, mobileCreateWorktreeCapability}
+			legacy.controls = []string{mobileCreatePreferencesCapability, mobileCreateWorktreeCapability, mobileWorktreeGroupCapability}
 			if got := inputTestCall(t, legacy, "session.send_input", params); got != pending || imported.Load() != 0 {
 				t.Fatalf("lost launch retried without negotiation: %+v", got)
 			}
