@@ -32,6 +32,7 @@ type mobileInputRecord struct {
 	NativeID uuid.UUID         `json:"submissionId"`
 	Original mobileInputTarget `json:"originalTarget"`
 	Phase    mobileInputPhase  `json:"phase"`
+	Launch   *v4MobileCreate   `json:"launch,omitempty"`
 	Target   v4MobileTarget    `json:"nativeTarget"`
 	Event    string            `json:"inputEventId,omitempty"`
 	Reason   string            `json:"reason,omitempty"`
@@ -88,7 +89,8 @@ func (s mobileInputStore) find(id uuid.UUID) (mobileInputRecord, error) {
 		return record, err
 	}
 	operationID, err := s.operationID(record.ID, record.Steer)
-	if err != nil || record.NativeID != id || operationID != id || record.Intent == "" {
+	if err != nil || record.NativeID != id || operationID != id || record.Intent == "" ||
+		(record.Launch != nil && record.Launch.LaunchID != "mobile-"+id.String()) {
 		return mobileInputRecord{}, errors.New("invalid saved mobile input")
 	}
 	return record, nil
@@ -111,14 +113,14 @@ func (s mobileInputStore) projectedID(id string, target v4MobileTarget) string {
 	return record.ID
 }
 
-func (s mobileInputStore) lockStoreDispatch(ctx context.Context) (*flock.Flock, error) {
+func (s mobileInputStore) lockDispatch(ctx context.Context) (*flock.Flock, error) {
 	lock := flock.New(filepath.Join(s.dir, "rcp-input-v1-store-"+s.scope+".lock"))
 	ok, err := lock.TryLockContext(ctx, 20*time.Millisecond)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
-		return nil, errors.New("Store input dispatch is busy")
+		return nil, errors.New("mobile input dispatch is busy")
 	}
 	return lock, nil
 }
