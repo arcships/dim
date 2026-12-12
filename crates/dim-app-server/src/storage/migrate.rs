@@ -49,8 +49,15 @@ pub(crate) struct MigrationCancel {
 impl MigrationCancel {
     pub(crate) fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        for interrupt in self.interrupts.lock().unwrap().iter() {
-            interrupt.interrupt();
+        let handles = std::mem::take(&mut *self.interrupts.lock().unwrap());
+        if !handles.is_empty() {
+            let _ = std::thread::Builder::new()
+                .name("dim-sqlite-interrupt".into())
+                .spawn(move || {
+                    for interrupt in handles.into_iter().rev() {
+                        interrupt.interrupt();
+                    }
+                });
         }
     }
 
@@ -69,7 +76,9 @@ impl MigrationCancel {
         let handle = connection.get_interrupt_handle();
         let mut interrupts = self.interrupts.lock().unwrap();
         if self.is_cancelled() {
+            drop(interrupts);
             handle.interrupt();
+            return;
         }
         interrupts.push(handle);
     }
@@ -432,6 +441,7 @@ fn finish_cutover(
                 sync_parent_dir(path, progress)?;
             }
             migration_fault_point(fault, "between_renames")?;
+            progress.cancel().checkpoint()?;
             std::fs::rename(&staging_v62, path).map_err(error)?;
             sync_parent_dir(path, progress)?;
             let _ = std::fs::remove_file(&old_path);
