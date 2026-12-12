@@ -16,6 +16,9 @@ pub const NON_TEXT: Floor = Floor {
     ratio: 3.0,
     lc: 0.0,
 };
+pub const SCROLLBAR_TRACK_MIN_CONTRAST: f64 = 1.25;
+pub const SCROLLBAR_THUMB_MIN_CONTRAST: f64 = NON_TEXT.ratio;
+pub const SCROLLBAR_THUMB_TRACK_MIN_CONTRAST: f64 = 2.0;
 
 pub type Rgb = [f64; 3];
 
@@ -136,6 +139,26 @@ pub fn surface_for_background(surface: Rgb, background: Rgb) -> Rgb {
         }
     }
     target
+}
+
+fn quantize(rgb: Rgb) -> Rgb {
+    rgb.map(|c| f64::from((c * 255.0).round() as u8) / 255.0)
+}
+
+pub fn scrollbar_colors(background: Rgb) -> (Rgb, Rgb) {
+    let target = target_for(background);
+    let track = (1u8..=255)
+        .map(|step| quantize(blend(background, target, f64::from(step) / 255.0)))
+        .find(|&candidate| contrast_ratio(candidate, background) >= SCROLLBAR_TRACK_MIN_CONTRAST)
+        .unwrap_or(target);
+    let thumb = (1u8..=255)
+        .map(|step| quantize(blend(background, target, f64::from(step) / 255.0)))
+        .find(|&candidate| {
+            contrast_ratio(candidate, background) >= SCROLLBAR_THUMB_MIN_CONTRAST
+                && contrast_ratio(candidate, track) >= SCROLLBAR_THUMB_TRACK_MIN_CONTRAST
+        })
+        .unwrap_or(target);
+    (thumb, track)
 }
 
 #[cfg(test)]
