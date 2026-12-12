@@ -407,11 +407,42 @@ fn verify_installed_database(
     Ok(())
 }
 
+fn replace_in_two_steps(
+    staging: &Path,
+    path: &Path,
+    old_path: &Path,
+    fault: Option<fn(&str) -> Result<()>>,
+    progress: &MigrationProgress,
+) -> Result<()> {
+    if path.is_file() {
+        let _ = std::fs::remove_file(old_path);
+        std::fs::rename(path, old_path).map_err(error)?;
+        sync_parent_dir(path, progress)?;
+    }
+    migration_fault_point(fault, "between_renames")?;
+    progress.cancel().checkpoint()?;
+    std::fs::rename(staging, path).map_err(error)?;
+    sync_parent_dir(path, progress)?;
+    let _ = std::fs::remove_file(old_path);
+    sync_parent_dir(path, progress)?;
+    Ok(())
+}
+
 fn finish_cutover(
     path: &Path,
     cutover: &PendingCutover,
     fault: Option<fn(&str) -> Result<()>>,
     progress: &MigrationProgress,
+) -> Result<MigratedStore> {
+    finish_cutover_with_replace_mode(path, cutover, fault, progress, cfg!(windows))
+}
+
+fn finish_cutover_with_replace_mode(
+    path: &Path,
+    cutover: &PendingCutover,
+    fault: Option<fn(&str) -> Result<()>>,
+    progress: &MigrationProgress,
+    two_step_replace: bool,
 ) -> Result<MigratedStore> {
     let staging_v61 = sibling_with_suffix(path, ".migrate-v61");
     let staging_v62 = sibling_with_suffix(path, ".migrate-staging");
@@ -432,22 +463,9 @@ fn finish_cutover(
             )));
         }
         progress.cancel().checkpoint()?;
-        #[cfg(windows)]
-        {
-            if path.is_file() {
-                let _ = std::fs::remove_file(&old_path);
-                std::fs::rename(path, &old_path).map_err(error)?;
-                sync_parent_dir(path, progress)?;
-            }
-            migration_fault_point(fault, "between_renames")?;
-            progress.cancel().checkpoint()?;
-            std::fs::rename(&staging_v62, path).map_err(error)?;
-            sync_parent_dir(path, progress)?;
-            let _ = std::fs::remove_file(&old_path);
-            sync_parent_dir(path, progress)?;
-        }
-        #[cfg(not(windows))]
-        {
+        if two_step_replace {
+            replace_in_two_steps(&staging_v62, path, &old_path, fault, progress)?;
+        } else {
             std::fs::rename(&staging_v62, path).map_err(error)?;
             sync_parent_dir(path, progress)?;
             let _ = std::fs::remove_file(&old_path);
@@ -1591,4 +1609,142 @@ fn cancel_does_not_block_on_a_closing_connection_interrupt_lock() {
         latched,
         "cancel() must latch the cancelled flag immediately"
     );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn two_step_replace_cancels_between_renames_and_recovers_on_restart() {
+    static BETWEEN_RENAMES_CANCEL: Mutex<Option<MigrationCancel>> = Mutex::new(None);
+    static REACHED_BETWEEN_RENAMES: AtomicBool = AtomicBool::new(false);
+
+    struct ResetSlot;
+    impl Drop for ResetSlot {
+        fn drop(&mut self) {
+            *BETWEEN_RENAMES_CANCEL.lock().unwrap() = None;
+            REACHED_BETWEEN_RENAMES.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn cancel_between_renames(stage: &str) -> Result<()> {
+        if stage == "between_renames" {
+            REACHED_BETWEEN_RENAMES.store(true, Ordering::SeqCst);
+            if let Some(cancel) = BETWEEN_RENAMES_CANCEL.lock().unwrap().as_ref() {
+                cancel.cancel();
+            }
+        }
+        Ok(())
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let built = directory.path().join("built.sqlite");
+    let seed = super::sqlite::SqliteStorage::open(built.clone()).unwrap();
+    seed.close().await.unwrap();
+
+    let path = directory.path().join("dimcode.sqlite");
+    let staging = sibling_with_suffix(&path, ".migrate-staging");
+    let old_path = sibling_with_suffix(&path, ".migrate-old");
+    let backup = sibling_with_suffix(&path, ".v61.bak");
+    std::fs::copy(&built, &staging).unwrap();
+    let canonical_sentinel = b"pre-cutover-canonical-store";
+    std::fs::write(&path, canonical_sentinel).unwrap();
+    std::fs::write(&backup, canonical_sentinel).unwrap();
+
+    let staging_sha256 = file_sha256(&staging, &MigrationProgress::new(None)).unwrap();
+    let pending = PendingCutover {
+        from: LEGACY_V61_FORMAT,
+        to: FORMAT,
+        before_bytes: canonical_sentinel.len() as u64,
+        backup: backup.clone(),
+        staging_sha256,
+    };
+    write_pending_cutover(&path, &pending, &MigrationProgress::new(None)).unwrap();
+
+    let cancel = MigrationCancel::default();
+    let _reset = ResetSlot;
+    *BETWEEN_RENAMES_CANCEL.lock().unwrap() = Some(cancel.clone());
+    REACHED_BETWEEN_RENAMES.store(false, Ordering::SeqCst);
+
+    let progress = MigrationProgress::with_cancel(None, cancel.clone());
+    let outcome = finish_cutover_with_replace_mode(
+        &path,
+        &pending,
+        Some(cancel_between_renames),
+        &progress,
+        true,
+    );
+    let failure = outcome.expect_err("cancellation between the two renames must abort cutover");
+    assert!(
+        REACHED_BETWEEN_RENAMES.load(Ordering::SeqCst),
+        "two-step replacement must invoke the between_renames point"
+    );
+    assert!(
+        cancel.is_cancelled(),
+        "the between_renames hook must latch cancellation"
+    );
+    assert!(
+        failure.to_string().contains("cancelled"),
+        "the abort must come from the cancellation checkpoint: {failure}"
+    );
+    assert!(
+        !path.exists(),
+        "cancellation between renames must not install the staged database at the canonical path"
+    );
+    assert_eq!(
+        std::fs::read(&old_path).unwrap(),
+        canonical_sentinel,
+        "the first rename must have moved the original canonical file to .migrate-old"
+    );
+    assert!(
+        staging.is_file(),
+        "cancellation between renames must leave the staged database in place for recovery"
+    );
+    assert!(
+        commit_path(&path).is_file(),
+        "the cutover journal must remain on disk until recovery finishes"
+    );
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        canonical_sentinel,
+        "the pre-migration backup must stay intact"
+    );
+
+    let persisted = read_pending_cutover(&path)
+        .unwrap()
+        .expect("cutover journal must remain readable after between-renames cancellation");
+    let recovered = finish_cutover_with_replace_mode(
+        &path,
+        &persisted,
+        None,
+        &MigrationProgress::new(None),
+        true,
+    )
+    .expect("restarting two-step cutover from the mid-rename state must recover");
+    assert_eq!(recovered.from, LEGACY_V61_FORMAT);
+    assert_eq!(recovered.to, FORMAT);
+    assert_eq!(recovered.backup, Some(backup.clone()));
+    assert!(
+        path.is_file(),
+        "recovery must install the staged database at the canonical path"
+    );
+    assert!(
+        !staging.exists(),
+        "recovery must consume the staged database"
+    );
+    assert!(
+        !old_path.exists(),
+        "recovery must clean up .migrate-old after installing the new database"
+    );
+    assert!(
+        !commit_path(&path).exists(),
+        "recovery must remove the cutover journal once installation succeeds"
+    );
+    assert_eq!(
+        std::fs::read(&backup).unwrap(),
+        canonical_sentinel,
+        "recovery must preserve the pre-migration backup"
+    );
+
+    let reopened = super::sqlite::SqliteStorage::open(path.clone())
+        .expect("the recovered canonical store must open cleanly");
+    reopened.close().await.unwrap();
 }

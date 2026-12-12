@@ -13,7 +13,10 @@ use std::{
     io::Write,
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -2973,10 +2976,17 @@ impl SqliteStoragePlugin {
                     .map_err(open_failed)?
             }
         };
+        let published = Arc::new(AtomicBool::new(false));
+        let close_published = published.clone();
+        let close_path = self.path.clone();
         let owned = db.clone();
-        if let Err(error) =
-            ctx.effect(move || async move { owned.close().await.map_err(Into::into) })
-        {
+        if let Err(error) = ctx.effect(move || async move {
+            if close_published.load(Ordering::SeqCst) {
+                owned.close().await.map_err(Into::into)
+            } else {
+                close_storage_within_budget(&close_path, owned, close_budget).await
+            }
+        }) {
             close_storage_within_budget(&self.path, db, close_budget).await?;
             return Err(error);
         }
@@ -2984,14 +2994,18 @@ impl SqliteStoragePlugin {
         if let Some(before_provide) = before_provide {
             before_provide(&db);
         }
-        if let Some(assembly) = &self.assembly {
-            assembly.store_opened();
-        }
         ctx.provide_at(
             host_key("sqliteStorage"),
             Arc::new(SqliteFace(db.clone())) as Arc<dyn HostDispatch>,
         )?;
         ctx.provide_as::<SqliteStorage>(db)?;
+        if ctx.is_shutting_down() {
+            return Err(open_failed("the store open was cancelled during shutdown"));
+        }
+        if let Some(assembly) = &self.assembly {
+            assembly.store_opened();
+        }
+        published.store(true, Ordering::SeqCst);
         Ok(())
     }
 }
