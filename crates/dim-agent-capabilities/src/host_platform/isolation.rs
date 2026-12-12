@@ -1,6 +1,7 @@
+#[cfg(target_os = "macos")]
+use super::ENVIRONMENT;
 use super::{
-    ENVIRONMENT, HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SystemServices,
-    TemporaryDirectory,
+    HostPlatform, Isolation, ProcessSpec, ProcessSpecError, SystemServices, TemporaryDirectory,
 };
 use std::path::Path;
 use std::{ffi::OsString, path::PathBuf};
