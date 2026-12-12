@@ -2499,3 +2499,329 @@ test("stopping from the web leaves the reason to the server", async t => {
   await chat.stop("session", "worker")
   assert.deepEqual(stopped, { sessionId: "session", branchId: "worker" })
 })
+
+test("createLine sends title only when advertised, omits blank titles, and rejects invalid titles", async t => {
+  const calls = []
+  let titleFeature = true
+  const chat = session(t, () => page([], 0), {
+    "session.branch_create": params => {
+      calls.push(params)
+      return { branch: { branchId: `b-${calls.length}`, parentBranchId: params.parentBranchId, branchPoint: params.at, title: params.title } }
+    },
+  })
+  const baseSupports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = name =>
+    name === "session.branch_create.title" ? titleFeature : baseSupports(name)
+
+  await chat.createLine("session", "main", 4, "check cold start\nmore", "  CI watch  ")
+  assert.deepEqual(calls[0], {
+    sessionId: "session",
+    parentBranchId: "main",
+    at: 4,
+    prompt: "check cold start\nmore",
+    title: "CI watch",
+  })
+
+  await chat.createLine("session", "main", 4, "check cold start", "   ")
+  assert.equal("title" in calls[1], false)
+  assert.deepEqual(calls[1], {
+    sessionId: "session",
+    parentBranchId: "main",
+    at: 4,
+    prompt: "check cold start",
+  })
+
+  await chat.createLine("session", "main", 4, "check cold start")
+  assert.equal("title" in calls[2], false)
+
+  await assert.rejects(() => chat.createLine("session", "main", 4, "check cold start", "a".repeat(121)))
+  await assert.rejects(() => chat.createLine("session", "main", 4, "check cold start", "first\nsecond"))
+  assert.equal(calls.length, 3)
+
+  titleFeature = false
+  await chat.createLine("session", "main", 4, "check cold start", "CI watch")
+  assert.equal("title" in calls[3], false)
+})
+
+test("createLine rejects titles with leading or trailing line separators without sending RPC", async t => {
+  const calls = []
+  const chat = session(t, () => page([], 0), {
+    "session.branch_create": params => {
+      calls.push(params)
+      return { branch: { branchId: "b-1", parentBranchId: params.parentBranchId, branchPoint: params.at, title: params.title } }
+    },
+  })
+  const baseSupports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = name =>
+    name === "session.branch_create.title" ? true : baseSupports(name)
+
+  for (const raw of ["\u2028CI", "CI\u2029", "CI\u0085", "CI\u2028tags", "\nCI", "CI\r"]) {
+    await assert.rejects(() => chat.createLine("session", "main", 4, "work", raw))
+  }
+  assert.deepEqual(calls, [])
+})
+
+test("legacy directory names come from loaded history or opened child details without background branch.get", async t => {
+  const { lineDisplayName } = await import("../src/lines.ts")
+  const branchGetCalls = []
+  const fact = event(1, { kind: "branch-create", branchId: "worker", at: 0, prompt: "Review docs\nmore", source: { kind: "user", operationId: "op" } })
+  const chat = session(t, p => page(p.branchId === "main" ? [fact] : [], 1), {
+    "session.branches": () => ({
+      branches: [
+        { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" },
+        { branchId: "older", parentBranchId: "main", branchPoint: 0, head: 2, state: "open" },
+        { branchId: "titled", parentBranchId: "main", branchPoint: 0, head: 3, state: "open", title: "CI watch" },
+      ],
+      defaultBranchId: "main",
+    }),
+    "session.branch.get": params => {
+      branchGetCalls.push(params.branchId)
+      if (params.branchId === "older") {
+        return { branchId: "older", parentBranchId: "main", branchPoint: 0, head: 2, state: "open", purpose: "Old branch task\nmore" }
+      }
+      return { ...params, parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }
+    },
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.status === "ready")
+  assert.equal(chat.views.session.status, "ready")
+  assert.equal(lineDisplayName(chat.views.session.lines.find(line => line.id === "worker")), "Review docs")
+  assert.equal(lineDisplayName(chat.views.session.lines.find(line => line.id === "titled")), "CI watch")
+  assert.equal(lineDisplayName(chat.views.session.lines.find(line => line.id === "older")), "")
+  assert.deepEqual(branchGetCalls, [])
+
+  chat.ensureLine("session", "older")
+  await until(() => chat.views.session.branches.older?.status === "ready")
+  assert.equal(chat.views.session.branches.older?.status, "ready")
+  assert.equal(lineDisplayName(chat.views.session.lines.find(line => line.id === "older")), "Old branch task")
+  assert.deepEqual(branchGetCalls, ["older"])
+
+  await chat.resync()
+  assert.equal(chat.views.session.status, "ready")
+  assert.equal(lineDisplayName(chat.views.session.lines.find(line => line.id === "older")), "Old branch task")
+})
+
+test("retryCentre populates legacy child names from retried parent history without background branch.get", async t => {
+  const calls = []
+  let failed = false
+  const fact = event(1, { kind: "branch-create", branchId: "worker", at: 0, prompt: "Review docs\nmore", source: { kind: "user", operationId: "op" } })
+  const chat = session(t, () => {
+    if (!failed) {
+      failed = true
+      throw new Error("history unavailable")
+    }
+    return page([fact], 1)
+  }, {
+    "session.branch.get": ({ branchId }) => {
+      calls.push(branchId)
+      return { branchId, parentBranchId: "main", branchPoint: 0, head: 1, state: "open", purpose: "Should not run" }
+    },
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.status === "failed")
+  assert.equal(chat.views.session.status, "failed")
+  chat.retryCentre("session")
+  await until(() => chat.views.session.status === "ready" && !chat.views.session.retryingCentre)
+  assert.equal(chat.views.session.status, "ready")
+  assert.equal(chat.views.session.retryingCentre, undefined)
+  assert.equal(chat.views.session.lines[1].purpose, "Review docs")
+  assert.deepEqual(calls, [])
+})
+
+test("loadEarlier populates legacy child names from paginated parent history without branch.get", async t => {
+  const earlierFact = event(1, { kind: "branch-create", branchId: "worker", at: 0, prompt: "Earlier branch\nmore", source: { kind: "user", operationId: "op" } })
+  let detailCalls = 0
+  const chat = session(t, params => {
+    if (params.before === undefined) return { ...page([input(10, "recent")], 10), nextBefore: 10, done: false }
+    return { ...page([earlierFact], 10), nextBefore: 1, done: true }
+  }, {
+    "session.branches": () => ({
+      branches: [{ branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }],
+      defaultBranchId: "main",
+    }),
+    "session.branch.get": () => {
+      detailCalls++
+      throw new Error("should not call branch.get")
+    },
+  }, true, true, true)
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch.get" && key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.status === "ready")
+  assert.equal(chat.views.session.status, "ready")
+  assert.equal(chat.views.session.earlier, true)
+  assert.equal(chat.views.session.lines[1].purpose, "")
+  await chat.loadEarlier("session", "main")
+  assert.equal(chat.views.session.lines[1].purpose, "Earlier branch")
+  assert.equal(detailCalls, 0)
+})
+
+test("a late child detail response does not overwrite a newer terminal line state or revive sessionRunning", async t => {
+  const held = deferred()
+  const started = deferred()
+  const branch = { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 2, state: "ending" }
+  const chat = session(t, () => page([], 2), {
+    "session.branches": () => ({ branches: [branch], defaultBranchId: "main" }),
+    "session.branch.get": () => {
+      started.resolve()
+      return held.promise
+    },
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  await until(() => chat.views.session.status === "ready")
+  assert.equal(chat.views.session.status, "ready")
+  const line = () => chat.views.session.lines.find(entry => entry.id === "worker")
+  chat.ensureLine("session", "worker")
+  await started.promise
+
+  chat.receive({ method: "session.state", sessionId: "session", branchId: "worker", running: false, stopping: true })
+  receive(chat, "main", event(1, { kind: "branch-ended", branchId: "worker", source: { kind: "host", operationId: "end" } }))
+  await until(() => line()?.state.kind === "ended-by-operation")
+  assert.equal(line()?.state.kind, "ended-by-operation")
+  assert.equal(chat.views.session.sessionRunning, false)
+
+  held.resolve({ ...branch, purpose: "Review docs", end: { source: { kind: "host", operationId: "end" } } })
+  await until(() => chat.views.session.branches.worker?.status === "ready")
+  assert.equal(chat.views.session.branches.worker?.status, "ready")
+  assert.equal(line()?.purpose, "Review docs")
+  assert.equal(line()?.state.kind, "ended-by-operation")
+  assert.equal(chat.views.session.sessionRunning, false)
+})
+
+test("opening a child that is still ending with an end record keeps ending state and sessionRunning", async t => {
+  const { readBranchDetail } = await import("../src/rpc/read.ts")
+  const branch = { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 3, state: "ending", title: "Task" }
+  const chat = session(t, () => page([], 3), {
+    "session.branches": () => readBranches({ branches: [branch], defaultBranchId: "main" }),
+    "session.branch.get": () => readBranchDetail({
+      ...branch,
+      purpose: "Work",
+      end: { source: { kind: "tool", turnId: "t", requestId: "r", callId: "c" } },
+    }),
+  })
+  await until(() => chat.views.session.status === "ready")
+  const view = chat.views.session
+  assert.equal(view.status, "ready")
+  chat.receive({ method: "session.state", sessionId: "session", branchId: "worker", running: true, stopping: false })
+  assert.deepEqual([view.lines[1].state.kind, view.sessionRunning], ["ending", true])
+
+  chat.ensureLine("session", "worker")
+  await until(() => view.branches.worker?.status === "ready")
+  assert.equal(view.branches.worker?.status, "ready")
+  assert.equal(view.branches.worker?.running, true)
+  assert.deepEqual([view.lines[1].state.kind, view.sessionRunning], ["ending", true])
+})
+
+test("opening a child with a trimmed legacy detail does not overwrite the raw creation prompt summary and loadEarlier upgrades trimmed details", async t => {
+  const { readBranchDetail } = await import("../src/rpc/read.ts")
+  const expected = "🎉".repeat(116)
+  const prompt = `    ${expected}TAIL\nbody`
+  const trimmed = prompt.split("\n")[0].trim()
+  const branch = { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }
+  const fact = event(1, { kind: "branch-create", branchId: "worker", at: 0, prompt, source: { kind: "user", operationId: "op" } })
+  const chat = session(t, p => page(p.branchId === "main" ? [fact] : [], 1), {
+    "session.branches": () => readBranches({ branches: [branch], defaultBranchId: "main" }),
+    "session.branch.get": () => readBranchDetail({ ...branch, purpose: trimmed }),
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  const view = chat.views.session
+  await until(() => view.status === "ready")
+  assert.equal(view.status, "ready")
+  assert.equal(view.lines[1].purpose, expected)
+  assert.equal(view.rows[0].purpose, expected)
+
+  chat.ensureLine("session", "worker")
+  await until(() => view.branches.worker?.status === "ready")
+  assert.equal(view.branches.worker?.status, "ready")
+  assert.equal(view.lines[1].purpose, expected)
+  assert.equal(view.rows[0].purpose, expected)
+
+  const reverse = session(t, params => {
+    if (params.branchId === "main" && params.before === undefined) return { ...page([input(10, "recent")], 10), nextBefore: 10, done: false }
+    if (params.branchId === "main") return { ...page([fact], 10), nextBefore: 1, done: true }
+    return page([], 1)
+  }, {
+    "session.branches": () => readBranches({ branches: [branch], defaultBranchId: "main" }),
+    "session.branch.get": () => readBranchDetail({ ...branch, purpose: trimmed }),
+  }, true, true, true)
+  const reverseSupports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && reverseSupports(key)
+
+  await until(() => reverse.views.session.status === "ready")
+  assert.equal(reverse.views.session.status, "ready")
+  reverse.ensureLine("session", "worker")
+  await until(() => reverse.views.session.branches.worker?.status === "ready")
+  assert.equal(reverse.views.session.branches.worker?.status, "ready")
+  assert.equal(reverse.views.session.lines[1].purpose, trimmed)
+  await reverse.loadEarlier("session", "main")
+  assert.equal(reverse.views.session.lines[1].purpose, expected)
+})
+
+test("a new child first learned live retains its raw summary after opening", async t => {
+  const expected = "🎉".repeat(116)
+  const prompt = `    ${expected}TAIL\nbody`
+  const { readBranchDetail } = await import("../src/rpc/read.ts")
+  const chat = session(t, () => page([], 1), {
+    "session.branches": () => readBranches({ branches: [{ branchId: "main", state: "open", head: 1 }], defaultBranchId: "main" }),
+    "session.branch.get": ({ branchId }) => readBranchDetail({
+      branchId,
+      parentBranchId: "main",
+      branchPoint: 0,
+      head: 1,
+      state: "open",
+      purpose: `${expected}TAIL`,
+    }),
+  })
+  const supports = globalThis.historyStores.connection.supports
+  globalThis.historyStores.connection.supports = key => key !== "session.branch_create.title" && supports(key)
+
+  const view = chat.views.session
+  await until(() => view.status === "ready")
+  assert.equal(view.status, "ready")
+  assert.deepEqual(view.lines.map(line => line.id), ["main"])
+
+  receive(chat, "main", event(2, { kind: "branch-create", branchId: "new", at: 0, prompt, source: { kind: "user", operationId: "op" } }))
+  await until(() => view.lines.length === 2)
+  assert.equal(view.lines[1].purpose, expected)
+  const before = [...view.lines[1].purpose].length
+
+  chat.ensureLine("session", "new")
+  await until(() => view.branches.new?.status === "ready")
+  assert.equal(view.branches.new?.status, "ready")
+  const after = [...view.lines[1].purpose].length
+  const timeline = [...view.rows[0].purpose].length
+  assert.deepEqual([before, after, timeline], [116, 116, 116])
+  assert.equal(view.lines[1].purpose, expected)
+  assert.equal(view.lines[1].rawPurpose, true)
+})
+
+test("a directory reload without title retains a previously learned title", async t => {
+  const { lineDisplayName } = await import("../src/lines.ts")
+  const dir = { branchId: "worker", parentBranchId: "main", branchPoint: 0, head: 1, state: "open" }
+  let initial = true
+  const chat = session(t, () => page([], 1), {
+    "session.branches": () => readBranches({
+      branches: [initial ? { ...dir, title: "CI watch" } : dir],
+      defaultBranchId: "main",
+    }),
+  })
+
+  const view = chat.views.session
+  await until(() => view.status === "ready")
+  assert.equal(view.status, "ready")
+  assert.equal(view.lines[1].title, "CI watch")
+
+  initial = false
+  await chat.resync()
+  assert.equal(view.status, "ready")
+  assert.equal(view.lines[1].title, "CI watch")
+  assert.equal(lineDisplayName(view.lines[1]), "CI watch")
+})

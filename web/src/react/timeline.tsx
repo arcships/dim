@@ -5,6 +5,7 @@ import { lazy, Suspense, type ReactNode, type Ref, useCallback, useEffect, useId
 import { copyText } from "../clipboard"
 import { resolveToolDisplay } from "../features/chat/tool-display"
 import type { TranslationKey } from "../i18n/en"
+import { lineDisplayName, type LineView } from "../lines"
 import type { TimelineRow } from "../projection"
 import { failureDetails, retryAnnouncement, retrySeconds, retryStatus } from "../failures"
 import type { AccountUsage } from "../rpc/management"
@@ -115,6 +116,7 @@ function groupExecution(rows: readonly TimelineRow[], queued: readonly QueuedInp
 type TimelineProps = {
   ref?: Ref<TimelineHandle>
   sessionId: string
+  lines?: readonly LineView[]
   rows: readonly TimelineRow[]
   queued: readonly QueuedInput[]
   active: boolean
@@ -133,8 +135,9 @@ type TimelineProps = {
 
 export type TimelineHandle = { revealCitation: (target: CitationTarget) => boolean }
 
-export function Timeline({ ref, sessionId, rows, queued, active, working, earlier, loadingEarlier, historyError, connected, readOnly = false, loadEarlier, actions, retry, children }: TimelineProps) {
+export function Timeline({ ref, sessionId, lines, rows, queued, active, working, earlier, loadingEarlier, historyError, connected, readOnly = false, loadEarlier, actions, retry, children }: TimelineProps) {
   const planUsage = usePlanRecoveryUsage(rows, active && connected && !readOnly)
+  const linesById = useMemo(() => new Map((lines ?? []).map((line) => [line.id, line] as const)), [lines])
   const viewport = useRef<HTMLDivElement>(null)
   const transcript = useRef<HTMLOListElement>(null)
   const historyBar = useRef<HTMLDivElement>(null)
@@ -498,7 +501,7 @@ export function Timeline({ ref, sessionId, rows, queued, active, working, earlie
                   }} />
                   : item.kind === "execution"
                   ? <Execution item={item} sessionId={sessionId} expanded={expanded} toggle={toggle} />
-                  : <TranscriptRow row={item} sessionId={sessionId} actions={actions}
+                  : <TranscriptRow row={item} sessionId={sessionId} linesById={linesById} actions={actions}
                     replyImages={replyImages.get(item.key)} planUsage={planUsage} readOnly={readOnly}
                     expanded={expanded.has(item.key)} toggle={(open) => toggle(item.key, open)} />}
               </li>
@@ -926,10 +929,14 @@ function RetryBar({ retry }: { retry: ModelRetryProgress }) {
   </p>
 }
 
-function TranscriptRow({ row, sessionId, actions, expanded, toggle, planUsage, readOnly, replyImages }: {
-  row: TranscriptItem; sessionId: string; actions?: MessageActions; expanded: boolean; toggle: (open: boolean) => void
+function TranscriptRow({ row, sessionId, linesById, actions, expanded, toggle, planUsage, readOnly, replyImages }: {
+  row: TranscriptItem; sessionId: string; linesById?: ReadonlyMap<string, LineView>; actions?: MessageActions; expanded: boolean; toggle: (open: boolean) => void
   planUsage?: AccountUsage; readOnly: boolean; replyImages?: readonly ImageBlock[]
 }) {
+  const sourceName = (branchId: string) => {
+    const line = linesById?.get(branchId)
+    return (line && lineDisplayName(line)) || branchId
+  }
   const assistantImages = useMemo(() => row.kind === "assistant" && row.turnEnd !== undefined
     ? { sessionId, images: replyImages && sessionImages(sessionId, replyImages) }
     : undefined, [row, sessionId, replyImages])
@@ -960,7 +967,8 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, planUsage, r
     </>
     case "stopped": return <p className="rw-notice">Stopped</p>
     case "line": {
-      const name = row.purpose || translate("lines.untitledBranch")
+      const title = lineDisplayName({ title: row.title }) || lineDisplayName({ title: linesById?.get(row.branchId)?.title })
+      const name = title || lineDisplayName(row) || translate("lines.untitledBranch")
       const openLine = row.failed ? undefined : actions?.openLine
       return <><p className="rw-notice">{row.failed ? "Line failed" : "Line opened"} · {openLine
         ? <button className="rw-line-link" type="button" onClick={() => openLine(row.branchId)}>{name}</button>
@@ -971,9 +979,9 @@ function TranscriptRow({ row, sessionId, actions, expanded, toggle, planUsage, r
       </>
     }
     case "line-ended": return <p className="rw-notice">Line ended</p>
-    case "source-message": return <article><small>{row.from}</small><Markdown text={row.body} sessionId={sessionId} /></article>
-    case "source-idle": return <p className="rw-notice">{row.branch} · {row.status}</p>
-    case "source-ended": return <p className="rw-notice">{row.branch} ended</p>
+    case "source-message": return <article><small>{sourceName(row.from)}</small><Markdown text={row.body} sessionId={sessionId} /></article>
+    case "source-idle": return <p className="rw-notice">{sourceName(row.branch)} · {row.status}</p>
+    case "source-ended": return <p className="rw-notice">{sourceName(row.branch)} ended</p>
     case "hook-follow-up": return <Markdown text={row.body} sessionId={sessionId} />
   }
 }

@@ -12,11 +12,37 @@ export type LineState =
   | { kind: "ended-with"; ancestor: string }
   | { kind: "creation-failed" }
 
+export const BRANCH_TITLE_LIMIT = 120
+const BRANCH_TITLE_LINE_BREAK = /[\r\n\u0085\u2028\u2029]/
+
+export type BranchTitleProblem = "line-break" | "too-long"
+
+export function prepareBranchTitle(raw: string | undefined): { title?: string; problem?: BranchTitleProblem } {
+  if (raw === undefined) return {}
+  if (BRANCH_TITLE_LINE_BREAK.test(raw)) return { problem: "line-break" }
+  const trimmed = raw.trim()
+  if (trimmed === "") return {}
+  if ([...trimmed].length > BRANCH_TITLE_LIMIT) return { problem: "too-long" }
+  return { title: trimmed }
+}
+
+export function branchPurposeSummary(text: string): string {
+  const first = text.split(/\r?\n/, 1)[0] ?? ""
+  return [...first].slice(0, BRANCH_TITLE_LIMIT).join("").trim()
+}
+
+export function lineDisplayName(line: { title?: string; purpose?: string }): string {
+  if (line.title !== undefined) return line.title.trim()
+  return line.purpose ? branchPurposeSummary(line.purpose) : ""
+}
+
 export type LineView = {
   id: string
   parentId: string | null
+  title?: string
   /** The first line of the purpose the line opened with. */
   purpose: string
+  rawPurpose: boolean
   state: LineState
   /** Where it was cut from its parent; `null` for main. */
   cut: { sequence: number; messages: number | undefined } | null
@@ -26,7 +52,9 @@ export type LineView = {
 type LineNode = {
   id: string
   parentId: string
+  title?: string
   purpose: string
+  rawPurpose: boolean
   at: number
   order: number
   cutMessages?: number
@@ -44,22 +72,56 @@ export class Lines {
 
   /** Replaces the tree with the directory's own lines: what ran before says nothing about them. */
   directory(entries: readonly BranchEntry[]): void {
+    const prior = new Map(this.nodes)
     this.nodes.clear()
     this.running.clear()
     this.snapshot = undefined
-    for (const entry of entries) this.detail(entry)
+    for (const entry of entries) {
+      this.detail(entry)
+      const previous = prior.get(entry.branchId)
+      const node = this.nodes.get(entry.branchId)
+      if (previous === undefined || node === undefined) continue
+      if (node.title === undefined && previous.title !== undefined) node.title = previous.title
+      if (previous.rawPurpose) {
+        node.purpose = previous.purpose
+        node.rawPurpose = true
+      } else if (!node.rawPurpose && node.purpose === "" && previous.purpose !== "") {
+        node.purpose = previous.purpose
+      }
+    }
   }
 
   detail(entry: BranchEntry): void {
     if (entry.branchId === ROOT_BRANCH_ID) return
     this.snapshot = undefined
     const previous = this.nodes.get(entry.branchId)
+    const entryTitle = nonEmptyTitle(entry.title)
+    const blankTitle = entry.title !== undefined && entryTitle === undefined
+    const title = entryTitle ?? previous?.title
+    const rawPurpose = blankTitle || (previous?.rawPurpose ?? false)
+    const purpose = blankTitle
+      ? ""
+      : previous?.rawPurpose
+        ? previous.purpose
+        : entry.purpose === undefined
+          ? previous?.purpose ?? ""
+          : branchPurposeSummary(entry.purpose)
+    const previousTerminal = previous?.ended !== undefined && previous.ended.kind !== "ending" ? previous.ended : undefined
+    const ended = entry.state === "ending"
+      ? (previousTerminal ?? { kind: "ending" as const })
+      : entry.end !== undefined
+        ? endedState(entry.end.source, entry.end.ancestor)
+        : entry.state === "ended"
+          ? (previousTerminal ?? { kind: "ended" as const })
+          : previous?.ended
     this.nodes.set(entry.branchId, {
       id: entry.branchId, parentId: entry.parentBranchId!, at: entry.branchPoint!,
-      purpose: entry.purpose === undefined ? previous?.purpose ?? "" : firstLine(entry.purpose),
+      ...(title === undefined ? {} : { title }),
+      purpose,
+      rawPurpose,
       cutMessages: entry.cutMessages ?? previous?.cutMessages,
       order: previous?.order ?? this.nodes.size, failed: entry.state === "creation_failed",
-      ended: entry.state === "ending" ? { kind: "ending" } : entry.end === undefined ? (entry.state === "ended" ? { kind: "ended" } : previous?.ended) : endedState(entry.end.source, entry.end.ancestor),
+      ended,
     })
   }
 
@@ -68,12 +130,30 @@ export class Lines {
     const content = event.content
     switch (content.kind) {
       case "branch-create": {
-        if (this.nodes.has(content.branchId)) return
+        const title = nonEmptyTitle(content.title)
+        const purpose = branchPurposeSummary(content.prompt)
+        const existing = this.nodes.get(content.branchId)
+        if (existing !== undefined) {
+          let updated = false
+          if (existing.title === undefined && title !== undefined) {
+            existing.title = title
+            updated = true
+          }
+          if (!existing.rawPurpose || existing.purpose !== purpose) {
+            existing.purpose = purpose
+            existing.rawPurpose = true
+            updated = true
+          }
+          if (updated) this.snapshot = undefined
+          return
+        }
         this.snapshot = undefined
         this.nodes.set(content.branchId, {
           id: content.branchId,
           parentId: branchId,
-          purpose: firstLine(content.prompt),
+          ...(title === undefined ? {} : { title }),
+          purpose,
+          rawPurpose: true,
           at: content.at ?? event.sequence,
           order: this.nodes.size,
           failed: false,
@@ -87,6 +167,7 @@ export class Lines {
           id: content.branchId,
           parentId: branchId,
           purpose: "",
+          rawPurpose: false,
           at: event.sequence,
           order: this.nodes.size,
           failed: false,
@@ -131,7 +212,7 @@ export class Lines {
   views(): LineView[] {
     if (this.snapshot) return this.snapshot
     const out: LineView[] = [
-      { id: ROOT_BRANCH_ID, parentId: null, purpose: "", state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
+      { id: ROOT_BRANCH_ID, parentId: null, purpose: "", rawPurpose: false, state: { kind: ROOT_BRANCH_ID }, cut: null, depth: 0 },
     ]
     const children = new Map<string, LineNode[]>()
     for (const node of this.nodes.values()) {
@@ -142,19 +223,24 @@ export class Lines {
     for (const siblings of children.values()) {
       siblings.sort((left, right) => left.at - right.at || left.order - right.order)
     }
+    const push = (node: LineNode, depth: number): void => {
+      out.push({
+        id: node.id,
+        parentId: node.parentId,
+        ...(node.title === undefined ? {} : { title: node.title }),
+        purpose: node.purpose,
+        rawPurpose: node.rawPurpose,
+        state: this.stateOf(node),
+        cut: { sequence: node.at, messages: node.cutMessages },
+        depth,
+      })
+    }
     const seen = new Set<string>()
     const walk = (parent: string, depth: number): void => {
       for (const node of children.get(parent) ?? []) {
         if (seen.has(node.id)) continue
         seen.add(node.id)
-        out.push({
-          id: node.id,
-          parentId: node.parentId,
-          purpose: node.purpose,
-          state: this.stateOf(node),
-          cut: { sequence: node.at, messages: node.cutMessages },
-          depth,
-        })
+        push(node, depth)
         walk(node.id, depth + 1)
       }
     }
@@ -162,14 +248,7 @@ export class Lines {
     for (const node of this.nodes.values()) {
       if (seen.has(node.id)) continue
       seen.add(node.id)
-      out.push({
-        id: node.id,
-        parentId: node.parentId,
-        purpose: node.purpose,
-        state: this.stateOf(node),
-        cut: { sequence: node.at, messages: node.cutMessages },
-        depth: 1,
-      })
+      push(node, 1)
       walk(node.id, 2)
     }
     this.snapshot = out
@@ -183,8 +262,9 @@ export class Lines {
   }
 
 }
-function firstLine(text: string): string {
-  return text.split("\n")[0]?.trim() ?? ""
+function nonEmptyTitle(title: string | undefined): string | undefined {
+  const trimmed = title?.trim()
+  return trimmed ? trimmed : undefined
 }
 
 function endedState(source: { kind: string }, ancestor: string | undefined): LineState {

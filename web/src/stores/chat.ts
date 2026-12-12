@@ -3,12 +3,12 @@ import { defineStore } from "#workspace-store"
 import { alwaysCommand, alwaysRule, fileGrant, sameRule } from "../approvals"
 import { Projection, ThinkingDeltaDecoder, type TimelineRow } from "../projection"
 import { HistoryWindow } from "../history-window"
-import { Lines, type LineView } from "../lines"
+import { BRANCH_TITLE_LIMIT, Lines, prepareBranchTitle, type LineView } from "../lines"
 import { ConnectionLost, RpcError } from "../rpc/client"
 import type { Goal, GoalCall } from "../goal"
 import { readLoops as readLoopsReply, readStartedLoop, type Loop } from "../loop"
 import { readSubmit, readUploadedImage } from "../rpc/read"
-import { ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
+import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type ApprovalDecision, type ApprovalRequest, type AttachmentBlock, type DraftAttachments, type OperatorBlock, type FileCandidate, type ModelId, type ModelProgress, type Notification, type PendingQuestion, type PermissionPreset, type ModelRetryProgress, type PermissionPolicy, type PermissionState, type QueuedInput, type QuestionAnswer, type SessionEvent, type SubmitMode, type ToolMode, type ToolModeState, type UserInput, type WithdrawResult, type WithdrawSteer } from "../rpc/protocol"
 import { readRevision, readRules } from "../rpc/general-settings"
 import { ProtocolError, readAdoptedConfiguration, type AdoptedConfiguration, readAttached, readBranches, readBranchDetail, readDefaultBranch, readPendingInputs, readPendingQuestions, readTurn, readGoal, readTool, readAck, readUploadedFile, readBranchCreate, readCompactResult, readConfigurationOutcome, readContextUsage, readFileCandidates, readForkedSessionId, readHistory, readDisplayHistory, readModelUpdate, readMemberApproval, readPermissionState, readPermissionVersion, readSessionMethods, readToolModeState, readSessionSkills, readWithdrawResult } from "../rpc/read"
 import { useConnectionStore } from "./connection"
@@ -917,6 +917,7 @@ export const useChatStore = defineStore("chat", () => {
         await restoreControls(channel, branchId, loaded.projection, through)
         if (branchId !== ROOT_BRANCH_ID) channel.lines.detail(await client().call("session.branch.get", { sessionId: channel.view.sessionId, branchId }, readBranchDetail))
         await branch.liveTask?.catch(() => {})
+        applyLineEvents(channel, branchId, loaded.events)
         loaded.projection.cursor = through
         branch.projection = loaded.projection
         branch.before = loaded.window.before
@@ -970,6 +971,7 @@ export const useChatStore = defineStore("chat", () => {
     try {
       const loaded = await window(channel, branchId, before, branch.through)
       if (branch.projection !== projection) return false
+      applyLineEvents(channel, branchId, loaded.events)
       projection.prepend(loaded.projection, `before-${before}`)
       branch.before = loaded.window.before
       return branch.before !== before
@@ -989,6 +991,14 @@ export const useChatStore = defineStore("chat", () => {
   function transientBranch(error: unknown): boolean {
     return error instanceof RpcError
       && (error.appError === "branch_missing" || error.appError === "unknown_branch" || error.message.startsWith("unknown branch"))
+  }
+
+  function applyLineEvents(channel: Channel, branchId: string, events: readonly SessionEvent[]): void {
+    for (const event of events) {
+      if (event.content.kind === "branch-create" || event.content.kind === "branch-create-failed") {
+        channel.lines.apply(branchId, event)
+      }
+    }
   }
 
   function pumpHistory(channel: Channel): void {
@@ -1248,12 +1258,18 @@ function uploadReason(body: string): string {
     await client().call("session.stop", { sessionId, branchId }, readAck)
   }
 
-  async function createLine(sessionId: string, parentBranchId: string, at: number, prompt: string): Promise<string> {
+  async function createLine(sessionId: string, parentBranchId: string, at: number, prompt: string, title?: string): Promise<string> {
+    const supportsTitle = useConnectionStore().supports(BRANCH_CREATE_TITLE_FEATURE)
+    const prepared = supportsTitle ? prepareBranchTitle(title) : {}
+    if (prepared.problem !== undefined) {
+      throw new Error(`Branch title must be a single non-empty line of at most ${BRANCH_TITLE_LIMIT} characters`)
+    }
     const opened = await client().call("session.branch_create", {
       sessionId,
       parentBranchId,
       at,
       prompt,
+      ...(prepared.title === undefined ? {} : { title: prepared.title }),
     }, readBranchCreate)
     return opened.branchId
   }
