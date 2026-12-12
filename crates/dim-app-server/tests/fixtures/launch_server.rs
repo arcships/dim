@@ -6,10 +6,6 @@ use dim_app_server::{RunningServer, ServerConfig, serve};
 use std::sync::Arc;
 use std::time::Duration;
 
-#[allow(
-    dead_code,
-    reason = "not every test target that includes this fixture uses every helper"
-)]
 pub(crate) fn socket_dir_in(directory: &std::path::Path) -> std::path::PathBuf {
     #[cfg(unix)]
     {
@@ -19,21 +15,6 @@ pub(crate) fn socket_dir_in(directory: &std::path::Path) -> std::path::PathBuf {
     directory.to_path_buf()
 }
 
-#[allow(
-    dead_code,
-    reason = "not every test target that includes this fixture launches servers"
-)]
-pub(crate) async fn try_launch_server(
-    socket_dir: std::path::PathBuf,
-    config: ServerConfig,
-) -> dim_app_server::Result<RunningServer> {
-    try_launch_server_with(socket_dir, config, |_| {}).await
-}
-
-#[allow(
-    dead_code,
-    reason = "not every test target that includes this fixture customizes the builder"
-)]
 pub(crate) async fn try_launch_server_with(
     socket_dir: std::path::PathBuf,
     mut config: ServerConfig,

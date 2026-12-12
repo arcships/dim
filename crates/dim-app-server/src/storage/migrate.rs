@@ -1637,3 +1637,142 @@ fn copy_and_sync_removes_the_partial_destination_on_cancellation() {
         "a failed copy must not leave a partial destination behind"
     );
 }
+
+#[cfg(test)]
+#[test]
+fn cancel_does_not_block_on_a_closing_connection_interrupt_lock() {
+    let cancel = MigrationCancel::default();
+    let progress = MigrationProgress::with_cancel(None, cancel.clone());
+    let mut connection = Connection::open_in_memory().unwrap();
+    progress.watch(&mut connection).unwrap();
+
+    let gate = Arc::new((Mutex::new((false, false)), std::sync::Condvar::new()));
+    struct HoldOnDrop(Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>);
+    impl Drop for HoldOnDrop {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut state = lock.lock().unwrap();
+            state.0 = true;
+            cv.notify_all();
+            while !state.1 {
+                state = cv.wait(state).unwrap();
+            }
+        }
+    }
+    struct ReleaseOnDrop(Arc<(Mutex<(bool, bool)>, std::sync::Condvar)>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.0;
+            let mut state = lock.lock().unwrap();
+            state.1 = true;
+            cv.notify_all();
+        }
+    }
+    let release = ReleaseOnDrop(gate.clone());
+    let hold = HoldOnDrop(gate.clone());
+    connection
+        .create_scalar_function(
+            "dim_test_hold_close",
+            0,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            move |_| {
+                let _keep = &hold;
+                Ok(1i64)
+            },
+        )
+        .unwrap();
+
+    let closer = std::thread::spawn(move || {
+        connection.close().unwrap();
+    });
+    {
+        let (lock, cv) = &*gate;
+        let mut state = lock.lock().unwrap();
+        while !state.0 {
+            state = cv.wait(state).unwrap();
+        }
+    }
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let cancelling = cancel.clone();
+    let caller = std::thread::spawn(move || {
+        cancelling.cancel();
+        let _ = done_tx.send(());
+    });
+    let returned = done_rx.recv_timeout(Duration::from_millis(300));
+    let latched = cancel.is_cancelled();
+    drop(release);
+    closer.join().unwrap();
+    caller.join().unwrap();
+
+    assert!(
+        returned.is_ok(),
+        "cancel() must return without waiting on a closing connection's interrupt lock"
+    );
+    assert!(
+        latched,
+        "cancel() must latch the cancelled flag immediately"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn choose_backup_path_avoids_existing_wal_and_shm_sidecars() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    std::fs::write(&database, b"db").unwrap();
+
+    let default = sibling_with_suffix(&database, ".v61.bak");
+    let default_wal = wal_path(&default);
+    std::fs::write(&default_wal, b"old-wal").unwrap();
+    let chosen_for_wal = choose_backup_path(&database, 61);
+    assert_ne!(
+        chosen_for_wal, default,
+        "choose_backup_path must avoid the default slot when its -wal sidecar already exists"
+    );
+    std::fs::remove_file(&default_wal).unwrap();
+
+    let default_shm = shm_path(&default);
+    std::fs::write(&default_shm, b"old-shm").unwrap();
+    let chosen_for_shm = choose_backup_path(&database, 61);
+    assert_ne!(
+        chosen_for_shm, default,
+        "choose_backup_path must avoid the default slot when its -shm sidecar already exists"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn copy_and_sync_preserves_a_preexisting_destination_on_failure() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("source.bin");
+    let destination = directory.path().join("destination.bin");
+    std::fs::write(&source, b"new-contents").unwrap();
+    let sentinel = b"keep-existing-destination";
+    std::fs::write(&destination, sentinel).unwrap();
+
+    let cancel = MigrationCancel::default();
+    cancel.cancel();
+    let cancelled = copy_and_sync(
+        &source,
+        &destination,
+        &MigrationProgress::with_cancel(None, cancel),
+    );
+    assert!(cancelled.is_err(), "a pre-cancelled copy must fail");
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        sentinel,
+        "a copy that fails before creating the destination must preserve a pre-existing file"
+    );
+
+    let collision = copy_and_sync(&source, &destination, &MigrationProgress::new(None));
+    assert!(
+        collision.is_err(),
+        "copy_and_sync must refuse to overwrite an existing destination"
+    );
+    assert_eq!(
+        std::fs::read(&destination).unwrap(),
+        sentinel,
+        "refusing an existing destination must leave its bytes untouched"
+    );
+}

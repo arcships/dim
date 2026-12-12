@@ -2943,3 +2943,30 @@ impl Plugin for SqliteStoragePlugin {
 }
 
 pub(super) use storage as error;
+
+#[cfg(test)]
+#[tokio::test]
+async fn an_ordinary_v64_open_does_not_arm_a_migration_lease() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("dimcode.sqlite");
+    let existing = SqliteStorage::open(path.clone()).unwrap();
+    existing.close().await.unwrap();
+
+    let external = ExternalProgress::testing();
+    let reopened = SqliteStorage::open_admitting(
+        path,
+        None,
+        None,
+        super::OfflineMigration::Allow,
+        || Ok(()),
+        None,
+        super::migrate::MigrationProgress::new(Some(external.clone())),
+    )
+    .unwrap();
+    assert_eq!(
+        external.last(),
+        None,
+        "opening an existing v64 store must not arm or release a migration lease"
+    );
+    reopened.close().await.unwrap();
+}

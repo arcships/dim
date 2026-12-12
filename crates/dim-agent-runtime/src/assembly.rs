@@ -2245,3 +2245,123 @@ fn without(error: Arc<ErrorKind>, known: &[Arc<ErrorKind>]) -> Option<Arc<ErrorK
         _ => Some(Arc::new(ErrorKind::Aggregate { errors: rest })),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rutis::Plugin;
+    use std::sync::Condvar;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PendingPlugin;
+
+    impl Plugin for PendingPlugin {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "opening.pending"
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            ctx.cancelled().await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_renewal_before_the_deadline_is_not_dropped_when_delayed_past_it() {
+        let root = Ctx::root().unwrap();
+        let view = root.plugin(PendingPlugin);
+        let plugin_id = view.id;
+        let timeout = Duration::from_millis(400);
+        let mut progress = StartupProgress::new(&root, timeout).unwrap();
+        let external = progress.external.clone();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_tx = Mutex::new(Some(done_tx));
+        let holder = Mutex::new(None::<std::thread::JoinHandle<()>>);
+        let calls = AtomicUsize::new(0);
+        let handle = tokio::runtime::Handle::current();
+
+        let root_for_initial = root.clone();
+        let initial = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            let _ = root_for_initial.emit(OpeningAdvanced::Plugin(plugin_id));
+        });
+
+        let root_for_renew = root.clone();
+        let outcome = progress
+            .wait(
+                async move {
+                    let _ = done_rx.await;
+                },
+                || {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        let gate = Arc::new((Mutex::new(0u8), Condvar::new()));
+                        let gate_holder = gate.clone();
+                        let gate_timer = gate.clone();
+                        let external_holder = external.clone();
+                        let root_holder = root_for_renew.clone();
+                        let thread = std::thread::spawn(move || {
+                            let _guard = external_holder.lock().unwrap();
+                            {
+                                let (lock, cv) = &*gate_holder;
+                                let mut stage = lock.lock().unwrap();
+                                *stage = 1;
+                                cv.notify_all();
+                                while *stage < 2 {
+                                    stage = cv.wait(stage).unwrap();
+                                }
+                            }
+                            let _ = root_holder.emit(OpeningAdvanced::Plugin(plugin_id));
+                            {
+                                let (lock, cv) = &*gate_holder;
+                                let mut stage = lock.lock().unwrap();
+                                while *stage < 3 {
+                                    stage = cv.wait(stage).unwrap();
+                                }
+                            }
+                        });
+                        *holder.lock().unwrap() = Some(thread);
+                        {
+                            let (lock, cv) = &*gate;
+                            let mut stage = lock.lock().unwrap();
+                            while *stage < 1 {
+                                stage = cv.wait(stage).unwrap();
+                            }
+                        }
+                        handle.spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            {
+                                let (lock, cv) = &*gate_timer;
+                                *lock.lock().unwrap() = 2;
+                                cv.notify_all();
+                            }
+                            tokio::time::sleep(Duration::from_millis(160)).await;
+                            {
+                                let (lock, cv) = &*gate_timer;
+                                *lock.lock().unwrap() = 3;
+                                cv.notify_all();
+                            }
+                        });
+                    } else if let Some(tx) = done_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    vec![plugin_id]
+                },
+            )
+            .await;
+
+        initial.await.unwrap();
+        if let Some(thread) = holder.lock().unwrap().take() {
+            thread.join().unwrap();
+        }
+        root.shutdown().await.unwrap();
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "the watchdog must re-read active progress after a delayed wake instead of timing out on the stale deadline"
+        );
+        assert!(
+            outcome.is_some(),
+            "a renewal written before the old deadline must survive when the check resumes past it"
+        );
+    }
+}

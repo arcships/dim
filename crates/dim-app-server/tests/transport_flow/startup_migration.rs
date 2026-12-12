@@ -1,8 +1,15 @@
-use super::launch_server::{socket_dir_in, try_launch_server};
+use super::launch_server::{socket_dir_in, try_launch_server_with};
 use super::*;
 use dim_agent_runtime::{ExternalProgress, SessionConfig, StoredEvent, TimelineKey, TimelineStore};
 use dim_app_server::storage::{SqliteStorage, SqliteTimelineStore};
 use rusqlite::{Connection, OptionalExtension, params};
+
+async fn try_launch_server(
+    socket_dir: std::path::PathBuf,
+    config: ServerConfig,
+) -> dim_app_server::Result<RunningServer> {
+    try_launch_server_with(socket_dir, config, |_| {}).await
+}
 
 async fn append(
     store: &SqliteTimelineStore,
@@ -473,6 +480,11 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
     let database = directory.path().join("dimcode.sqlite");
     make_v61_store(&database, 64).await;
     assert_eq!(stored_format(&database), Some(61));
+    let baseline_events: i64 =
+        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("SELECT count(*) FROM timeline_events", [], |row| row.get(0))
+            .unwrap();
 
     let config = ServerConfig {
         database_path: Some(database.clone()),
@@ -482,7 +494,13 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
         ..ServerConfig::default()
     };
     let started = std::time::Instant::now();
-    let failure = match try_launch_server(socket_dir_in(socket_dir.path()), config).await {
+    let failure = match tokio::time::timeout(
+        Duration::from_secs(15),
+        try_launch_server(socket_dir_in(socket_dir.path()), config),
+    )
+    .await
+    .expect("a stalled startup migration must fail within the outer timeout")
+    {
         Ok(server) => {
             server.shutdown();
             server.join().await.unwrap();
@@ -536,6 +554,15 @@ async fn a_stalled_startup_migration_times_out_and_recovers() {
         stored_format(&database),
         Some(64),
         "the restarted migration must finish upgrading the store"
+    );
+    let events: i64 =
+        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("SELECT count(*) FROM timeline_events", [], |row| row.get(0))
+            .unwrap();
+    assert_eq!(
+        events, baseline_events,
+        "the recovered store must preserve every event after cooperative cancellation"
     );
 }
 
@@ -814,5 +841,156 @@ async fn the_daemon_exits_within_a_bounded_time_when_startup_times_out() {
         stored_format(&database),
         Some(64),
         "the recovered store must finish the upgrade"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ordinary_v64_store_does_not_receive_a_migration_lease() {
+    let socket_dir = tempfile::tempdir().unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    let existing = SqliteStorage::open(database.clone()).unwrap();
+    existing.close().await.unwrap();
+    {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .pragma_update(None, "journal_mode", "DELETE")
+            .unwrap();
+    }
+    assert_eq!(stored_format(&database), Some(64));
+
+    let reader =
+        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT version FROM agent_store_format;")
+        .unwrap();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let holder = tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_millis(1500), release_rx).await;
+        drop(reader);
+    });
+
+    let config = ServerConfig {
+        database_path: Some(database.clone()),
+        output_root: Some(directory.path().join("output")),
+        startup_timeout: Duration::from_millis(500),
+        ..ServerConfig::default()
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(15),
+        try_launch_server(socket_dir_in(socket_dir.path()), config),
+    )
+    .await
+    .expect("an ordinary v64 startup stall must settle within the outer timeout");
+    let _ = release_tx.send(());
+    holder.await.unwrap();
+
+    let failure = match outcome {
+        Ok(server) => {
+            server.shutdown();
+            server.join().await.unwrap();
+            panic!(
+                "an ordinary v64 store stalled while switching to WAL must time out instead of receiving a migration lease"
+            );
+        }
+        Err(failure) => failure,
+    };
+    assert!(
+        failure.to_string().contains("timed out"),
+        "an ordinary v64 store must fail with the startup timeout: {failure}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_migration_with_a_preexisting_backup_wal_preserves_it_and_succeeds() {
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("dimcode.sqlite");
+    make_v61_store(&database, 32).await;
+
+    let source_wal = std::path::PathBuf::from(format!("{}-wal", database.display()));
+    {
+        let connection = Connection::open(&database).unwrap();
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, 'delta', ?3)",
+                params!["migrate", format!("{:064x}", 0xffff_1000u32), "v61-wal-frame"],
+            )
+            .unwrap();
+        let db_bytes = std::fs::read(&database).unwrap();
+        let wal_bytes = std::fs::read(&source_wal).expect("v61 source must carry an active WAL");
+        assert!(!wal_bytes.is_empty(), "the v61 source WAL must hold frames");
+        drop(connection);
+        std::fs::write(&database, &db_bytes).unwrap();
+        std::fs::write(&source_wal, &wal_bytes).unwrap();
+    }
+    assert!(
+        source_wal.is_file(),
+        "the v61 source WAL must remain on disk for the backup copy"
+    );
+
+    let preexisting_backup = std::path::PathBuf::from(format!("{}.v61.bak", database.display()));
+    let preexisting_backup_wal =
+        std::path::PathBuf::from(format!("{}.v61.bak-wal", database.display()));
+    let sentinel = b"preexisting-backup-wal-bytes";
+    std::fs::write(&preexisting_backup_wal, sentinel).unwrap();
+    assert!(
+        !preexisting_backup.exists(),
+        "the default main backup path must be absent to trigger the sidecar collision"
+    );
+
+    dim_app_server::storage::migrate_store_prepare_with_fault(database.clone(), None, None)
+        .expect("migration must avoid a pre-existing backup WAL sidecar and succeed");
+
+    assert_eq!(
+        stored_format(&database),
+        Some(64),
+        "the migration must finish upgrading to v64"
+    );
+    assert_eq!(
+        std::fs::read(&preexisting_backup_wal).unwrap(),
+        sentinel,
+        "a pre-existing .bak-wal file must be preserved byte-for-byte"
+    );
+    assert!(
+        !preexisting_backup.exists(),
+        "the migration must not reuse the backup slot whose -wal sidecar already exists"
+    );
+    let backups: Vec<_> = std::fs::read_dir(directory.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.starts_with("dimcode.sqlite.v61.") && name.ends_with(".bak"))
+        .collect();
+    assert_eq!(
+        backups.len(),
+        1,
+        "the migration must create an alternate backup file when default -wal is occupied: {backups:?}"
+    );
+    assert!(
+        directory
+            .path()
+            .join(format!("{}-wal", backups[0]))
+            .is_file(),
+        "the alternate backup must also copy the source WAL"
+    );
+    let wal_preserved: i64 =
+        Connection::open_with_flags(&database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM timeline_content WHERE body = 'v61-wal-frame'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+    assert_eq!(
+        wal_preserved, 1,
+        "frames committed in the v61 WAL must survive the migration"
     );
 }
