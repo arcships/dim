@@ -3,6 +3,9 @@
 #[path = "fixtures/content_encoding.rs"]
 mod content_encoding;
 
+#[path = "fixtures/launch_server.rs"]
+mod launch_server;
+
 use dim_agent_capabilities::{
     adapters::MockTools,
     defaults,

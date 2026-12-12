@@ -12,7 +12,7 @@ use super::{
     text,
     timeline::{Row, insert_timeline_event_row, output_row, read_sequence, sql_sequence},
 };
-use dim_agent_runtime::{ExternalProgress, Result};
+use dim_agent_runtime::{AgentError, ExternalProgress, Result};
 use rusqlite::{
     Connection, InterruptHandle, OpenFlags, params, params_from_iter, types::Value as SqlValue,
 };
@@ -27,98 +27,75 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(400);
 const PROGRESS_REPORT_OPS: i32 = 10_000;
 const COPY_CHUNK_BYTES: usize = 8 * 1024 * 1024;
-const OPAQUE_STEP_MINIMUM_BYTES_PER_SECOND: u64 = 4 * 1024 * 1024;
-const OPAQUE_STEP_MINIMUM_BUDGET: Duration = Duration::from_secs(30);
-const OPAQUE_STEP_SUPERVISOR_INTERVAL: Duration = Duration::from_millis(250);
+const LEASE_MINIMUM_BYTES_PER_SECOND: u64 = 4 * 1024 * 1024;
+const LEASE_MINIMUM_BUDGET: Duration = Duration::from_secs(30);
 
-struct OpaqueStep {
-    generation: u64,
-    deadline: Instant,
-    interrupts: Vec<InterruptHandle>,
+fn lease_budget(bytes: u64) -> Duration {
+    Duration::from_secs(bytes / LEASE_MINIMUM_BYTES_PER_SECOND).max(LEASE_MINIMUM_BUDGET)
 }
 
-#[derive(Default)]
-struct OpaqueSteps {
-    active: Option<OpaqueStep>,
-    expired_generation: u64,
-    stopped: bool,
+#[derive(Clone, Default)]
+pub(crate) struct MigrationCancel {
+    cancelled: Arc<AtomicBool>,
+    interrupts: Arc<Mutex<Vec<InterruptHandle>>>,
 }
 
-struct OpaqueSupervisor {
-    steps: Arc<Mutex<OpaqueSteps>>,
-    thread: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl OpaqueSupervisor {
-    fn supervise(&self, external: &Option<ExternalProgress>) {
-        let mut thread = self.thread.lock().unwrap();
-        if thread.is_some() {
-            return;
+impl MigrationCancel {
+    pub(crate) fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        for interrupt in self.interrupts.lock().unwrap().iter() {
+            interrupt.interrupt();
         }
-        let steps = self.steps.clone();
-        let external = external.clone();
-        *thread = Some(std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(OPAQUE_STEP_SUPERVISOR_INTERVAL);
-                let mut steps = steps.lock().unwrap();
-                if steps.stopped {
-                    break;
-                }
-                let expired = steps
-                    .active
-                    .as_ref()
-                    .is_some_and(|step| step.deadline <= Instant::now());
-                if expired {
-                    let step = steps.active.take().unwrap();
-                    steps.expired_generation = step.generation;
-                    drop(steps);
-                    for interrupt in step.interrupts {
-                        interrupt.interrupt();
-                    }
-                } else if steps.active.is_some() {
-                    drop(steps);
-                    if let Some(external) = &external {
-                        external.report();
-                    }
-                }
-            }
-        }));
     }
-}
 
-impl Drop for OpaqueSupervisor {
-    fn drop(&mut self) {
-        self.steps.lock().unwrap().stopped = true;
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn checkpoint(&self) -> Result<()> {
+        if self.is_cancelled() {
+            return Err(error("the migration was cancelled"));
+        }
+        Ok(())
+    }
+
+    fn register(&self, connection: &Connection) {
+        self.interrupts
+            .lock()
+            .unwrap()
+            .push(connection.get_interrupt_handle());
     }
 }
 
 pub(crate) struct MigrationProgress {
     external: Option<ExternalProgress>,
-    opaque: OpaqueSupervisor,
+    cancel: MigrationCancel,
 }
 
-pub(crate) struct OpaqueStepGuard<'a> {
+pub(crate) struct LeaseGuard<'a> {
     progress: &'a MigrationProgress,
-    generation: u64,
-    step: &'static str,
-    budget: Duration,
 }
 
 impl MigrationProgress {
     pub(crate) fn new(progress: Option<ExternalProgress>) -> Self {
+        Self::with_cancel(progress, MigrationCancel::default())
+    }
+
+    pub(crate) fn with_cancel(progress: Option<ExternalProgress>, cancel: MigrationCancel) -> Self {
         Self {
             external: progress,
-            opaque: OpaqueSupervisor {
-                steps: Arc::new(Mutex::new(OpaqueSteps::default())),
-                thread: Mutex::new(None),
-            },
+            cancel,
         }
+    }
+
+    pub(crate) fn cancel(&self) -> &MigrationCancel {
+        &self.cancel
     }
 
     pub(crate) fn report(&self) {
@@ -128,106 +105,55 @@ impl MigrationProgress {
     }
 
     pub(crate) fn watch(&self, connection: &mut Connection) -> Result<()> {
-        if let Some(external) = self.external.clone() {
-            connection
-                .progress_handler(
-                    PROGRESS_REPORT_OPS,
-                    Some(move || {
+        self.cancel.register(connection);
+        let external = self.external.clone();
+        let cancel = self.cancel.clone();
+        connection
+            .progress_handler(
+                PROGRESS_REPORT_OPS,
+                Some(move || {
+                    if cancel.is_cancelled() {
+                        return true;
+                    }
+                    if let Some(external) = &external {
                         external.report();
-                        false
-                    }),
-                )
-                .map_err(error)?;
-        }
+                    }
+                    false
+                }),
+            )
+            .map_err(error)?;
         Ok(())
     }
 
     pub(crate) fn unwatch(&self, connection: &mut Connection) -> Result<()> {
-        if self.external.is_some() {
-            connection
-                .progress_handler(0, None::<fn() -> bool>)
-                .map_err(error)?;
-        }
+        connection
+            .progress_handler(0, None::<fn() -> bool>)
+            .map_err(error)?;
         Ok(())
     }
 
-    pub(crate) fn arm_opaque_step(
-        &self,
-        step: &'static str,
-        bytes: u64,
-        interrupts: Vec<InterruptHandle>,
-    ) -> OpaqueStepGuard<'_> {
-        self.arm_opaque_step_for(step, opaque_step_budget(bytes), interrupts)
+    pub(crate) fn lease(&self, bytes: u64) -> LeaseGuard<'_> {
+        if let Some(external) = &self.external {
+            external.lease(lease_budget(bytes));
+        }
+        LeaseGuard { progress: self }
     }
 
-    fn arm_opaque_step_for(
-        &self,
-        step: &'static str,
-        budget: Duration,
-        interrupts: Vec<InterruptHandle>,
-    ) -> OpaqueStepGuard<'_> {
-        self.opaque.supervise(&self.external);
-        let generation = {
-            let mut steps = self.opaque.steps.lock().unwrap();
-            let generation = steps
-                .active
-                .as_ref()
-                .map_or(1, |step| step.generation + 1)
-                .max(steps.expired_generation + 1);
-            steps.active = Some(OpaqueStep {
-                generation,
-                deadline: Instant::now() + budget,
-                interrupts,
-            });
-            generation
-        };
-        OpaqueStepGuard {
-            progress: self,
-            generation,
-            step,
-            budget,
+    pub(crate) fn interrupted(&self, failure: AgentError) -> AgentError {
+        if self.cancel.is_cancelled() {
+            error("the migration was cancelled")
+        } else {
+            failure
         }
     }
 }
 
-impl OpaqueStepGuard<'_> {
-    pub(crate) fn finish(self) -> Result<()> {
-        let expired = {
-            let mut steps = self.progress.opaque.steps.lock().unwrap();
-            let expired = steps.expired_generation == self.generation;
-            if let Some(active) = &steps.active
-                && active.generation == self.generation
-            {
-                steps.active = None;
-            }
-            expired
-        };
-        let step = self.step;
-        let budget = self.budget;
-        std::mem::forget(self);
-        if expired {
-            return Err(error(format!(
-                "migration step `{step}` timed out after {budget:?} without observable progress"
-            )));
-        }
-        Ok(())
-    }
-}
-
-impl Drop for OpaqueStepGuard<'_> {
+impl Drop for LeaseGuard<'_> {
     fn drop(&mut self) {
-        let mut steps = self.progress.opaque.steps.lock().unwrap();
-        if let Some(active) = &steps.active
-            && active.generation == self.generation
-        {
-            steps.active = None;
+        if let Some(external) = &self.progress.external {
+            external.release();
         }
     }
-}
-
-fn opaque_step_budget(bytes: u64) -> Duration {
-    Duration::from_secs(bytes / OPAQUE_STEP_MINIMUM_BYTES_PER_SECOND)
-        .max(OPAQUE_STEP_MINIMUM_BUDGET)
 }
 
 pub(super) struct MigrationHeartbeat {
@@ -329,7 +255,7 @@ fn remove_sqlite_files(path: &Path) {
     let _ = std::fs::remove_file(shm_path(path));
 }
 
-fn remove_sidecars(path: &Path) -> Result<()> {
+fn remove_sidecars(path: &Path, progress: &MigrationProgress) -> Result<()> {
     for sidecar in [wal_path(path), shm_path(path)] {
         if let Err(failure) = std::fs::remove_file(&sidecar)
             && failure.kind() != std::io::ErrorKind::NotFound
@@ -337,7 +263,7 @@ fn remove_sidecars(path: &Path) -> Result<()> {
             return Err(error(failure));
         }
     }
-    sync_parent_dir(path)
+    sync_parent_dir(path, progress)
 }
 
 fn file_sha256(path: &Path, progress: &MigrationProgress) -> Result<String> {
@@ -345,6 +271,7 @@ fn file_sha256(path: &Path, progress: &MigrationProgress) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        progress.cancel().checkpoint()?;
         let count = file.read(&mut buffer).map_err(error)?;
         if count == 0 {
             break;
@@ -364,7 +291,12 @@ struct PendingCutover {
     staging_sha256: String,
 }
 
-fn write_pending_cutover(path: &Path, cutover: &PendingCutover) -> Result<()> {
+fn write_pending_cutover(
+    path: &Path,
+    cutover: &PendingCutover,
+    progress: &MigrationProgress,
+) -> Result<()> {
+    progress.cancel().checkpoint()?;
     let target = commit_path(path);
     let temp = sibling_with_suffix(path, ".migrate-commit.tmp");
     let encoded = serde_json::to_vec(cutover).map_err(error)?;
@@ -376,7 +308,7 @@ fn write_pending_cutover(path: &Path, cutover: &PendingCutover) -> Result<()> {
     #[cfg(windows)]
     let _ = std::fs::remove_file(&target);
     std::fs::rename(&temp, &target).map_err(error)?;
-    sync_parent_dir(&target)
+    sync_parent_dir(&target, progress)
 }
 
 fn read_pending_cutover(path: &Path) -> Result<Option<PendingCutover>> {
@@ -411,7 +343,11 @@ fn resolve_database_path(path: PathBuf) -> Result<PathBuf> {
     Ok(parent.canonicalize().map_err(error)?.join(file_name))
 }
 
-fn verify_installed_database(path: &Path, progress: &MigrationProgress) -> Result<()> {
+fn verify_installed_database(
+    path: &Path,
+    fault: Option<fn(&str) -> Result<()>>,
+    progress: &MigrationProgress,
+) -> Result<()> {
     let mut check = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -420,13 +356,20 @@ fn verify_installed_database(path: &Path, progress: &MigrationProgress) -> Resul
     progress.watch(&mut check)?;
     check.busy_timeout(Duration::from_secs(5)).map_err(error)?;
     functions(&check)?;
-    check.execute_batch("BEGIN").map_err(error)?;
-    let schema_ok = known_format(&schema(&check)?, Some(i64::from(FORMAT))) == Some(FORMAT)
-        && markers(&check)? == [i64::from(FORMAT)];
-    let quick: String = check
-        .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
-        .map_err(error)?;
-    let _ = check.execute_batch("COMMIT");
+    let bytes = store_bytes(path);
+    let schema_ok;
+    let quick: String;
+    {
+        let _lease = progress.lease(bytes);
+        check.execute_batch("BEGIN").map_err(error)?;
+        schema_ok = known_format(&schema(&check)?, Some(i64::from(FORMAT))) == Some(FORMAT)
+            && markers(&check)? == [i64::from(FORMAT)];
+        migration_fault_point(fault, "before_quick_check")?;
+        quick = check
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+            .map_err(error)?;
+        let _ = check.execute_batch("COMMIT");
+    }
     check.close().map_err(|(_, failure)| error(failure))?;
     if !schema_ok || quick != "ok" {
         return Err(error(format!(
@@ -448,7 +391,7 @@ fn finish_cutover(
     let old_path = sibling_with_suffix(path, ".migrate-old");
     let commit_file = commit_path(path);
 
-    remove_sidecars(path)?;
+    remove_sidecars(path, progress)?;
     migration_fault_point(fault, "after_remove_wal")?;
 
     if staging_v62.is_file() {
@@ -461,23 +404,24 @@ fn finish_cutover(
                 cutover.backup.display()
             )));
         }
+        progress.cancel().checkpoint()?;
         #[cfg(windows)]
         {
             if path.is_file() {
                 let _ = std::fs::remove_file(&old_path);
                 std::fs::rename(path, &old_path).map_err(error)?;
-                sync_parent_dir(path)?;
+                sync_parent_dir(path, progress)?;
             }
             migration_fault_point(fault, "between_renames")?;
             std::fs::rename(&staging_v62, path).map_err(error)?;
-            sync_parent_dir(path)?;
+            sync_parent_dir(path, progress)?;
             let _ = std::fs::remove_file(&old_path);
-            sync_parent_dir(path)?;
+            sync_parent_dir(path, progress)?;
         }
         #[cfg(not(windows))]
         {
             std::fs::rename(&staging_v62, path).map_err(error)?;
-            sync_parent_dir(path)?;
+            sync_parent_dir(path, progress)?;
             let _ = std::fs::remove_file(&old_path);
         }
     } else if path.is_file() {
@@ -500,8 +444,8 @@ fn finish_cutover(
 
     migration_fault_point(fault, "after_rename")?;
 
-    remove_sidecars(path)?;
-    verify_installed_database(path, progress)?;
+    remove_sidecars(path, progress)?;
+    verify_installed_database(path, fault, progress)?;
     remove_sqlite_files(&staging_v61);
     let _ = std::fs::remove_file(&old_path);
     let _ = std::fs::remove_file(startup_note_path(path));
@@ -510,7 +454,7 @@ fn finish_cutover(
     {
         return Err(error(failure));
     }
-    sync_parent_dir(path)?;
+    sync_parent_dir(path, progress)?;
     progress.report();
 
     Ok(MigratedStore {
@@ -522,6 +466,7 @@ fn finish_cutover(
     })
 }
 
+#[cfg(not(windows))]
 fn create_with_source_permissions(destination: &Path, source: &std::fs::Metadata) -> Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -534,11 +479,47 @@ fn create_with_source_permissions(destination: &Path, source: &std::fs::Metadata
 }
 
 fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress) -> Result<()> {
+    let outcome = copy_and_sync_inner(source, destination, progress);
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(destination);
+    }
+    outcome
+}
+
+#[cfg(windows)]
+fn copy_and_sync_inner(
+    source: &Path,
+    destination: &Path,
+    progress: &MigrationProgress,
+) -> Result<()> {
+    let bytes = std::fs::metadata(source).map_err(error)?.len();
+    progress.cancel().checkpoint()?;
+    {
+        let _lease = progress.lease(bytes);
+        std::fs::copy(source, destination).map_err(error)?;
+    }
+    {
+        let _lease = progress.lease(bytes);
+        File::open(destination)
+            .map_err(error)?
+            .sync_all()
+            .map_err(error)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn copy_and_sync_inner(
+    source: &Path,
+    destination: &Path,
+    progress: &MigrationProgress,
+) -> Result<()> {
     let mut input = File::open(source).map_err(error)?;
     let metadata = input.metadata().map_err(error)?;
     let mut output = create_with_source_permissions(destination, &metadata)?;
     let mut buffer = vec![0u8; COPY_CHUNK_BYTES];
     loop {
+        progress.cancel().checkpoint()?;
         let count = input.read(&mut buffer).map_err(error)?;
         if count == 0 {
             break;
@@ -546,9 +527,10 @@ fn copy_and_sync(source: &Path, destination: &Path, progress: &MigrationProgress
         output.write_all(&buffer[..count]).map_err(error)?;
         progress.report();
     }
-    let guard = progress.arm_opaque_step("file sync", metadata.len(), vec![]);
-    output.sync_all().map_err(error)?;
-    guard.finish()?;
+    {
+        let _lease = progress.lease(metadata.len());
+        output.sync_all().map_err(error)?;
+    }
     std::fs::set_permissions(destination, metadata.permissions()).map_err(error)?;
     Ok(())
 }
@@ -565,8 +547,9 @@ fn choose_backup_path(path: &Path, from: u32) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn sync_parent_dir(path: &Path) -> Result<()> {
+fn sync_parent_dir(path: &Path, progress: &MigrationProgress) -> Result<()> {
     if let Some(parent) = path.parent() {
+        let _lease = progress.lease(0);
         File::open(parent)
             .map_err(error)?
             .sync_all()
@@ -576,7 +559,7 @@ fn sync_parent_dir(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_parent_dir(_path: &Path) -> Result<()> {
+fn sync_parent_dir(_path: &Path, _progress: &MigrationProgress) -> Result<()> {
     Ok(())
 }
 
@@ -851,7 +834,13 @@ pub fn migrate_store_prepare_with_fault(
             )));
         }
     };
-    prepare_store(&path, OfflineMigration::Allow, fault, progress)
+    prepare_store(
+        &path,
+        OfflineMigration::Allow,
+        fault,
+        progress,
+        MigrationCancel::default(),
+    )
 }
 
 fn migrate_store_locked(
@@ -868,7 +857,8 @@ fn migrate_store_locked(
             )));
         }
     };
-    migrate_store_inner(&path, None, fault, None)
+    let progress = MigrationProgress::new(None);
+    migrate_store_inner(&path, None, fault, &progress)
 }
 
 #[cfg(unix)]
@@ -967,6 +957,7 @@ fn format_needing_offline_migration(path: &Path) -> Result<Option<u32>> {
 fn migration_fault_point(fault: Option<fn(&str) -> Result<()>>, stage: &'static str) -> Result<()> {
     #[cfg(debug_assertions)]
     if std::env::var("DIM_TEST_MIGRATION_STALL_AT").ok().as_deref() == Some(stage) {
+        eprintln!("dim-test-migration-stall: reached {stage}");
         std::thread::park();
     }
     if let Some(fault) = fault {
@@ -980,6 +971,17 @@ pub(super) fn prepare_store(
     offline_migration: OfflineMigration,
     fault: Option<fn(&str) -> Result<()>>,
     progress: Option<ExternalProgress>,
+    cancel: MigrationCancel,
+) -> Result<()> {
+    let progress = MigrationProgress::with_cancel(progress, cancel);
+    prepare_store_with_progress(path, offline_migration, fault, &progress)
+}
+
+pub(super) fn prepare_store_with_progress(
+    path: &Path,
+    offline_migration: OfflineMigration,
+    fault: Option<fn(&str) -> Result<()>>,
+    progress: &MigrationProgress,
 ) -> Result<()> {
     let pending = has_pending_cutover(path);
     let from = if pending {
@@ -1028,23 +1030,30 @@ fn migrate_store_inner(
     path: &Path,
     session_store_id: Option<&str>,
     fault: Option<fn(&str) -> Result<()>>,
-    progress: Option<ExternalProgress>,
+    progress: &MigrationProgress,
 ) -> Result<MigratedStore> {
-    let path = path.to_path_buf();
-    super::binding::needs_binding(&path, session_store_id)?;
-    let progress = MigrationProgress::new(progress);
+    super::binding::needs_binding(path, session_store_id)?;
+    migrate_store_run(path, fault, progress).map_err(|failure| progress.interrupted(failure))
+}
 
-    if let Some(pending) = read_pending_cutover(&path)? {
-        return finish_cutover(&path, &pending, fault, &progress);
+fn migrate_store_run(
+    path: &Path,
+    fault: Option<fn(&str) -> Result<()>>,
+    progress: &MigrationProgress,
+) -> Result<MigratedStore> {
+    progress.cancel().checkpoint()?;
+
+    if let Some(pending) = read_pending_cutover(path)? {
+        return finish_cutover(path, &pending, fault, progress);
     }
     if !path.is_file() {
         return Err(error(format!("No dimcode database at {}", path.display())));
     }
 
-    let before_bytes = store_bytes(&path);
+    let before_bytes = store_bytes(path);
     let (from, source_fk_violations) = {
         let mut source = Connection::open_with_flags(
-            &path,
+            path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(error)?;
@@ -1076,14 +1085,8 @@ fn migrate_store_inner(
             });
         }
         let fk = {
-            let guard = progress.arm_opaque_step(
-                "foreign key check",
-                store_bytes(&path),
-                vec![source.get_interrupt_handle()],
-            );
-            let fk = violations(&source);
-            guard.finish()?;
-            fk?
+            let _lease = progress.lease(store_bytes(path));
+            violations(&source)?
         };
         let _ = source.execute_batch("COMMIT");
         source.close().map_err(|(_, failure)| error(failure))?;
@@ -1091,7 +1094,7 @@ fn migrate_store_inner(
     };
 
     if from >= FORMAT_BEFORE_CONTENT_COMPRESSION {
-        let mut upgraded = Connection::open(&path).map_err(error)?;
+        let mut upgraded = Connection::open(path).map_err(error)?;
         progress.watch(&mut upgraded)?;
         functions(&upgraded)?;
         upgraded
@@ -1106,28 +1109,23 @@ fn migrate_store_inner(
             ));
         }
         {
-            let guard = progress.arm_opaque_step(
-                "WAL checkpoint",
-                store_bytes(&path),
-                vec![upgraded.get_interrupt_handle()],
-            );
+            let _lease = progress.lease(store_bytes(path));
             let _ = upgraded.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-            guard.finish()?;
         }
         upgraded.close().map_err(|(_, failure)| error(failure))?;
         return Ok(MigratedStore {
             from,
             to: FORMAT,
             before_bytes,
-            after_bytes: store_bytes(&path),
+            after_bytes: store_bytes(path),
             backup: None,
         });
     }
 
-    let staging_v61 = sibling_with_suffix(&path, ".migrate-v61");
-    let staging_v62 = sibling_with_suffix(&path, ".migrate-staging");
-    let commit_file = commit_path(&path);
-    let startup_note = startup_note_path(&path);
+    let staging_v61 = sibling_with_suffix(path, ".migrate-v61");
+    let staging_v62 = sibling_with_suffix(path, ".migrate-staging");
+    let commit_file = commit_path(path);
+    let startup_note = startup_note_path(path);
     remove_sqlite_files(&staging_v61);
     remove_sqlite_files(&staging_v62);
     let _cleanup = StagingCleanup {
@@ -1137,14 +1135,14 @@ fn migrate_store_inner(
         startup_note,
     };
 
-    require_migration_space(&path, from, before_bytes)?;
-    let heartbeat = MigrationHeartbeat::start(&path, from);
+    require_migration_space(path, from, before_bytes)?;
+    let heartbeat = MigrationHeartbeat::start(path, from);
 
     let v61_source_path = if from < LEGACY_V61_FORMAT {
-        copy_and_sync(&path, &staging_v61, &progress)?;
+        copy_and_sync(path, &staging_v61, progress)?;
         let source_wal = wal_path(&path);
         if source_wal.is_file() {
-            copy_and_sync(&source_wal, &wal_path(&staging_v61), &progress)?;
+            copy_and_sync(&source_wal, &wal_path(&staging_v61), progress)?;
         }
         let mut staged = Connection::open(&staging_v61).map_err(error)?;
         progress.watch(&mut staged)?;
@@ -1155,16 +1153,14 @@ fn migrate_store_inner(
             .map_err(error)?;
         staged.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
         let actual = schema(&staged)?;
-        upgrade_legacy_to_v61(&staged, &actual, from, &path)?;
-        staged.execute_batch("COMMIT").map_err(error)?;
+        upgrade_legacy_to_v61(&staged, &actual, from, path)?;
         {
-            let guard = progress.arm_opaque_step(
-                "WAL checkpoint",
-                store_bytes(&staging_v61),
-                vec![staged.get_interrupt_handle()],
-            );
+            let _lease = progress.lease(store_bytes(&staging_v61));
+            staged.execute_batch("COMMIT").map_err(error)?;
+        }
+        {
+            let _lease = progress.lease(store_bytes(&staging_v61));
             let _ = staged.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
-            guard.finish()?;
         }
         staged.close().map_err(|(_, failure)| error(failure))?;
         staging_v61.as_path()
@@ -1228,7 +1224,10 @@ fn migrate_store_inner(
         let events_copied = copy_events(&src, &dest)?;
         let snapshots_copied = copy_snapshots(&src, &dest)?;
         copy_or_rebuild_output_ids(&src, &dest, from)?;
-        dest.execute_batch("COMMIT").map_err(error)?;
+        {
+            let _lease = progress.lease(store_bytes(&staging_v62));
+            dest.execute_batch("COMMIT").map_err(error)?;
+        }
 
         let _ = src.execute_batch("COMMIT");
         src.close().map_err(|(_, failure)| error(failure))?;
@@ -1252,12 +1251,18 @@ fn migrate_store_inner(
     for (_, sql) in DERIVED_INDEXES {
         dest.execute_batch(sql).map_err(error)?;
     }
-    dest.execute_batch("COMMIT").map_err(error)?;
+    {
+        let _lease = progress.lease(store_bytes(&staging_v62));
+        dest.execute_batch("COMMIT").map_err(error)?;
+    }
 
     heartbeat.enter(UpgradeStage::Index);
     dest.execute_batch("BEGIN IMMEDIATE").map_err(error)?;
     text::backfill(&dest)?;
-    dest.execute_batch("COMMIT").map_err(error)?;
+    {
+        let _lease = progress.lease(store_bytes(&staging_v62));
+        dest.execute_batch("COMMIT").map_err(error)?;
+    }
 
     heartbeat.enter(UpgradeStage::Verify);
 
@@ -1268,11 +1273,8 @@ fn migrate_store_inner(
     }
     let verify_bytes = store_bytes(&staging_v62);
     let counted = |table: &str| -> Result<u64> {
-        let guard =
-            progress.arm_opaque_step("row count", verify_bytes, vec![dest.get_interrupt_handle()]);
-        let count = table_count(&dest, table);
-        guard.finish()?;
-        count
+        let _lease = progress.lease(verify_bytes);
+        table_count(&dest, table)
     };
     if counted("timeline_events")? != events_copied
         || counted("timeline_content")? != content_copied
@@ -1284,13 +1286,8 @@ fn migrate_store_inner(
         ));
     }
     let integrity: Vec<String> = {
-        let guard = progress.arm_opaque_step(
-            "integrity check",
-            verify_bytes,
-            vec![dest.get_interrupt_handle()],
-        );
-        let integrity = dest
-            .prepare("PRAGMA integrity_check")
+        let _lease = progress.lease(verify_bytes);
+        dest.prepare("PRAGMA integrity_check")
             .map_err(error)
             .and_then(|mut check| {
                 check
@@ -1298,9 +1295,7 @@ fn migrate_store_inner(
                     .map_err(error)?
                     .collect::<rusqlite::Result<Vec<_>>>()
                     .map_err(error)
-            });
-        guard.finish()?;
-        integrity?
+            })?
     };
     if integrity != ["ok"] {
         return Err(error(format!(
@@ -1309,14 +1304,8 @@ fn migrate_store_inner(
         )));
     }
     let dest_violations = {
-        let guard = progress.arm_opaque_step(
-            "foreign key check",
-            verify_bytes,
-            vec![dest.get_interrupt_handle()],
-        );
-        let dest_violations = violations(&dest);
-        guard.finish()?;
-        dest_violations?
+        let _lease = progress.lease(verify_bytes);
+        violations(&dest)?
     };
     if let Some((table, parent, before, after)) = grew(dest_violations, &source_fk_violations) {
         return Err(error(format!(
@@ -1369,24 +1358,23 @@ fn migrate_store_inner(
     {
         let staging = File::open(&staging_v62).map_err(error)?;
         let bytes = staging.metadata().map_err(error)?.len();
-        let guard = progress.arm_opaque_step("file sync", bytes, vec![]);
+        let _lease = progress.lease(bytes);
         staging.sync_all().map_err(error)?;
-        guard.finish()?;
     }
     let _ = std::fs::remove_file(wal_path(&staging_v62));
     let _ = std::fs::remove_file(shm_path(&staging_v62));
 
-    let staging_sha256 = file_sha256(&staging_v62, &progress)?;
+    let staging_sha256 = file_sha256(&staging_v62, progress)?;
 
     migration_fault_point(fault, "before_swap")?;
 
-    let backup_path = choose_backup_path(&path, from);
-    copy_and_sync(&path, &backup_path, &progress)?;
-    let source_wal = wal_path(&path);
+    let backup_path = choose_backup_path(path, from);
+    copy_and_sync(path, &backup_path, progress)?;
+    let source_wal = wal_path(path);
     if source_wal.is_file() {
-        copy_and_sync(&source_wal, &wal_path(&backup_path), &progress)?;
+        copy_and_sync(&source_wal, &wal_path(&backup_path), progress)?;
     }
-    sync_parent_dir(&backup_path)?;
+    sync_parent_dir(&backup_path, progress)?;
 
     let pending = PendingCutover {
         from,
@@ -1396,10 +1384,10 @@ fn migrate_store_inner(
         staging_sha256,
     };
     drop(heartbeat);
-    write_pending_cutover(&path, &pending)?;
+    write_pending_cutover(path, &pending, progress)?;
     migration_fault_point(fault, "after_commit_marker")?;
 
-    finish_cutover(&path, &pending, fault, &progress)
+    finish_cutover(path, &pending, fault, progress)
 }
 
 #[cfg(test)]
@@ -1529,11 +1517,17 @@ fn copy_and_sync_never_widens_the_copy_permissions() {
         let destination = directory.path().join("destination.bin");
 
         let done = AtomicBool::new(false);
+        struct DoneOnDrop<'a>(&'a AtomicBool);
+        impl Drop for DoneOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
         let widened = std::thread::scope(|scope| {
             let copier = scope.spawn(|| {
+                let _done = DoneOnDrop(&done);
                 let progress = MigrationProgress::new(None);
                 copy_and_sync(&source, &destination, &progress).unwrap();
-                done.store(true, Ordering::SeqCst);
             });
             let observer = scope.spawn(|| {
                 let mut samples = 0usize;
@@ -1574,49 +1568,25 @@ fn copy_and_sync_never_widens_the_copy_permissions() {
 }
 
 #[test]
-fn an_opaque_step_beyond_its_budget_times_out_and_interrupts_its_connection() {
-    let connection = Connection::open_in_memory().unwrap();
-    let progress = MigrationProgress::new(None);
-    let guard = progress.arm_opaque_step_for(
-        "test step",
-        Duration::from_millis(300),
-        vec![connection.get_interrupt_handle()],
+fn a_cancelled_migration_aborts_watched_statements_at_once() {
+    let progress = MigrationProgress::with_cancel(
+        Some(ExternalProgress::testing()),
+        MigrationCancel::default(),
     );
+    let mut connection = Connection::open_in_memory().unwrap();
+    progress.watch(&mut connection).unwrap();
+
+    progress.cancel().cancel();
     let outcome = connection.execute_batch(
         "WITH RECURSIVE count(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM count WHERE x < 100000000) SELECT count(*) FROM count;",
     );
+    let failure = outcome.expect_err("a cancelled migration must abort its statements");
     assert!(
-        outcome.is_err(),
-        "an expired opaque step must interrupt its connection: {outcome:?}"
+        matches!(failure, rusqlite::Error::SqliteFailure(_, _)),
+        "the abort must come from sqlite interrupting the statement: {failure:?}"
     );
-    let failure = guard.finish().expect_err("the step must fail as timed out");
     assert!(
-        failure.to_string().contains("timed out"),
-        "the step failure must report a timeout: {failure}"
-    );
-    connection.execute_batch("SELECT 1").unwrap();
-}
-
-#[test]
-fn an_opaque_step_within_its_budget_keeps_the_watchdog_alive() {
-    let external = ExternalProgress::testing();
-    let progress = MigrationProgress::new(Some(external.clone()));
-    let guard = progress.arm_opaque_step_for("test step", Duration::from_secs(10), vec![]);
-    std::thread::sleep(OPAQUE_STEP_SUPERVISOR_INTERVAL * 3);
-    let first = external
-        .last()
-        .expect("an armed opaque step must renew the watchdog");
-    std::thread::sleep(OPAQUE_STEP_SUPERVISOR_INTERVAL * 3);
-    assert!(
-        external.last() > Some(first),
-        "an armed opaque step must keep renewing the watchdog"
-    );
-    guard.finish().unwrap();
-    let settled = external.last();
-    std::thread::sleep(OPAQUE_STEP_SUPERVISOR_INTERVAL * 3);
-    assert_eq!(
-        external.last(),
-        settled,
-        "a finished opaque step must stop renewing the watchdog"
+        progress.cancel().checkpoint().is_err(),
+        "a latched cancellation must keep failing later checkpoints"
     );
 }

@@ -16,6 +16,8 @@ mod property_queries;
 
 #[path = "fixtures/content_encoding.rs"]
 mod content_encoding;
+#[path = "fixtures/launch_server.rs"]
+mod launch_server;
 #[path = "storage_flow/output_coalescing.rs"]
 mod output_coalescing;
 #[path = "fixtures/timeline_identity.rs"]
@@ -11113,6 +11115,63 @@ async fn a_format_57_store_is_migrated_by_the_title_marker_alone() {
         SqliteStorage::open(newer.0.clone()).is_err(),
         "a store a newer daemon wrote is refused"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_format_57_migration_still_hands_a_full_budget_to_modality() {
+    let database = Database::new();
+    let connection = Connection::open(&database.0).unwrap();
+    let mut statements = schema_of(57);
+    statements.sort_by_key(|sql| {
+        !sql.starts_with("CREATE TABLE ") && !sql.starts_with("CREATE VIRTUAL TABLE ")
+    });
+    for sql in statements {
+        connection.execute_batch(&sql).unwrap();
+    }
+    connection
+        .execute("INSERT INTO agent_store_format VALUES (57)", [])
+        .unwrap();
+    insert_documented_records(&connection, BUSINESS_TABLES);
+    write_documented_context_switches(&connection);
+    let session: String = connection
+        .query_row("SELECT session_id FROM agent_sessions LIMIT 1", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    for index in 0..32u32 {
+        connection
+            .execute(
+                "INSERT INTO timeline_content(session_id, hash, kind, body) VALUES (?1, ?2, 'delta', ?3)",
+                params![
+                    session,
+                    format!("{:064x}", 0xffff_0000 + index),
+                    "x".repeat(4 * 1024 * 1024)
+                ],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let directory = tempfile::tempdir().unwrap();
+    let socket_dir = directory.path().join("sock");
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    let mut config = dim_app_server::ServerConfig::default();
+    config.database_path = Some(database.0.clone());
+    config.product_home = Some(directory.path().join("product"));
+    config.startup_timeout = Duration::from_secs(1);
+    let server = tokio::time::timeout(
+        Duration::from_secs(120),
+        launch_server::try_launch_server(launch_server::socket_dir_in(&socket_dir), config),
+    )
+    .await
+    .expect("the daemon did not finish starting in time")
+    .unwrap();
+    assert!(
+        server.unix_path.as_ref().is_some_and(|path| path.exists()),
+        "the daemon must bind its socket: after the migration finishes, downstream plugins such as Modality must still own a full startup budget"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
 }
 
 #[tokio::test]

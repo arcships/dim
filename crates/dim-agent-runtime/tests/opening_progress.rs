@@ -150,3 +150,97 @@ async fn the_startup_budget_starts_when_the_wait_begins() {
     );
     root.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_armed_lease_outlives_the_interval_without_reports() {
+    let root = Ctx::root().unwrap();
+    let mut progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
+    let external = progress.external();
+    external.lease(Duration::from_millis(900));
+    let slow = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    });
+    let done = progress
+        .wait(async move { slow.await.unwrap() }, Vec::new)
+        .await;
+    assert!(
+        done.is_some(),
+        "an armed lease must keep the watchdog alive without any report"
+    );
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_lease_still_times_out_without_reports() {
+    let root = Ctx::root().unwrap();
+    let mut progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
+    let external = progress.external();
+    external.lease(Duration::from_millis(200));
+    let started = tokio::time::Instant::now();
+    let slow = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+    });
+    let done = progress
+        .wait(async move { slow.await.unwrap() }, Vec::new)
+        .await;
+    assert!(
+        done.is_none(),
+        "an expired lease must not keep the watchdog alive past the progress timeout"
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(900),
+        "the watchdog must fire near the progress timeout once the lease expires: {:?}",
+        started.elapsed()
+    );
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_released_lease_reports_so_the_next_stage_gets_a_full_budget() {
+    let root = Ctx::root().unwrap();
+    let progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
+    let external = progress.external();
+    assert_eq!(
+        external.last(),
+        None,
+        "arming a lease must not look like finished work"
+    );
+    external.lease(Duration::from_secs(30));
+    assert_eq!(
+        external.last(),
+        None,
+        "an armed lease must not renew the watchdog by itself"
+    );
+    external.release();
+    let reported = external
+        .last()
+        .expect("releasing the lease must report so the next stage is measured from the release");
+    assert!(
+        reported.elapsed() < Duration::from_millis(100),
+        "the release report must be fresh: {:?}",
+        reported.elapsed()
+    );
+    drop(progress);
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_released_lease_lets_the_watchdog_measure_from_the_release() {
+    let root = Ctx::root().unwrap();
+    let mut progress = StartupProgress::new(&root, Duration::from_millis(300)).unwrap();
+    let external = progress.external();
+    external.lease(Duration::from_secs(30));
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    external.release();
+    let slow = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    });
+    let done = progress
+        .wait(async move { slow.await.unwrap() }, Vec::new)
+        .await;
+    assert!(
+        done.is_some(),
+        "with the lease released into a report, work completing within one budget of the release must survive"
+    );
+    root.shutdown().await.unwrap();
+}

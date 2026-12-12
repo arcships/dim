@@ -79,22 +79,38 @@ fn notify_progress(report: &Mutex<Option<ProgressReport>>) {
     }
 }
 
+#[derive(Default)]
+struct ExternalState {
+    reported: Option<tokio::time::Instant>,
+    lease_deadline: Option<tokio::time::Instant>,
+}
+
 #[derive(Clone)]
-pub struct ExternalProgress(Arc<Mutex<Option<tokio::time::Instant>>>);
+pub struct ExternalProgress(Arc<Mutex<ExternalState>>);
 
 impl ExternalProgress {
     pub fn report(&self) {
-        *self.0.lock().unwrap() = Some(tokio::time::Instant::now());
+        self.0.lock().unwrap().reported = Some(tokio::time::Instant::now());
+    }
+
+    pub fn lease(&self, budget: Duration) {
+        self.0.lock().unwrap().lease_deadline = Some(tokio::time::Instant::now() + budget);
+    }
+
+    pub fn release(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.lease_deadline = None;
+        state.reported = Some(tokio::time::Instant::now());
     }
 
     #[cfg(feature = "testing")]
     pub fn testing() -> Self {
-        Self(Arc::new(Mutex::new(None)))
+        Self(Arc::new(Mutex::new(ExternalState::default())))
     }
 
     #[cfg(feature = "testing")]
     pub fn last(&self) -> Option<tokio::time::Instant> {
-        *self.0.lock().unwrap()
+        self.0.lock().unwrap().reported
     }
 }
 
@@ -103,7 +119,7 @@ pub struct StartupProgress {
     timeout: Duration,
     active: Arc<Mutex<HashMap<OpeningAdvanced, tokio::time::Instant>>>,
     report: Arc<Mutex<Option<ProgressReport>>>,
-    external: Arc<Mutex<Option<tokio::time::Instant>>>,
+    external: Arc<Mutex<ExternalState>>,
     listeners: Vec<rutis::Disposer>,
 }
 
@@ -136,7 +152,7 @@ impl StartupProgress {
             timeout,
             active,
             report,
-            external: Arc::new(Mutex::new(None)),
+            external: Arc::new(Mutex::new(ExternalState::default())),
             listeners: vec![listener],
         };
         let changes = progress.active.clone();
@@ -171,10 +187,11 @@ impl StartupProgress {
         let started = tokio::time::Instant::now();
         let mut deadline = started + self.timeout;
         loop {
+            let wake = deadline.min(tokio::time::Instant::now() + self.timeout);
             tokio::select! {
                 biased;
                 result = &mut future => return Some(result),
-                _ = tokio::time::sleep_until(deadline) => {}
+                _ = tokio::time::sleep_until(wake) => {}
             }
             let snapshot = self.ctx.diagnostics();
             let members: HashSet<_> = roots()
@@ -199,8 +216,15 @@ impl StartupProgress {
                     .max()
                     .unwrap_or(started)
             };
-            let last = (*self.external.lock().unwrap()).map_or(last, |external| last.max(external));
+            let external = self.external.lock().unwrap();
             deadline = last + self.timeout;
+            if let Some(reported) = external.reported {
+                deadline = deadline.max(reported + self.timeout);
+            }
+            if let Some(lease_deadline) = external.lease_deadline {
+                deadline = deadline.max(lease_deadline);
+            }
+            drop(external);
             if deadline <= tokio::time::Instant::now() {
                 return None;
             }

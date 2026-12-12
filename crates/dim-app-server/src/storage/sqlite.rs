@@ -1657,6 +1657,7 @@ impl SqliteStorage {
             || Ok(()),
             None,
             None,
+            super::migrate::MigrationCancel::default(),
         )
     }
 
@@ -1668,6 +1669,7 @@ impl SqliteStorage {
         admit_target: impl FnOnce() -> Result<()>,
         startup_progress: Option<ExternalProgress>,
         migration_fault: Option<fn(&str) -> Result<()>>,
+        migration_cancel: super::migrate::MigrationCancel,
     ) -> Result<Arc<Self>> {
         let parent = path
             .parent()
@@ -1698,11 +1700,14 @@ impl SqliteStorage {
             }
         };
         let needs_binding = super::binding::needs_binding(&path, session_postgres_store)?;
-        if let Err(failure) = super::migrate::prepare_store(
+        let migration_progress =
+            super::migrate::MigrationProgress::with_cancel(startup_progress, migration_cancel);
+        migration_progress.cancel().checkpoint()?;
+        if let Err(failure) = super::migrate::prepare_store_with_progress(
             &path,
             offline_migration,
             migration_fault,
-            startup_progress.clone(),
+            &migration_progress,
         ) {
             return Err(storage(format!(
                 "native store at {} could not be migrated to v{FORMAT}: {failure}",
@@ -1710,7 +1715,7 @@ impl SqliteStorage {
             )));
         }
         let mut connection = Connection::open(&path).map_err(storage)?;
-        let opening_progress = super::migrate::MigrationProgress::new(startup_progress);
+        let opening_progress = &migration_progress;
         opening_progress.watch(&mut connection)?;
         functions(&connection)?;
         connection.busy_handler(Some(busy)).map_err(storage)?;
@@ -1788,14 +1793,21 @@ impl SqliteStorage {
         if needs_binding {
             super::binding::require_empty_sessions(&connection)?;
         }
+        migration_progress.cancel().checkpoint()?;
         admit_target()?;
-        connection.execute_batch("COMMIT").map_err(storage)?;
+        {
+            let _lease = migration_progress.lease(store_bytes(&path));
+            connection.execute_batch("COMMIT").map_err(storage)?;
+        }
         if let Some(id) = session_postgres_store.filter(|_| needs_binding) {
             super::binding::claim(&path, id)?;
         }
-        connection
-            .pragma_update(None, "journal_mode", "WAL")
-            .map_err(storage)?;
+        {
+            let _lease = migration_progress.lease(store_bytes(&path));
+            connection
+                .pragma_update(None, "journal_mode", "WAL")
+                .map_err(storage)?;
+        }
         connection
             .pragma_update(None, "synchronous", "FULL")
             .map_err(storage)?;
@@ -2755,6 +2767,7 @@ fn storage_failure(error: AgentError) -> BridgeError {
 }
 
 const SHUTDOWN_OBSERVE_INTERVAL: Duration = Duration::from_millis(50);
+const OPEN_CANCEL_JOIN_BUDGET: Duration = Duration::from_secs(10);
 
 async fn shutdown_observed(ctx: &Ctx) {
     let cancelled = ctx.cancelled();
@@ -2768,6 +2781,10 @@ async fn shutdown_observed(ctx: &Ctx) {
             () = tokio::time::sleep(SHUTDOWN_OBSERVE_INTERVAL) => {}
         }
     }
+}
+
+fn open_failed(error: impl std::fmt::Display) -> rutis::Error {
+    rutis::Error::from(ErrorKind::PluginFailed(error.to_string().into()))
 }
 
 pub struct SqliteStoragePlugin {
@@ -2839,7 +2856,9 @@ impl Plugin for SqliteStoragePlugin {
         let startup_progress = self.startup_progress.clone();
         let migration_fault = self.migration_fault;
         let runtime = tokio::runtime::Handle::current();
-        let (opened, rx) = tokio::sync::oneshot::channel();
+        let migration_cancel = super::migrate::MigrationCancel::default();
+        let cancelling = migration_cancel.clone();
+        let (opened, mut rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
             let pg = session_postgres_store.as_deref();
             let result = SqliteStorage::open_admitting(
@@ -2853,21 +2872,35 @@ impl Plugin for SqliteStoragePlugin {
                 },
                 startup_progress,
                 migration_fault,
+                migration_cancel,
             );
             let _ = opened.send(result);
         });
-        let storage = tokio::select! {
-            opened = rx => opened
-                .map_err(|_| {
-                    rutis::Error::from(ErrorKind::PluginFailed(
-                        "the store open ended without reporting a result".into(),
-                    ))
-                })?
-                .map_err(|error| rutis::Error::from(ErrorKind::PluginFailed(error.into())))?,
-            () = shutdown_observed(ctx) => {
-                return Err(rutis::Error::from(ErrorKind::PluginFailed(
-                    "the store open was abandoned because the host is shutting down".into(),
-                )));
+        let storage = loop {
+            tokio::select! {
+                opened = &mut rx => {
+                    break opened
+                        .map_err(|_| open_failed("the store open ended without reporting a result"))?
+                        .map_err(open_failed)?;
+                }
+                () = shutdown_observed(ctx) => {
+                    cancelling.cancel();
+                    match tokio::time::timeout(OPEN_CANCEL_JOIN_BUDGET, &mut rx).await {
+                        Ok(Ok(result)) => {
+                            break result.map_err(open_failed)?;
+                        }
+                        Ok(Err(_)) => {
+                            return Err(open_failed(
+                                "the store open ended without reporting a result",
+                            ));
+                        }
+                        Err(_) => {
+                            return Err(open_failed(format!(
+                                "the store open kept the database locked past the {OPEN_CANCEL_JOIN_BUDGET:?} cancellation budget; the next startup recovers through the cutover journal",
+                            )));
+                        }
+                    }
+                }
             }
         };
         if let Some(assembly) = &self.assembly {
