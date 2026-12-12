@@ -294,7 +294,7 @@ fn file_sha256(path: &Path, progress: &MigrationProgress) -> Result<String> {
     Ok(format!("{:x}", hasher.finalize()))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct PendingCutover {
     from: u32,
     to: u32,
@@ -307,6 +307,7 @@ fn write_pending_cutover(
     path: &Path,
     cutover: &PendingCutover,
     progress: &MigrationProgress,
+    active_cutover: &mut Option<PendingCutover>,
 ) -> Result<()> {
     progress.cancel().checkpoint()?;
     let target = commit_path(path);
@@ -335,6 +336,7 @@ fn write_pending_cutover(
         let _ = std::fs::remove_file(&temp);
         return Err(failure);
     }
+    *active_cutover = Some(cutover.clone());
     sync_parent_dir(&target, progress)
 }
 
@@ -848,7 +850,8 @@ fn migrate_store_locked(
         }
     };
     let progress = MigrationProgress::new(None);
-    migrate_store_inner(&path, None, fault, &progress)
+    let mut active_cutover = None;
+    migrate_store_inner(&path, None, fault, &progress, &mut active_cutover)
 }
 
 #[cfg(unix)]
@@ -986,16 +989,16 @@ pub(super) fn prepare_store_with_progress(
         );
         return Err(error("offline migration requires confirmation"));
     }
-    match migrate_store_inner(path, None, fault, progress) {
+    let mut active_cutover = None;
+    match migrate_store_inner(path, None, fault, progress, &mut active_cutover) {
         Ok(_) => Ok(true),
         Err(failure) => {
-            let (from, backup) = match read_pending_cutover(path) {
-                Ok(Some(cutover)) => {
+            let (from, backup) = match active_cutover {
+                Some(cutover) => {
                     let backup = cutover.backup.is_file().then_some(cutover.backup);
                     (backup.is_some().then_some(cutover.from), backup)
                 }
-                Ok(None) => (from, None),
-                Err(_) => (None, None),
+                None => (from, None),
             };
             super::sqlite::write_startup_failure(
                 path,
@@ -1015,19 +1018,23 @@ fn migrate_store_inner(
     session_store_id: Option<&str>,
     fault: Option<fn(&str) -> Result<()>>,
     progress: &MigrationProgress,
+    active_cutover: &mut Option<PendingCutover>,
 ) -> Result<MigratedStore> {
     super::binding::needs_binding(path, session_store_id)?;
-    migrate_store_run(path, fault, progress).map_err(|failure| progress.interrupted(failure))
+    migrate_store_run(path, fault, progress, active_cutover)
+        .map_err(|failure| progress.interrupted(failure))
 }
 
 fn migrate_store_run(
     path: &Path,
     fault: Option<fn(&str) -> Result<()>>,
     progress: &MigrationProgress,
+    active_cutover: &mut Option<PendingCutover>,
 ) -> Result<MigratedStore> {
     progress.cancel().checkpoint()?;
 
     if let Some(pending) = read_pending_cutover(path)? {
+        *active_cutover = Some(pending.clone());
         return finish_cutover(path, &pending, fault, progress);
     }
     if !path.is_file() {
@@ -1371,7 +1378,7 @@ fn migrate_store_run(
         staging_sha256,
     };
     drop(heartbeat);
-    write_pending_cutover(path, &pending, progress)?;
+    write_pending_cutover(path, &pending, progress, active_cutover)?;
     migration_fault_point(fault, "after_commit_marker")?;
 
     finish_cutover(path, &pending, fault, progress)
@@ -1662,7 +1669,15 @@ async fn two_step_replace_cancels_between_renames_and_recovers_on_restart() {
         backup: backup.clone(),
         staging_sha256,
     };
-    write_pending_cutover(&path, &pending, &MigrationProgress::new(None)).unwrap();
+    let mut active_cutover = None;
+    write_pending_cutover(
+        &path,
+        &pending,
+        &MigrationProgress::new(None),
+        &mut active_cutover,
+    )
+    .unwrap();
+    assert!(active_cutover.is_some());
 
     let cancel = MigrationCancel::default();
     let _reset = ResetSlot;
