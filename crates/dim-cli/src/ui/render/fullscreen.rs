@@ -4084,161 +4084,119 @@ mod tests {
         assert_eq!(plain(scrollbar(4, 8, 1, &palette).unwrap()), "┃┃┃│");
     }
 
-    #[derive(Clone, Default)]
-    struct StyledCell {
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    struct EdgeCell {
         ch: char,
         fg: Option<String>,
         has_bg: bool,
         faint: bool,
     }
 
-    fn capture_styled_cells(bytes: &[u8], cols: usize, rows: usize) -> Vec<Vec<StyledCell>> {
-        use unicode_width::UnicodeWidthChar;
-        let blank = StyledCell {
-            ch: ' ',
-            ..StyledCell::default()
+    fn apply_sgr(params: &str, style: &mut EdgeCell) {
+        let nums: Vec<usize> = if params.is_empty() {
+            vec![0]
+        } else {
+            params.split(';').map(|p| p.parse().unwrap_or(0)).collect()
         };
-        let mut grid = vec![vec![blank; cols]; rows];
-        let mut row = 0usize;
-        let mut col = 0usize;
-        let mut fg: Option<String> = None;
-        let mut has_bg = false;
-        let mut faint = false;
-        let text = String::from_utf8_lossy(bytes);
-        let chars: Vec<char> = text.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            if chars[i] == '\x1b' && chars.get(i + 1) == Some(&'[') {
-                let mut end = i + 2;
-                while end < chars.len() && !('\u{40}'..='\u{7e}').contains(&chars[end]) {
-                    end += 1;
+        let mut k = 0;
+        while k < nums.len() {
+            match nums[k] {
+                0 => *style = EdgeCell::default(),
+                2 => style.faint = true,
+                22 => style.faint = false,
+                7 | 40..=47 | 100..=107 => style.has_bg = true,
+                27 | 49 => style.has_bg = false,
+                30..=37 | 90..=97 => style.fg = Some(nums[k].to_string()),
+                39 => style.fg = None,
+                38 if nums.get(k + 1) == Some(&5) && k + 2 < nums.len() => {
+                    style.fg = Some(format!("38;5;{}", nums[k + 2]));
+                    k += 2;
                 }
-                if end >= chars.len() {
-                    break;
+                38 if nums.get(k + 1) == Some(&2) && k + 4 < nums.len() => {
+                    let (r, g, b) = (nums[k + 2], nums[k + 3], nums[k + 4]);
+                    style.fg = Some(format!("38;2;{r};{g};{b}"));
+                    k += 4;
                 }
-                let params: String = chars[i + 2..end].iter().collect();
-                let final_byte = chars[end];
-                i = end + 1;
-                if params.starts_with('?') {
-                    continue;
+                48 if nums.get(k + 1) == Some(&5) && k + 2 < nums.len() => {
+                    style.has_bg = true;
+                    k += 2;
                 }
-                let nums: Vec<usize> = if params.is_empty() {
-                    vec![0]
-                } else {
-                    params.split(';').map(|p| p.parse().unwrap_or(0)).collect()
-                };
-                match final_byte {
-                    'H' | 'f' => {
-                        let r = nums.first().copied().filter(|&n| n > 0).unwrap_or(1);
-                        let c = nums.get(1).copied().filter(|&n| n > 0).unwrap_or(1);
-                        row = (r - 1).min(rows - 1);
-                        col = (c - 1).min(cols - 1);
-                    }
-                    'G' => {
-                        let c = nums.first().copied().filter(|&n| n > 0).unwrap_or(1);
-                        col = (c - 1).min(cols - 1);
-                    }
-                    'K' => {
-                        let mode = nums.first().copied().unwrap_or(0);
-                        let range = match mode {
-                            1 => 0..(col + 1).min(cols),
-                            2 => 0..cols,
-                            _ => col.min(cols)..cols,
-                        };
-                        for cell in &mut grid[row][range] {
-                            *cell = StyledCell {
-                                ch: ' ',
-                                fg: fg.clone(),
-                                has_bg,
-                                faint,
-                            };
-                        }
-                    }
-                    'm' => {
-                        let mut k = 0;
-                        while k < nums.len() {
-                            match nums[k] {
-                                0 => {
-                                    fg = None;
-                                    has_bg = false;
-                                    faint = false;
-                                    k += 1;
-                                }
-                                2 => {
-                                    faint = true;
-                                    k += 1;
-                                }
-                                22 => {
-                                    faint = false;
-                                    k += 1;
-                                }
-                                7 => {
-                                    has_bg = true;
-                                    k += 1;
-                                }
-                                27 => {
-                                    has_bg = false;
-                                    k += 1;
-                                }
-                                30..=37 | 90..=97 => {
-                                    fg = Some(nums[k].to_string());
-                                    k += 1;
-                                }
-                                39 => {
-                                    fg = None;
-                                    k += 1;
-                                }
-                                40..=47 | 100..=107 => {
-                                    has_bg = true;
-                                    k += 1;
-                                }
-                                49 => {
-                                    has_bg = false;
-                                    k += 1;
-                                }
-                                38 if nums.get(k + 1) == Some(&5) && k + 2 < nums.len() => {
-                                    fg = Some(format!("38;5;{}", nums[k + 2]));
-                                    k += 3;
-                                }
-                                38 if nums.get(k + 1) == Some(&2) && k + 4 < nums.len() => {
-                                    let (r, g, b) = (nums[k + 2], nums[k + 3], nums[k + 4]);
-                                    fg = Some(format!("38;2;{r};{g};{b}"));
-                                    k += 5;
-                                }
-                                48 if nums.get(k + 1) == Some(&5) && k + 2 < nums.len() => {
-                                    has_bg = true;
-                                    k += 3;
-                                }
-                                48 if nums.get(k + 1) == Some(&2) && k + 4 < nums.len() => {
-                                    has_bg = true;
-                                    k += 5;
-                                }
-                                _ => k += 1,
+                48 if nums.get(k + 1) == Some(&2) && k + 4 < nums.len() => {
+                    style.has_bg = true;
+                    k += 4;
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    }
+
+    struct EdgeScreen {
+        emu: Emu,
+        edge: Vec<EdgeCell>,
+        style: EdgeCell,
+    }
+
+    impl EdgeScreen {
+        fn new(size: (u16, u16)) -> Self {
+            let (cols, rows) = (size.0 as usize, size.1 as usize);
+            let blank = EdgeCell {
+                ch: ' ',
+                ..EdgeCell::default()
+            };
+            Self {
+                emu: Emu::new(cols, rows),
+                edge: vec![blank; rows],
+                style: EdgeCell::default(),
+            }
+        }
+
+        fn feed(&mut self, bytes: &[u8]) {
+            let last_col = self.emu.cols - 1;
+            let text = String::from_utf8_lossy(bytes);
+            let mut rest = text.as_ref();
+            while !rest.is_empty() {
+                let len = escape_len(rest);
+                if len > 0 {
+                    let len = if len == 1 {
+                        rest.chars().take(2).map(char::len_utf8).sum()
+                    } else {
+                        len
+                    };
+                    let seq = &rest[..len];
+                    if let Some(csi) = seq.strip_prefix("\x1b[") {
+                        if let Some(params) = csi.strip_suffix('m') {
+                            apply_sgr(params, &mut self.style);
+                        } else if let Some(params) = csi.strip_suffix('K') {
+                            let mode: usize = params.parse().unwrap_or(0);
+                            if mode != 1 || self.emu.cx == last_col {
+                                self.edge[self.emu.cy] = EdgeCell {
+                                    ch: ' ',
+                                    ..self.style.clone()
+                                };
                             }
                         }
                     }
-                    _ => {}
+                    self.emu.feed(seq.as_bytes());
+                    rest = &rest[len..];
+                    continue;
                 }
-                continue;
-            }
-            if chars[i] == '\x1b' {
-                i += 2;
-                continue;
-            }
-            let ch = chars[i];
-            i += 1;
-            let width = ch.width().unwrap_or(0);
-            if width > 0 && col < cols {
-                grid[row][col] = StyledCell {
-                    ch,
-                    fg: fg.clone(),
-                    has_bg,
-                    faint,
-                };
-                col += width;
+                let ch = rest.chars().next().unwrap();
+                let ch_len = ch.len_utf8();
+                let before = (self.emu.cy, self.emu.cx, self.emu.wrap_pending);
+                self.emu.feed(rest[..ch_len].as_bytes());
+                if self.emu.wrap_pending
+                    && self.emu.cx == last_col
+                    && (self.emu.cy, self.emu.cx, self.emu.wrap_pending) != before
+                {
+                    self.edge[self.emu.cy] = EdgeCell {
+                        ch: self.emu.screen[self.emu.cy][last_col],
+                        ..self.style.clone()
+                    };
+                }
+                rest = &rest[ch_len..];
             }
         }
-        grid
     }
 
     #[test]
@@ -4247,7 +4205,6 @@ mod tests {
         for i in 0..10 {
             doc.say(&[&format!("\x1b[48;2;230;230;230mrow {i}")]);
         }
-        let last_col = SIZE.0 as usize - 1;
         for mode in [ColorMode::TrueColor, ColorMode::Ansi256, ColorMode::Ansi16] {
             for (appearance, bg, ids) in [
                 (Appearance::Light, Some("#ffffff"), ["system", "dim-light"]),
@@ -4258,8 +4215,9 @@ mod tests {
                     let mut screen = FullScreen::new(SIZE, false);
                     let bytes = screen.render(&frame(&[], &DOCK), SIZE, &theme.palette, &doc);
                     assert!(screen.pinned.is_none());
-                    let grid = capture_styled_cells(&bytes, SIZE.0 as usize, SIZE.1 as usize);
-                    let edge: Vec<&StyledCell> = (0..6).map(|y| &grid[y][last_col]).collect();
+                    let mut emu = EdgeScreen::new(SIZE);
+                    emu.feed(&bytes);
+                    let edge = &emu.edge[..6];
                     assert!(
                         edge.iter().all(|cell| !cell.has_bg),
                         "{id} {mode:?} {appearance:?}: rightmost column must not paint background"
@@ -4282,7 +4240,7 @@ mod tests {
                             assert_ne!(edge[0].fg, edge[5].fg);
                         }
                         ColorMode::Ansi256 | ColorMode::Ansi16 => {
-                            for cell in &edge {
+                            for cell in edge {
                                 assert!(
                                     cell.fg.is_none(),
                                     "{id} {mode:?} {appearance:?}: unexpected fg {:?}",
@@ -4301,9 +4259,12 @@ mod tests {
     fn an_overlay_dims_the_scrollbar_along_with_the_transcript() {
         let mut doc = Doc::new();
         for i in 0..10 {
-            doc.say(&[&format!("row {i}")]);
+            doc.say(&[&format!("row {i}               right")]);
         }
-        let last_col = SIZE.0 as usize - 1;
+        let overlay = Overlay {
+            rows: vec!["┌──┐".into(), "│> │".into(), "│  │".into(), "└──┘".into()],
+            cursor: Some((1, 2)),
+        };
         for (mode, appearance, id, bg) in [
             (
                 ColorMode::TrueColor,
@@ -4327,35 +4288,35 @@ mod tests {
         ] {
             let theme = crate::ui::theme::Theme::named(id, mode, appearance, bg);
             let mut screen = FullScreen::new(SIZE, false);
+            let mut emu = EdgeScreen::new(SIZE);
             let mut f = frame(&[], &DOCK);
-            f.overlay = Some(Overlay {
-                rows: vec!["┌──┐".into(), "│> │".into(), "└──┘".into()],
-                cursor: Some((1, 2)),
-            });
+            let before = screen.render(&f, SIZE, &theme.palette, &doc);
+            emu.feed(&before);
+            let baseline = emu.edge[..6].to_vec();
+            assert_eq!(baseline[0].ch, '│');
+            assert_eq!(baseline[5].ch, '┃');
+            if mode == ColorMode::TrueColor {
+                assert_ne!(baseline[0].fg, baseline[5].fg);
+            }
+            f.overlay = Some(overlay.clone());
             let bytes = screen.render(&f, SIZE, &theme.palette, &doc);
-            let grid = capture_styled_cells(&bytes, SIZE.0 as usize, SIZE.1 as usize);
-            for (y, row) in grid.iter().enumerate().take(6) {
-                let cell = &row[last_col];
-                assert!(
-                    matches!(cell.ch, '│' | '┃'),
-                    "{mode:?} {appearance:?} row {y}: {:?}",
-                    cell.ch
-                );
-                assert!(
-                    cell.faint,
-                    "{mode:?} {appearance:?} row {y} scrollbar cell should be faint under overlay"
-                );
-                assert!(
-                    !cell.has_bg,
-                    "{mode:?} {appearance:?} row {y} scrollbar cell should have no background"
-                );
+            emu.feed(&bytes);
+            let overlaid = emu.edge[..6].to_vec();
+            assert!(overlaid[1..5].iter().any(|cell| cell.ch == '│'));
+            assert!(overlaid[1..5].iter().any(|cell| cell.ch == '┃'));
+            assert_eq!(emu.emu.screen[1][13..17].iter().collect::<String>(), "┌──┐");
+            assert_eq!(emu.emu.screen[1][20..25].iter().collect::<String>(), "right");
+            assert!(emu.emu.row(1).starts_with("row 7"));
+            for (y, (cell, base)) in overlaid.iter().zip(&baseline).enumerate() {
+                assert_eq!(cell.ch, base.ch, "{mode:?} {appearance:?} row {y}");
+                assert_eq!(cell.fg, base.fg, "{mode:?} {appearance:?} row {y} fg");
+                assert!(cell.faint, "{mode:?} {appearance:?} row {y} faint");
+                assert!(!cell.has_bg, "{mode:?} {appearance:?} row {y} bg");
             }
             f.overlay = None;
             let after = screen.render(&f, SIZE, &theme.palette, &doc);
-            let grid = capture_styled_cells(&after, SIZE.0 as usize, SIZE.1 as usize);
-            assert_eq!(grid[5][last_col].ch, '┃');
-            assert!(!grid[5][last_col].faint);
-            assert!(!grid[5][last_col].has_bg);
+            emu.feed(&after);
+            assert_eq!(emu.edge[..6], baseline[..], "{mode:?} {appearance:?}");
         }
     }
 
