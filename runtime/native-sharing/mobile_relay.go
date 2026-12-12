@@ -1,0 +1,392 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdh"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+)
+
+const (
+	mobileFrameLimit     = 1 << 20
+	mobileWriteWait      = 3 * time.Second
+	mobileRelayKeepalive = 30 * time.Second
+	mobilePeerIdle       = 60 * time.Second
+	mobileRCPVersion     = 2
+)
+
+type mobileRelay struct {
+	ticket         accountTicket
+	socket         *websocket.Conn
+	key            cipher.AEAD
+	attached       atomic.Bool
+	writeMu        sync.Mutex
+	allowInput     bool
+	paired         bool
+	pairedInput    bool
+	pairedControls []string
+}
+
+// The relay dial precedes Manager readiness. Mounting the relay does not attach a business connection.
+func mountMobileRelay(ctx context.Context, ticket accountTicket, key *ecdh.PrivateKey) (*mobileRelay, error) {
+	if key == nil || !validSegment(ticket.ID) || ticket.AccountID == "" || ticket.ComputerID == "" || ticket.AuthorizedClientID == "" || ticket.Generation == "" || ticket.ClientDeviceID == "" || !time.Now().Before(ticket.ExpiresAt) {
+		return nil, errors.New("invalid mobile connection ticket")
+	}
+	if !bytes.Equal(ticket.HostKey, key.PublicKey().Bytes()) {
+		return nil, errors.New("ticket belongs to another computer")
+	}
+	secret, err := accountTicketSecret(key, ticket.ClientKey)
+	if err != nil {
+		return nil, err
+	}
+	material, err := hkdf.Key(sha256.New, secret, []byte(ticket.ID), "dim-rcp-v1", 32)
+	clear(secret)
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(material)
+	clear(material)
+	if err != nil {
+		return nil, err
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	address, err := ticket.relayAddress("daemon")
+	if err != nil {
+		return nil, err
+	}
+	startup, cancel := context.WithDeadline(ctx, ticket.ExpiresAt)
+	defer cancel()
+	dialer := websocket.Dialer{HandshakeTimeout: 8 * time.Second}
+	socket, response, err := dialer.DialContext(startup, address, nil)
+	if err != nil {
+		if response != nil {
+			response.Body.Close()
+		}
+		return nil, errors.New("mobile account relay unavailable")
+	}
+	socket.SetReadLimit(mobileFrameLimit)
+	return &mobileRelay{ticket: ticket, socket: socket, key: aead}, nil
+}
+
+type mobileRequest struct {
+	Version string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type mobileResponse struct {
+	Version string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result,omitempty"`
+	Error   *mobileError    `json:"error,omitempty"`
+}
+
+type mobileError struct {
+	Code    int                       `json:"code"`
+	Message string                    `json:"message"`
+	Data    *mobileOperationErrorData `json:"data,omitempty"`
+}
+
+type mobileOperationErrorData struct {
+	Kind       string `json:"kind"`
+	NextOffset *int64 `json:"nextOffset,omitempty"`
+	SessionID  string `json:"sessionId,omitempty"`
+}
+
+func parseMobileRequest(data []byte) (mobileRequest, error) {
+	var request mobileRequest
+	if err := json.Unmarshal(data, &request); err != nil || request.Version != "2.0" || len(request.ID) == 0 || request.Method == "" {
+		return mobileRequest{}, errors.New("invalid mobile RPC request")
+	}
+	// Request IDs may be strings or JSON numbers. Unmarshal above already validated their syntax.
+	first := request.ID[0]
+	if first != '"' && first != '-' && (first < '0' || first > '9') {
+		return mobileRequest{}, errors.New("invalid mobile RPC request ID")
+	}
+	return request, nil
+}
+
+func (r *mobileRelay) pair(data []byte) error {
+	request, err := parseMobileRequest(data)
+	if err != nil || request.Method != "rcp.pair" {
+		return errors.New("expected a mobile RCP pairing request")
+	}
+	var params struct {
+		PublicKey    string   `json:"publicKey"`
+		Capabilities []string `json:"capabilities"`
+	}
+	if json.Unmarshal(request.Params, &params) != nil {
+		return errors.New("invalid mobile RCP pairing request")
+	}
+	public, err := base64.StdEncoding.DecodeString(params.PublicKey)
+	if err != nil || subtle.ConstantTimeCompare(public, r.ticket.ClientKey) != 1 {
+		return errors.New("mobile pairing key does not match the ticket")
+	}
+	if r.attached.Load() {
+		return nil
+	}
+	if !r.paired {
+		r.paired = true
+		r.pairedInput = r.allowInput && slices.Contains(params.Capabilities, mobileInputCapability) &&
+			(r.ticket.ClientPolicy == nil || slices.Contains(params.Capabilities, mobileIOSExecutionCapability))
+		r.pairedControls = negotiateMobileControls(params.Capabilities, nil, r.ticket.ClientPolicy, r.pairedInput)
+	}
+	result := struct {
+		OK           bool     `json:"ok"`
+		Capabilities []string `json:"capabilities,omitempty"`
+	}{OK: true}
+	if r.pairedInput {
+		result.Capabilities = []string{mobileInputCapability}
+		if r.ticket.ClientPolicy != nil {
+			result.Capabilities = append(result.Capabilities, mobileIOSExecutionCapability)
+		}
+	}
+	result.Capabilities = append(result.Capabilities, r.pairedControls...)
+	return r.write(mobileResponse{Version: "2.0", ID: request.ID, Result: result}, r.ticket.ExpiresAt)
+}
+
+type mobileRelayBusiness struct {
+	ping    mobilePing
+	receive func(context.Context, json.RawMessage) error
+	next    func(context.Context) (mobilePluginNext, error)
+	close   func()
+}
+
+func (r *mobileRelay) serve(ctx context.Context, authorize func(context.Context) error, open func(context.Context) (*mobileRelayBusiness, error), confirm func(func() error) error) error {
+	defer r.socket.Close()
+	stop := context.AfterFunc(ctx, func() { r.socket.Close() })
+	defer stop()
+	keepalive, endKeepalive := context.WithCancel(ctx)
+	defer endKeepalive()
+	go r.keepRelayAlive(keepalive)
+	if err := r.socket.SetReadDeadline(r.ticket.ExpiresAt); err != nil {
+		return err
+	}
+	kind, data, err := r.socket.ReadMessage()
+	if err != nil {
+		return err
+	}
+	if kind != websocket.TextMessage {
+		return errors.New("expected a plaintext mobile pairing request")
+	}
+	if err := r.pair(data); err != nil {
+		return err
+	}
+	for {
+		kind, data, err := r.socket.ReadMessage()
+		if err != nil {
+			return err
+		}
+		if kind == websocket.TextMessage {
+			if err := r.pair(data); err != nil {
+				return err
+			}
+			continue
+		}
+		plaintext, err := r.decrypt(data)
+		if err != nil {
+			return err
+		}
+		request, err := parseMobileRequest(plaintext)
+		if err != nil {
+			return err
+		}
+		if request.Method != "rcp.ping" {
+			return errors.New("expected an authenticated mobile ping before business requests")
+		}
+		admissionDeadline := minTime(time.Now().Add(accountCheckTimeout), r.ticket.ExpiresAt)
+		attach, cancel := context.WithDeadline(ctx, admissionDeadline)
+		business, err := func() (*mobileRelayBusiness, error) {
+			if err := authorize(attach); err != nil {
+				return nil, err
+			}
+			business, err := open(attach)
+			if err != nil {
+				return nil, err
+			}
+			if err = authorize(attach); err == nil {
+				err = attach.Err()
+			}
+			if err != nil {
+				business.close()
+				return nil, err
+			}
+			return business, nil
+		}()
+		cancel()
+		if err != nil {
+			return err
+		}
+		defer business.close()
+		reply := mobileResponse{Version: "2.0", ID: request.ID, Result: business.ping}
+		if err := confirm(func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !time.Now().Before(admissionDeadline) {
+				return context.DeadlineExceeded
+			}
+			if err := r.write(reply, admissionDeadline); err != nil {
+				return err
+			}
+			r.attached.Store(true)
+			return nil
+		}); err != nil {
+			return err
+		}
+		return r.pump(ctx, business)
+	}
+}
+
+func minTime(a, b time.Time) time.Time {
+	if a.Before(b) {
+		return a
+	}
+	return b
+}
+
+func (r *mobileRelay) pump(ctx context.Context, business *mobileRelayBusiness) error {
+	if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var requestError error
+	requestsDone := make(chan struct{})
+	go func() {
+		defer close(requestsDone)
+		defer cancel()
+		requestError = r.readBusiness(ctx, business)
+	}()
+	defer func() {
+		cancel()
+		r.socket.Close()
+		<-requestsDone
+	}()
+	for {
+		next, err := business.next(ctx)
+		if err != nil {
+			select {
+			case <-requestsDone:
+				return requestError
+			default:
+				return err
+			}
+		}
+		if next.Ended {
+			return errMobileBackendRead
+		}
+		if err := r.write(next.Frame, time.Time{}); err != nil {
+			return err
+		}
+	}
+}
+
+func (r *mobileRelay) readBusiness(ctx context.Context, business *mobileRelayBusiness) error {
+	for {
+		kind, data, err := r.socket.ReadMessage()
+		if err != nil {
+			return err
+		}
+		if kind == websocket.TextMessage {
+			if err := r.pair(data); err != nil {
+				return err
+			}
+			continue
+		}
+		plain, err := r.decrypt(data)
+		if err != nil {
+			return err
+		}
+		// Only the transport heartbeat is handled here. Business validation belongs to the plugin.
+		var frame struct {
+			Method string `json:"method"`
+		}
+		if err := json.Unmarshal(plain, &frame); err != nil {
+			return err
+		}
+		if err := r.socket.SetReadDeadline(time.Now().Add(mobilePeerIdle)); err != nil {
+			return err
+		}
+		if frame.Method == "rcp.ping" {
+			request, err := parseMobileRequest(plain)
+			if err != nil {
+				return err
+			}
+			ping := business.ping
+			ping.HostTime = time.Now().UnixMilli()
+			if err := r.write(mobileResponse{Version: "2.0", ID: request.ID, Result: ping}, time.Time{}); err != nil {
+				return err
+			}
+		} else if err := business.receive(ctx, plain); err != nil {
+			return err
+		}
+	}
+}
+
+func (r *mobileRelay) keepRelayAlive(ctx context.Context) {
+	tick := time.NewTicker(mobileRelayKeepalive)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			if err := r.socket.WriteControl(websocket.PingMessage, nil, time.Now().Add(mobileWriteWait)); err != nil {
+				r.socket.Close()
+				return
+			}
+		}
+	}
+}
+
+func (r *mobileRelay) decrypt(data []byte) ([]byte, error) {
+	nonceEnd := 4 + r.key.NonceSize()
+	if len(data) < nonceEnd+r.key.Overhead() || int(binary.BigEndian.Uint32(data)) != r.key.NonceSize() {
+		return nil, errors.New("invalid mobile RCP encrypted frame")
+	}
+	return r.key.Open(nil, data[4:nonceEnd], data[nonceEnd:], nil)
+}
+
+func (r *mobileRelay) write(response any, limit time.Time) error {
+	plaintext, err := json.Marshal(response)
+	if err != nil {
+		return err
+	}
+	frame := make([]byte, 4+r.key.NonceSize(), 4+r.key.NonceSize()+len(plaintext)+r.key.Overhead())
+	binary.BigEndian.PutUint32(frame, uint32(r.key.NonceSize()))
+	nonce := frame[4:]
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	frame = r.key.Seal(frame, nonce, plaintext, nil)
+	deadline := time.Now().Add(mobileWriteWait)
+	if !limit.IsZero() && limit.Before(deadline) {
+		deadline = limit
+	}
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
+	if err := r.socket.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	return r.socket.WriteMessage(websocket.BinaryMessage, frame)
+}

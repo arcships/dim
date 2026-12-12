@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
@@ -19,6 +20,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -272,8 +274,8 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 	}
 	paired := accountDevice{ID: "pair", DeviceID: "host", ClientDeviceID: installationID(client.PublicKey().Bytes()), Generation: "first"}
 	baseTicket := accountTicket{AccountID: "fixture", ComputerID: paired.DeviceID, AuthorizedClientID: paired.ID, Generation: paired.Generation, ClientDeviceID: paired.ClientDeviceID, HostKey: host.PublicKey().Bytes(), ClientKey: client.PublicKey().Bytes(), ExpiresAt: time.Now().Add(time.Minute), Relay: "ws://127.0.0.1:12345"}
-	var authorized atomic.Bool
-	authorized.Store(true)
+	var currentGrant atomic.Pointer[accountDevice]
+	currentGrant.Store(&paired)
 	requests := make(chan accountTicket, 2)
 	var attempts atomic.Int32
 	mux := http.NewServeMux()
@@ -282,7 +284,7 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 			t.Error("wrong installation")
 		}
 		hosts := []accountComputer{}
-		if authorized.Load() {
+		if currentGrant.Load() != nil {
 			hosts = append(hosts, accountComputer{ID: paired.DeviceID, Name: "Desk", HostKey: host.PublicKey().Bytes()})
 		}
 		json.NewEncoder(w).Encode(map[string]any{"devices": hosts})
@@ -292,8 +294,8 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 	})
 	mux.HandleFunc("GET /v1/remote/devices/host/authorized-clients", func(w http.ResponseWriter, r *http.Request) {
 		list := []accountDevice{}
-		if authorized.Load() {
-			list = append(list, paired)
+		if grant := currentGrant.Load(); grant != nil {
+			list = append(list, *grant)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"authorizedClients": list})
 	})
@@ -347,6 +349,27 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 	changed := inbound
 	changed.Ticket = &replaced
 	denied(changed)
+	for _, platform := range []string{"android", "ios", "web"} {
+		conflicting := paired
+		conflicting.Platform = platform
+		currentGrant.Store(&conflicting)
+		denied(inbound)
+	}
+	mobile := paired
+	mobile.ClientDeviceID = "mobile-installation"
+	mobile.Platform = "android"
+	currentGrant.Store(&mobile)
+	mobileTicket := *inbound.Ticket
+	mobileTicket.ClientDeviceID = mobile.ClientDeviceID
+	changed.Ticket = &mobileTicket
+	denied(changed)
+	currentGrant.Store(&paired)
+	denied(changed)
+	repaired := paired
+	repaired.Generation = "second"
+	currentGrant.Store(&repaired)
+	denied(inbound)
+	currentGrant.Store(&paired)
 	expired := *inbound.Ticket
 	expired.ExpiresAt = time.Now()
 	changed.Ticket = &expired
@@ -356,7 +379,7 @@ func TestNativeConnectionCredentialsFollowTheDeviceAuthorization(t *testing.T) {
 	if _, err := accountCredential(t.Context(), clientHome, old); err == nil || attempts.Load() != 2 {
 		t.Fatal("a retired authorization requested a new ticket")
 	}
-	authorized.Store(false)
+	currentGrant.Store(nil)
 	denied(inbound)
 	if _, err := accountCredential(t.Context(), clientHome, op); err == nil {
 		t.Fatal("revoked controller could still obtain a credential")
@@ -372,6 +395,9 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	var grants, requests, refreshes atomic.Int32
 	var rejectCached, logoutDuringList, logoutAfterInvite, loggedOut, failHostInfo atomic.Bool
 	var invitations atomic.Int32
+	var clientsMu sync.Mutex
+	var rePairBeforeRevoke, legacyManager atomic.Bool
+	var legacyRevokes atomic.Int32
 	host, err := deviceExchangeKey(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -426,6 +452,8 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 		if logoutDuringList.Load() {
 			loggedOut.Store(true)
 		}
+		clientsMu.Lock()
+		defer clientsMu.Unlock()
 		respond(w, map[string]any{"authorizedClients": clients})
 	})
 	mux.HandleFunc("POST /v1/remote/devices/fixture/pair-intents", func(w http.ResponseWriter, _ *http.Request) {
@@ -436,8 +464,30 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 		respond(w, map[string]any{"pairIntent": accountInvitation{DeviceID: "fixture", PairCode: "test-code", QRPayload: "test-qr", ExpiresAt: time.Now().Add(time.Minute)}})
 	})
 	mux.HandleFunc("DELETE /v1/remote/devices/fixture/authorized-clients/b", func(w http.ResponseWriter, _ *http.Request) {
-		clients = clients[:1]
+		legacyRevokes.Add(1)
 		respond(w, map[string]bool{"ok": true})
+	})
+	mux.HandleFunc("DELETE /v1/remote/devices/fixture/authorization", func(w http.ResponseWriter, r *http.Request) {
+		if legacyManager.Load() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		var req struct{ ClientDeviceID, ExpectedGeneration, OperationID string }
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req.ClientDeviceID != "second" || req.OperationID == "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		clientsMu.Lock()
+		defer clientsMu.Unlock()
+		if rePairBeforeRevoke.Swap(false) {
+			clients[1].Generation = "replacement"
+		}
+		if clients[1].Generation != req.ExpectedGeneration {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		clients = clients[:1]
+		respond(w, map[string]any{"ok": true, "operationId": req.OperationID})
 	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -482,7 +532,7 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	for _, args := range [][]string{{"invite", login.Owner}, {"revoke", login.Owner, "b", "two"}} {
 		loggedOut.Store(false)
 		v, err := hostSession(t.Context(), dir, args, nil, nil, owner)
-		if err == nil || v.Invitation != nil || len(v.Devices) != 0 || invitations.Load() != 1 || len(clients) != 2 {
+		if err == nil || v.Invitation != nil || len(v.Devices) != 0 || invitations.Load() != 1 || legacyRevokes.Load() != 0 {
 			t.Fatal("a device management operation crossed a login change")
 		}
 	}
@@ -509,7 +559,22 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	if _, err = hostSession(t.Context(), dir, []string{"revoke", login.Owner, "b", "old-generation"}, nil, nil, owner); err == nil {
 		t.Fatal("revoked a replacement authorization")
 	}
-	if v := action("revoke", login.Owner, "b", "two"); len(v.Devices) != 1 || v.Devices[0].ID != "a" {
+	legacyManager.Store(true)
+	if _, err = hostSession(t.Context(), dir, []string{"revoke", login.Owner, "b", "two"}, nil, nil, owner); err == nil || legacyRevokes.Load() != 0 {
+		t.Fatal("used an unfenced revoke when the Manager rejected the fenced route")
+	}
+	legacyManager.Store(false)
+	rePairBeforeRevoke.Store(true)
+	if _, err = hostSession(t.Context(), dir, []string{"revoke", login.Owner, "b", "two"}, nil, nil, owner); err == nil || err.Error() != "this device authorization changed" {
+		t.Fatalf("did not detect a re-pair between list and revoke: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, revokedNotice(login.Owner, "fixture", "b", "two"))); !os.IsNotExist(err) {
+		t.Fatalf("reported a stale revoke as confirmed: %v", err)
+	}
+	if current := action("devices", login.Owner).Devices; len(current) != 2 || current[1].ID != "b" || current[1].Generation != "replacement" {
+		t.Fatalf("the replacement grant did not survive: %+v", current)
+	}
+	if v := action("revoke", login.Owner, "b", "replacement"); len(v.Devices) != 1 || v.Devices[0].ID != "a" {
 		t.Fatal("revoke affected the other device")
 	}
 	if !action("enable", login.Owner).Enabled || grants.Load() != 1 {
@@ -558,6 +623,64 @@ func TestHostSettingsOwnConsentAndDeviceGrantsAcrossSwitches(t *testing.T) {
 	issue(true)
 	if grants.Load() != 1 || refreshes.Load() != 2 {
 		t.Fatal("host access did not survive expiry and a manager rejection with one delegation")
+	}
+	clientsMu.Lock()
+	clients = append(clients,
+		accountDevice{ID: "ios", DeviceID: "fixture", ClientDeviceID: "ios-installation", ClientDeviceName: "iOS", Generation: "ios-g1", Platform: "ios"},
+		accountDevice{ID: "android", DeviceID: "fixture", ClientDeviceID: "android-installation", ClientDeviceName: "Android", Generation: "android-g1", Platform: "android"},
+	)
+	clientsMu.Unlock()
+	if _, err := hostSession(t.Context(), dir, []string{"mobile-enable", login.Owner, iosNanoPolicy}, nil, nil, owner); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("enabled a restricted policy without the OAuth owner: %v", err)
+	}
+	login.IOSEligibilityAvailable = true
+	action("mobile-enable", login.Owner, iosNanoPolicy)
+	restricted := ticket
+	restricted.AccountID, restricted.AuthorizedClientID, restricted.ClientDeviceID, restricted.Generation = login.Subject, "ios", "ios-installation", "ios-g1"
+	restricted.ClientPolicy = &accountIOSPolicy{Name: iosNanoPolicy, Issuer: issuer, Subject: login.Subject}
+	route := func(ticket accountTicket) (accountReceiver, error) {
+		return currentHostReceiver(t.Context(), dir, login.Owner, ticket, owner, false)
+	}
+	if receiver, err := route(restricted); err != nil || receiver != accountReceiverMobile {
+		t.Fatalf("Nano did not reach the mobile receiver: %v", err)
+	}
+	store := restricted
+	store.ClientPolicy = &accountIOSPolicy{Name: iosStorePolicy, Issuer: issuer, Subject: login.Subject}
+	if _, err := route(store); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("Nano activation also admitted Store: %v", err)
+	}
+	action("mobile-enable", login.Owner, iosStorePolicy)
+	if receiver, err := route(store); err != nil || receiver != accountReceiverMobile {
+		t.Fatalf("Store did not reach the mobile receiver: %v", err)
+	}
+	android := store
+	android.AuthorizedClientID, android.ClientDeviceID, android.Generation = "android", "android-installation", "android-g1"
+	if _, err := route(android); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("an iOS policy reached Android: %v", err)
+	}
+	wrongIssuer := store
+	wrongIssuer.ClientPolicy = &accountIOSPolicy{Name: iosStorePolicy, Issuer: "https://other.example.test", Subject: login.Subject}
+	if _, err := route(wrongIssuer); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("admitted a policy issued for another account service: %v", err)
+	}
+	action("mobile-enable", login.Owner)
+	if _, err := route(store); !errors.Is(err, errIOSMobilePolicy) {
+		t.Fatalf("enabled Store without explicitly selecting that channel: %v", err)
+	}
+	android.ClientPolicy = nil
+	if receiver, err := route(android); err != nil || receiver != accountReceiverMobile {
+		t.Fatalf("iOS policy selection affected an unrestricted Android: %v", err)
+	}
+	android.ExpiresAt = time.Now().Add(-time.Minute)
+	if _, err := route(android); err == nil {
+		t.Fatal("an expired ticket opened a new mobile receiver")
+	}
+	if receiver, err := currentHostReceiver(t.Context(), dir, login.Owner, android, owner, true); err != nil || receiver != accountReceiverMobile {
+		t.Fatalf("a live mobile connection could not verify its current grant after ticket expiry: %v", err)
+	}
+	android.Generation = "old-generation"
+	if _, err := currentHostReceiver(t.Context(), dir, login.Owner, android, owner, true); err == nil {
+		t.Fatal("a live mobile connection kept authority after its grant changed")
 	}
 	logoutDuringList.Store(true)
 	issue(false)

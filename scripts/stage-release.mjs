@@ -55,7 +55,7 @@ try {
   copyFileSync(path.join(repo, 'LICENSE'), path.join(output, 'LICENSE'));
   cpSync(plugins, output, { recursive: true });
   if (sharing) {
-    for (const name of ['dim-terminal-transport', 'dim-sharing']) {
+    for (const name of ['dim-terminal-transport', 'dim-sharing', 'dim-mobile-remote']) {
       const file = name + suffix;
       const source = path.join(sharing, file);
       checkArchitecture(source, osName, cpu);

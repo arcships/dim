@@ -14,6 +14,8 @@ const options = { cwd, encoding: 'utf8', env: { ...process.env, CGO_ENABLED: '0'
   GOOS: osName === 'windows' ? 'windows' : osName, GOARCH: cpu === 'arm64' ? 'arm64' : 'amd64' } };
 const suffix = osName === 'windows' ? '.exe' : '';
 execFileSync('go', ['build', '-mod=readonly', '-trimpath', '-ldflags=-s -w', '-o', path.join(dir, 'dim-sharing' + suffix), '.'], options);
+execFileSync('go', ['build', '-mod=readonly', '-trimpath', '-ldflags=-s -w', '-tags=mobile_remote',
+  '-o', path.join(dir, 'dim-mobile-remote' + suffix), '.'], options);
 const goroot = execFileSync('go', ['env', 'GOROOT'], options).trim();
 const modules = execFileSync('go', ['list', '-mod=readonly', '-deps', '-f',
   '{{if and .Module (not .Module.Main)}}{{.Module.Path}} {{.Module.Version}} {{.Module.Dir}}{{end}}', '.'], options);
