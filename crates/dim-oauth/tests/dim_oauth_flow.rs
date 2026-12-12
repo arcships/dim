@@ -22,7 +22,7 @@ use dim_app_server::{
     RunningServer, ServerConfig,
     managed_provider::{
         AccountSnapshot, ManagedError, ManagedModel, ManagedProvider, ManagedProviderBinding,
-        ManagedProviders, ManagedProvidersPlugin,
+        ManagedProviders, ManagedProvidersPlugin, StoreExecutionIdentity,
         management::{
             BrowserLoginBegin, LoginBegin, LoginState, ManagedBrowserLoginComplete,
             ManagedLoginAttempt,
@@ -149,6 +149,371 @@ fn auth(home: &Path) -> Value {
 
 async fn login(providers: &ManagedProviders, directory: &str) -> AccountSnapshot {
     login_attempt(providers, directory).await.0
+}
+
+#[tokio::test]
+async fn store_execution_requires_the_current_account_and_exact_leased_model() {
+    let fixture = oauth::start().await;
+    let other = oauth::start().await;
+    let home = home();
+    let Process { root, providers } = process(&home).await;
+    let account = login(&providers, &fixture.base).await;
+    let view = account.account.unwrap();
+    let identity = StoreExecutionIdentity {
+        owner: format!("{}/{}", account.credential_epoch, account.generation),
+        issuer: view.issuer,
+        subject: view.subject,
+    };
+    let target = ModelId {
+        provider_id: PROVIDER.into(),
+        model_id: "fixture-model".into(),
+    };
+    let other_model = ModelId {
+        provider_id: PROVIDER.into(),
+        model_id: "fixture-claude".into(),
+    };
+    let cancel = cancel();
+    let lease = providers
+        .credential(PROVIDER, &target.model_id, &cancel)
+        .await
+        .unwrap();
+    let other_lease = providers
+        .credential(PROVIDER, &other_model.model_id, &cancel)
+        .await
+        .unwrap();
+    let verify =
+        |lease, model| providers.authorize_store_execution(lease, model, &identity, &cancel);
+    let denied = verify(&lease, &other_model).await.unwrap_err();
+    assert_eq!(denied.code, "execution_authorization_denied");
+    assert_eq!(fixture.service.calls("GET Store eligibility"), 0);
+
+    let denied = verify(&other_lease, &other_model).await.unwrap_err();
+    assert_eq!(denied.code, "execution_authorization_denied");
+    verify(&lease, &target).await.unwrap();
+    assert_eq!(fixture.service.calls("GET Store eligibility access-0"), 2);
+
+    let renewed = providers.recover(&lease, &cancel).await.unwrap();
+    assert_eq!(
+        verify(&lease, &target).await.unwrap_err().code,
+        "account_changed"
+    );
+    verify(&renewed, &target).await.unwrap();
+    assert_eq!(fixture.service.calls("GET Store eligibility access-1"), 1);
+
+    fixture.service.store_wait.store(true, Ordering::SeqCst);
+    let (result, next_account) = tokio::join!(verify(&renewed, &target), async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.service.store_started.notified(),
+        )
+        .await
+        .unwrap();
+        providers.logout(PROVIDER, &cancel).await.unwrap();
+        let next = login(&providers, &other.base).await;
+        fixture.service.store_release.notify_one();
+        next
+    });
+    assert_eq!(result.unwrap_err().code, "account_changed");
+    assert_eq!(next_account.account.unwrap().issuer, other.base);
+    let next_lease = providers
+        .credential(PROVIDER, &target.model_id, &cancel)
+        .await
+        .unwrap();
+    assert_eq!(
+        verify(&next_lease, &target).await.unwrap_err().code,
+        "account_changed"
+    );
+    assert_eq!(other.service.calls("GET Store eligibility"), 0);
+    root.shutdown().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+struct HeldStoreFlowModel {
+    requests: tokio::sync::mpsc::UnboundedSender<Arc<ModelRequest>>,
+    hold: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+impl ModelDriver for HeldStoreFlowModel {
+    fn invoke(
+        &self,
+        request: Arc<ModelRequest>,
+        _connection: ModelConnection,
+        cancel: CancellationToken,
+    ) -> HostFuture<'_, ModelStream> {
+        Box::pin(async move {
+            self.requests.send(request.clone()).unwrap();
+            if self.hold.swap(false, Ordering::SeqCst) {
+                self.release.notified().await;
+            }
+            EchoModel
+                .invoke(request, ModelConnection::Local, cancel)
+                .await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn store_and_native_clients_share_a_branch_with_guarded_receipt_recovery() {
+    let fixture = oauth::start().await;
+    let home = home();
+    let (outgoing, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let model = Arc::new(HeldStoreFlowModel {
+        requests: outgoing,
+        hold: true.into(),
+        release: tokio::sync::Notify::new(),
+    });
+    let capture = Arc::new(OnceLock::new());
+    let owner = capture.clone();
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_with_process_model(&mut builder);
+    defaults::mock_hosts_with_model(&mut builder, HistoryRenderer::default(), model.clone());
+    builder.plugin(move |_| Ok(Box::new(Capture(owner.clone())) as Box<dyn DynPlugin>));
+    let server = serve(
+        builder,
+        ServerConfig {
+            product_home: Some(home.clone()),
+            database_path: Some(home.join("native.sqlite")),
+            unix_path: Some(home.join("store-flow.sock")),
+            managed_provider: Some(dim_oauth::row(ClientIds {
+                global: "global-client".into(),
+                cn: "cn-client".into(),
+            })),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let account = login(capture.get().unwrap(), &fixture.base).await;
+    let mut native = client_for(&server).await;
+    let mut mobile = client_for(&server).await;
+    assert!(
+        mobile
+            .features()
+            .iter()
+            .any(|feature| feature == "session.submit.store")
+    );
+    native
+        .rpc("provider.refresh", json!({"providerId": PROVIDER}))
+        .await
+        .unwrap();
+    let created = native
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home, "tools": [], "interactive": true,
+                "model": {"provider": PROVIDER, "modelId": "fixture-model"},
+            }),
+        )
+        .await
+        .unwrap();
+    let id = created["sessionId"].as_str().unwrap();
+    let target =
+        |submission: &str| json!({"sessionId": id, "branchId":"main", "submissionId": submission});
+    let submit = |submission: &str, text: &str| {
+        let mut params = target(submission);
+        params["text"] = json!(text);
+        params["identity"] = json!({
+            "owner": format!("{}/{}", account.credential_epoch, account.generation),
+            "issuer": fixture.base,
+            "subject": "fixture-subject",
+        });
+        params
+    };
+    let select = |name: &str| json!({"sessionId": id,"branchId":"main","providerId":PROVIDER,"modelId":name});
+    let branch = json!({"sessionId": id,"branchId":"main"});
+    let forward_history = |after: u64, through: Option<u64>| {
+        let mut params = json!({"sessionId": id, "branchId": "main", "after": after, "limit": 128});
+        if let Some(through) = through {
+            params["through"] = json!(through);
+        }
+        params
+    };
+    native
+        .rpc("session.model.update", select("fixture-model"))
+        .await
+        .unwrap();
+    native
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"native holds the queue"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(HANG, requests.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .model_id,
+        "fixture-model"
+    );
+    let rejected_id = uuid::Uuid::new_v4().to_string();
+    let rejected = mobile
+        .rpc(
+            "session.submit.store",
+            submit(&rejected_id, "guarded input after switch"),
+        )
+        .await
+        .unwrap();
+    let pending = mobile
+        .rpc("session.input_lookup", target(&rejected_id))
+        .await
+        .unwrap();
+    assert_eq!(pending["event"]["id"], rejected["event"]["id"]);
+    assert!(pending.get("executionAuthorized").is_none());
+    let visible = mobile
+        .rpc("session.history.mobile", forward_history(0, None))
+        .await
+        .unwrap();
+    assert_eq!(visible["done"], true);
+    assert!(
+        !visible["items"]
+            .to_string()
+            .contains("guarded input after switch")
+    );
+    native
+        .rpc("session.model.update", select("fixture-claude"))
+        .await
+        .unwrap();
+    model.release.notify_one();
+    tokio::time::timeout(HANG, async {
+        loop {
+            let receipt = mobile
+                .rpc("session.input_lookup", target(&rejected_id))
+                .await
+                .unwrap();
+            assert_eq!(receipt["event"]["id"], rejected["event"]["id"]);
+            if let Some(reason) = receipt.get("executionRejection") {
+                assert_eq!(reason, "execution_authorization_denied");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(requests.try_recv().is_err());
+
+    native
+        .rpc("session.model.update", select("fixture-model"))
+        .await
+        .unwrap();
+    let accepted_id = uuid::Uuid::new_v4().to_string();
+    let next = submit(&accepted_id, "guarded input on the original branch");
+    let original = mobile
+        .rpc("session.submit.store", next.clone())
+        .await
+        .unwrap();
+    drop(mobile);
+    let actual = tokio::time::timeout(HANG, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual.model_id, "fixture-model");
+    assert!(
+        actual
+            .metadata
+            .as_ref()
+            .unwrap()
+            .execution_authorization
+            .is_some()
+    );
+    let context = serde_json::to_string(&actual.messages).unwrap();
+    assert!(context.contains("native holds the queue"));
+    assert!(context.contains("guarded input on the original branch"));
+    assert!(!context.contains("guarded input after switch"));
+    native.rpc("session.idle", branch.clone()).await.unwrap();
+    let mut reconnected = client_for(&server).await;
+    let recovered = reconnected
+        .rpc("session.input_lookup", target(&accepted_id))
+        .await
+        .unwrap();
+    assert_eq!(recovered["event"]["id"], original["event"]["id"]);
+    assert_eq!(recovered["executionAuthorized"], true);
+    assert!(recovered["event"]["data"].get("execution").is_none());
+    let repeated = reconnected.rpc("session.submit.store", next).await.unwrap();
+    assert_eq!(repeated["event"]["id"], original["event"]["id"]);
+    native.rpc("session.idle", branch.clone()).await.unwrap();
+    assert!(requests.try_recv().is_err());
+
+    fixture.service.store_deny_on_call.store(
+        fixture.service.calls("GET Store eligibility") + 2,
+        Ordering::SeqCst,
+    );
+    let late_id = uuid::Uuid::new_v4().to_string();
+    let late = reconnected
+        .rpc(
+            "session.submit.store",
+            submit(&late_id, "guarded input denied at execution"),
+        )
+        .await
+        .unwrap();
+    let receipt = tokio::time::timeout(HANG, async {
+        loop {
+            let receipt = reconnected
+                .rpc("session.input_lookup", target(&late_id))
+                .await
+                .unwrap();
+            if receipt.get("executionRejection").is_some() {
+                break receipt;
+            }
+            assert!(receipt.get("executionAuthorized").is_none());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt["event"]["id"], late["event"]["id"]);
+    assert!(requests.try_recv().is_err());
+
+    native
+        .rpc(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"ordinary reply after denied input"}),
+        )
+        .await
+        .unwrap();
+    let actual = tokio::time::timeout(HANG, requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let context = serde_json::to_string(&actual.messages).unwrap();
+    assert!(context.contains("guarded input on the original branch"));
+    assert!(context.contains("ordinary reply after denied input"));
+    assert!(!context.contains("guarded input denied at execution"));
+    native.rpc("session.idle", branch).await.unwrap();
+    let mut after = 0;
+    let mut through = None;
+    let mut accepted_count = 0;
+    loop {
+        let visible = reconnected
+            .rpc("session.history.mobile", forward_history(after, through))
+            .await
+            .unwrap();
+        for item in visible["items"].as_array().unwrap() {
+            let text = item.to_string();
+            assert!(!text.contains("guarded input after switch"));
+            assert!(!text.contains("guarded input denied at execution"));
+            if item["kind"] == "user"
+                && item["text"] == json!(["guarded input on the original branch"])
+            {
+                assert_eq!(item["id"], original["event"]["id"]);
+                accepted_count += 1;
+            }
+        }
+        if visible["done"] == true {
+            break;
+        }
+        let next = visible["nextAfter"].as_u64().unwrap();
+        assert!(next > after);
+        after = next;
+        through = Some(visible["through"].as_u64().unwrap());
+    }
+    assert_eq!(accepted_count, 1);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 async fn login_attempt(

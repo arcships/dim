@@ -3,6 +3,7 @@ pub mod management;
 use crate::managed_oauth::{self, google};
 use crate::model_catalog::{MAX_MODEL_TOKENS, ModelEntry, ModelStatus};
 use dim_agent_capabilities::host::ModelProtocol;
+use dim_agent_types::ModelId;
 use management::{
     ApplyReset, BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
     ManagedBrowserLoginComplete, ManagedLoginAttempt, Referral, ResetApplied, ResetBatches, Usage,
@@ -58,6 +59,14 @@ pub struct AccountView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     pub granted_scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StoreExecutionIdentity {
+    pub owner: String,
+    pub issuer: String,
+    pub subject: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -119,6 +128,7 @@ pub enum ManagedError {
     TokenMissing,
     RefreshRejected,
     PlanNotGranted,
+    StoreExecutionDenied,
     ResetDenied,
     Transient,
     ConfigError,
@@ -156,6 +166,7 @@ pub struct CredentialLease {
     pub bearer: String,
     handle: LeaseKind,
     binding: u64,
+    target: Option<ModelId>,
 }
 enum LeaseKind {
     Managed(LeaseHandle),
@@ -183,6 +194,7 @@ impl CredentialLease {
             bearer,
             handle: LeaseKind::Managed(LeaseHandle { id, owner }),
             binding: 0,
+            target: None,
         }
     }
     pub fn id(&self) -> &str {
@@ -247,6 +259,15 @@ pub trait ManagedProvider: Send + Sync + 'static {
     ) -> ManagedFuture<WebSearchResponse>;
     fn catalog(&self, provider: &str, cancel: CancellationToken) -> ManagedFuture<ManagedCatalog>;
     fn credential(&self, provider: &str, model: &str) -> ManagedFuture<CredentialLease>;
+    fn authorize_store_execution<'a>(
+        &'a self,
+        _lease: &'a CredentialLease,
+        _model: &'a str,
+        _identity: &'a StoreExecutionIdentity,
+        _cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<(), ManagedError>> {
+        Box::pin(async { Err(ManagedError::StoreExecutionDenied) })
+    }
     fn recover_rejected(&self, lease: &CredentialLease) -> ManagedFuture<CredentialLease>;
     fn finish_rejected(&self, lease: &CredentialLease) -> ManagedFuture<()>;
     fn quiesce(&self) -> BoxFuture<'static, ()>;
@@ -288,6 +309,10 @@ impl From<ManagedError> for ManagedProviderError {
             ManagedError::PlanNotGranted => (
                 "chatgpt_plan_not_granted",
                 "ChatGPT plan access was not granted. Allow plan usage in ChatGPT and sign in again.",
+            ),
+            ManagedError::StoreExecutionDenied => (
+                "execution_authorization_denied",
+                "The selected model is unavailable for this Store input",
             ),
             ManagedError::IdentityRejected => (
                 "account_identity_rejected",
@@ -662,8 +687,32 @@ impl ManagedProviders {
         };
         let mut lease = checked_lease(lease)?;
         lease.binding = binding;
+        lease.target = Some(ModelId {
+            provider_id: id.into(),
+            model_id: model.into(),
+        });
         Ok(lease)
     }
+
+    pub async fn authorize_store_execution(
+        &self,
+        lease: &CredentialLease,
+        actual: &ModelId,
+        identity: &StoreExecutionIdentity,
+        cancel: &CancellationToken,
+    ) -> Result<(), ManagedProviderError> {
+        if actual.provider_id != "dimcode-api-oauth" || lease.target.as_ref() != Some(actual) {
+            return Err(ManagedError::StoreExecutionDenied.into());
+        }
+        let bound = self.issuer(lease, cancel)?;
+        bound
+            .provider
+            .authorize_store_execution(lease, &actual.model_id, identity, cancel.clone())
+            .await?;
+        self.issuer(lease, cancel)?;
+        Ok(())
+    }
+
     pub async fn recover(
         &self,
         lease: &CredentialLease,
@@ -687,6 +736,7 @@ impl ManagedProviders {
         };
         let mut next = checked_lease(next)?;
         next.binding = binding;
+        next.target = lease.target.clone();
         if next.account != lease.account {
             return Err(ManagedProviderError {
                 code: "account_changed",
@@ -718,6 +768,7 @@ impl ManagedProviders {
                 lease,
             },
             binding: 0,
+            target: None,
         })
     }
     pub async fn finish_rejected(

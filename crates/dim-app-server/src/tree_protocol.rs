@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 use crate::mcp_identity::{self, ToolIdentities};
 use dim_agent_types::{
-    ApprovalCallView, ApprovalToolMeta, McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView,
-    ToolDefinition, ToolUseStartView, ToolUseView,
+    ApprovalCallView, ApprovalToolMeta, InputBlock, InputHandover, InputMode, InputReference,
+    McpToolIdentity, ToolCall, ToolCallBatchView, ToolCallView, ToolDefinition, ToolUseStartView,
+    ToolUseView, UserInput,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -314,27 +315,40 @@ impl Serialize for ProductEvent {
                 },
                 serializer,
             ),
-            EventKind::InputMessage(_) => {
-                let keep_web_search = self.version >= 3 && self.web_search;
-                let keep_thread_ref = self.version >= 3 && self.thread_ref;
-                if keep_web_search && keep_thread_ref {
-                    return self.event.serialize(serializer);
-                }
-                let mut value =
-                    serde_json::to_value(&self.event).map_err(serde::ser::Error::custom)?;
-                if let Some(data) = value
-                    .get_mut("data")
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    if !keep_web_search {
-                        data.remove("web_search");
-                    }
-                    if !keep_thread_ref {
-                        data.remove("references");
-                    }
-                }
-                value.serialize(serializer)
-            }
+            EventKind::InputMessage(data) => projected(
+                &self.event,
+                &InputMessageView {
+                    submission_id: data.submission_id.as_deref(),
+                    user: data.user.as_ref(),
+                    blocks: &data.blocks,
+                    mode: data.mode,
+                    web_search: data
+                        .web_search
+                        .filter(|_| self.version >= 3 && self.web_search),
+                    handover: data.handover.as_ref(),
+                    references: if self.version >= 3 && self.thread_ref {
+                        &data.references
+                    } else {
+                        &[]
+                    },
+                },
+                serializer,
+            ),
+            EventKind::InputApplied(data) => projected(
+                &self.event,
+                &InputAppliedView {
+                    input_id: &data.input_id,
+                    mode: data.mode,
+                },
+                serializer,
+            ),
+            EventKind::InputDeleted(data) => projected(
+                &self.event,
+                &InputDeletedView {
+                    input_id: &data.input_id,
+                },
+                serializer,
+            ),
             EventKind::InputWithdraw(_) if !(self.version >= 3 && self.thread_ref) => {
                 let mut value =
                     serde_json::to_value(&self.event).map_err(serde::ser::Error::custom)?;
@@ -358,6 +372,36 @@ impl Serialize for ProductEvent {
             },
         }
     }
+}
+
+#[derive(Serialize)]
+struct InputMessageView<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    submission_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<&'a UserInput>,
+    #[serde(skip_serializing_if = "<[InputBlock]>::is_empty")]
+    blocks: &'a [InputBlock],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<InputMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_search: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handover: Option<&'a InputHandover>,
+    #[serde(skip_serializing_if = "<[InputReference]>::is_empty")]
+    references: &'a [InputReference],
+}
+
+#[derive(Serialize)]
+struct InputAppliedView<'a> {
+    input_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<InputMode>,
+}
+
+#[derive(Serialize)]
+struct InputDeletedView<'a> {
+    input_id: &'a str,
 }
 
 #[derive(Serialize)]

@@ -14,8 +14,8 @@ use dim_agent_runtime::{Names, register_part};
 use dim_app_server::{
     managed_provider::{
         AccountSnapshot, CredentialLease, LeaseOwner, ManagedCatalog, ManagedError, ManagedFuture,
-        ManagedProvider, ManagedProviderRow, ProviderDescriptor, SubscriptionExpiration,
-        WebSearchHit, WebSearchRequest, WebSearchResponse,
+        ManagedProvider, ManagedProviderRow, ProviderDescriptor, StoreExecutionIdentity,
+        SubscriptionExpiration, WebSearchHit, WebSearchRequest, WebSearchResponse,
         management::{
             ApplyReset, BrowserLogin, BrowserLoginBegin, DeviceLogin, LoginBegin, LoginState,
             ManagedBrowserLoginComplete, ManagedLoginAttempt, Referral, ResetApplied, ResetBatches,
@@ -1363,6 +1363,24 @@ impl ManagedProvider for DimOAuth {
     fn credential(&self, provider: &str, model: &str) -> ManagedFuture<CredentialLease> {
         let (provider, model) = (provider.to_owned(), model.to_owned());
         self.owned(|inner| inner.credential(provider, model))
+    }
+    fn authorize_store_execution<'a>(
+        &'a self,
+        lease: &'a CredentialLease,
+        model: &'a str,
+        identity: &'a StoreExecutionIdentity,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => Err(ManagedError::Cancelled),
+                _ = self.0.stop.cancelled() => Err(ManagedError::ServiceReloading),
+                result = remote_host::ios::authorize_store_execution(
+                    &self.0.store, &self.0.client, lease, model, identity
+                ) => result,
+            }
+        })
     }
     fn recover_rejected(&self, lease: &CredentialLease) -> ManagedFuture<CredentialLease> {
         let id = lease.id().to_owned();

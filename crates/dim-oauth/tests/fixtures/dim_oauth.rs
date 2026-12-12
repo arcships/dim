@@ -6,7 +6,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -46,6 +46,10 @@ pub struct Service {
     pub title_response: Mutex<Option<(StatusCode, Value)>>,
     pub title_wait: AtomicBool,
     pub title_release: tokio::sync::Notify,
+    pub store_wait: AtomicBool,
+    pub store_deny_on_call: AtomicUsize,
+    pub store_started: tokio::sync::Notify,
+    pub store_release: tokio::sync::Notify,
 }
 impl Service {
     pub fn calls(&self, prefix: &str) -> usize {
@@ -133,7 +137,30 @@ pub async fn start() -> Fixture {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let service = Arc::new(Service::default());
     let device_base = base.clone();
+    let store_issuer = base.clone();
     let app = Router::new()
+        .route(
+            "/api/me/apple-iap/eligibility",
+            get(move |State(s): State<Svc>, uri: Uri, headers: HeaderMap| {
+                let issuer = store_issuer.clone();
+                async move {
+                    let bearer = bearer(&headers);
+                    assert_eq!(uri.query(), Some("client_policy=ios_store_v1"));
+                    assert!(!bearer.is_empty());
+                    s.record(format!("GET Store eligibility {bearer}"));
+                    if s.store_wait.swap(false, Ordering::SeqCst) {
+                        s.store_started.notify_one();
+                        s.store_release.notified().await;
+                    }
+                    let allowed = s.calls("GET Store eligibility") != s.store_deny_on_call.load(Ordering::SeqCst);
+                    Json(json!({"success": true, "data": {
+                        "eligible": allowed, "reason": null, "issuer": issuer,
+                        "subject": "fixture-subject", "client_policy": "ios_store_v1",
+                        "allowed_models": if allowed { vec!["fixture-model"] } else { vec![] }
+                    }}))
+                }
+            }),
+        )
         .route(
             "/oauth/device_authorization",
             post(move |State(s): State<Svc>, body: String| {
