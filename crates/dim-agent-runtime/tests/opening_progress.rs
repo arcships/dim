@@ -100,22 +100,31 @@ async fn an_opening_without_external_progress_still_times_out() {
     root.shutdown().await.unwrap();
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn reports_around_the_deadline_renew_without_a_race() {
     let root = Ctx::root().unwrap();
-    let mut progress = StartupProgress::new(&root, Duration::from_millis(500)).unwrap();
+    let timeout = Duration::from_millis(200);
+    let mut progress = StartupProgress::new(&root, timeout).unwrap();
     let external = progress.external();
-    let work = async move {
-        for _ in 0..4 {
-            tokio::time::sleep(Duration::from_millis(499)).await;
-            external.report();
-        }
-        tokio::time::sleep(Duration::from_millis(499)).await;
+    let reported_at_deadline = std::sync::atomic::AtomicBool::new(false);
+    let work = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
     };
-    let done = progress.wait(work, Vec::new).await;
+    let done = progress
+        .wait(work, || {
+            if !reported_at_deadline.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                external.report();
+            }
+            Vec::new()
+        })
+        .await;
+    assert!(
+        reported_at_deadline.load(std::sync::atomic::Ordering::SeqCst),
+        "the watchdog must reach the first deadline wake"
+    );
     assert!(
         done.is_some(),
-        "a report right before the deadline must not be misjudged as a timeout"
+        "a report arriving at the deadline wake must renew the interval without a race"
     );
     root.shutdown().await.unwrap();
 }
