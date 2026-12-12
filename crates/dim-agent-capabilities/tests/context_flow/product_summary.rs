@@ -1541,6 +1541,8 @@ async fn startup_summaries_keep_selection_and_strategy_reasoning_without_narrowi
                 auto_compact_window_explicit: false,
             }),
             agent_id: None,
+            execution_authorization: None,
+            execution_input_id: None,
             extensions: serde_json::from_value(
                 serde_json::json!({"providerRoute":"captured-route", "requestId":"turn-model-call"}),
             )

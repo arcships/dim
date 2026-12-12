@@ -24,7 +24,7 @@ pub use catalog::THREAD_TARGET_DEFAULT_SQL;
 pub use timeline::PostgresTimelineStore;
 pub(crate) use timeline::{append_batch, fork_timeline, insert_root, save_snapshot};
 
-const FORMAT: i32 = 5;
+pub(super) const FORMAT: i32 = 6;
 
 const ADD_BRANCH_TITLE: &str = "ALTER TABLE timeline_branches ADD COLUMN title BYTEA;
      ALTER TABLE timeline_branches ADD CONSTRAINT timeline_branches_title
@@ -65,9 +65,9 @@ async fn target_format(tx: &Transaction<'_>) -> Result<Option<(i32, String)>> {
             .await
             .map_err(db_error)?;
         let version = row.try_get(0).map_err(db_error)?;
-        if !matches!(version, 1..=FORMAT) {
+        if !(1..=FORMAT).contains(&version) {
             return Err(AgentError::Storage(format!(
-                "unsupported PostgreSQL Session store format v{version}; supported formats are 1, 2, 3 and 4 (upgraded on open) and {FORMAT}"
+                "unsupported PostgreSQL Session store format v{version}; supported formats are 1 through {FORMAT}; older formats are upgraded on open"
             )));
         }
         return Ok(Some((version, row.try_get(1).map_err(db_error)?)));
@@ -290,7 +290,7 @@ impl PostgresStorage {
                 tx.batch_execute(ADD_BRANCH_TITLE).await.map_err(db_error)?;
                 backfill_branch_titles(tx).await?;
             }
-            if matches!(version, Some(1..=4)) {
+            if version.is_some_and(|version| version < FORMAT) {
                 tx.execute(
                     "UPDATE dim_store_format SET version=$1 WHERE singleton",
                     &[&FORMAT],

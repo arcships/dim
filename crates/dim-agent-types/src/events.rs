@@ -180,6 +180,12 @@ pub struct InputMessageData {
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::optional_non_null"
     )]
+    pub execution: Option<InputExecution>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
     pub web_search: NonNullBool,
     #[serde(
         default,
@@ -311,6 +317,15 @@ impl InputMessageData {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(execution) = &self.execution
+            && (self.effective_mode() != InputMode::Queue
+                || self.user.is_none()
+                || self.submission_id.is_none()
+                || self.handover.is_some()
+                || execution.authorization_id.is_empty())
+        {
+            return Err("execution authorization requires an identified queued input");
+        }
         if self
             .user
             .as_ref()
@@ -374,6 +389,19 @@ impl InputWithdrawData {
 #[serde(deny_unknown_fields)]
 pub struct InputDeletedData {
     pub input_id: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub reason: Option<InputDeletionReason>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDeletionReason {
+    ExecutionAuthorizationUnavailable,
+    ExecutionAuthorizationDenied,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -386,6 +414,19 @@ pub struct InputAppliedData {
         deserialize_with = "crate::optional_non_null"
     )]
     pub mode: Option<InputMode>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::optional_non_null"
+    )]
+    pub execution: Option<InputExecution>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputExecution {
+    pub configuration: PromptReference,
+    pub authorization_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

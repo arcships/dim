@@ -66,6 +66,7 @@ pub(crate) struct Output {
     timeline: Arc<Timeline>,
     progress: Arc<StateCell<ModelProgress>>,
     scope: ModelCallData,
+    unconsumed_input: Option<String>,
     text: String,
     active_part: Option<ActivePart>,
     text_since: Option<Instant>,
@@ -88,10 +89,16 @@ impl Output {
             request_id: Some(scope.request_id.clone()),
             ..ModelProgress::default()
         });
+        let unconsumed_input = scope
+            .request
+            .metadata
+            .as_ref()
+            .and_then(|m| m.execution_input_id.clone());
         Self {
             timeline,
             progress,
             scope,
+            unconsumed_input,
             text: String::new(),
             active_part: None,
             text_since: None,
@@ -526,6 +533,22 @@ impl Output {
 }
 
 impl crate::model_provider::RetryObserver for Output {
+    fn authorized(&mut self) -> HostFuture<'_, ()> {
+        Box::pin(async move {
+            if let Some(input_id) = self.unconsumed_input.take() {
+                let event = self
+                    .timeline
+                    .append(EventKind::InputConsumed(InputConsumedData { input_id }).into())
+                    .map_err(|error| HostError::failed(error.to_string()))?;
+                self.timeline
+                    .published(event.sequence)
+                    .await
+                    .map_err(|error| HostError::failed(error.to_string()))?;
+            }
+            Ok(())
+        })
+    }
+
     fn waiting(&mut self, retry: Option<crate::model_provider::RetryWaiting<'_>>) {
         self.show(|progress| {
             progress.retry = retry.map(|retry| RetryProgress {

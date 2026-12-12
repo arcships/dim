@@ -2065,6 +2065,8 @@ impl CollaborationSession {
                 turn_id: None,
                 startup: metadata.startup,
                 agent_id: None,
+                execution_authorization: None,
+                execution_input_id: None,
                 extensions: metadata.extensions,
             }),
         })

@@ -1741,6 +1741,7 @@ impl Env {
             branch,
             EventKind::InputDeleted(dim_agent_types::InputDeletedData {
                 input_id: input.to_owned(),
+                reason: None,
             }),
         );
     }
@@ -1794,6 +1795,7 @@ pub fn input_message(blocks: Vec<InputBlock>, mode: InputMode) -> InputMessageDa
     InputMessageData {
         handover: None,
         submission_id: Some(format!("test:{}", uuid::Uuid::new_v4())),
+        execution: None,
         user: None,
         blocks,
         mode: Some(mode),

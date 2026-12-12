@@ -1060,6 +1060,10 @@ pub struct RequestMetadata {
     pub turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup: Option<ModelStartup>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_authorization: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_input_id: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

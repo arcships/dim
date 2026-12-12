@@ -1012,6 +1012,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
                 EventKind::InputApplied(InputAppliedData {
                     input_id: id.clone(),
                     mode: Some(InputMode::Queue),
+                    execution: None,
                 })
                 .into(),
                 EventKind::InputConsumed(InputConsumedData {
@@ -1028,6 +1029,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
                 EventKind::InputApplied(InputAppliedData {
                     input_id: wake_id.clone(),
                     mode: Some(InputMode::Steer),
+                    execution: None,
                 })
                 .into(),
                 EventKind::InputConsumed(InputConsumedData { input_id: wake_id }).into(),
@@ -1069,6 +1071,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
             .append(
                 EventKind::InputDeleted(InputDeletedData {
                     input_id: pending.id.clone(),
+                    reason: None,
                 })
                 .into(),
             )
@@ -1080,6 +1083,7 @@ async fn fork_checks_rest_points_without_scanning_completed_history() {
                 EventKind::InputApplied(InputAppliedData {
                     input_id: "pending-wake".into(),
                     mode: Some(InputMode::Steer),
+                    execution: None,
                 })
                 .into(),
                 EventKind::InputConsumed(InputConsumedData {

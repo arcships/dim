@@ -1143,6 +1143,7 @@ async fn a_withdrawn_input_in_the_same_batch_gives_one_continuation() {
             turn_end_with("t1", "completed").into(),
             EventKind::InputDeleted(InputDeletedData {
                 input_id: queued.id.clone(),
+                reason: None,
             })
             .into(),
         ])
@@ -1389,6 +1390,7 @@ async fn deleting_committed_goal_triggers_keeps_the_latest_state_without_queries
             "main",
             EventKind::InputDeleted(InputDeletedData {
                 input_id: input.clone(),
+                reason: None,
             }),
         );
         env.dispatched("main", deleted.sequence).await;

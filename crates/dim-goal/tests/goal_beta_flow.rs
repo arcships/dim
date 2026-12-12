@@ -1115,6 +1115,7 @@ async fn beta_8_an_open_task_does_not_block_the_deferred_evaluation() {
         "main",
         EventKind::InputDeleted(dim_agent_types::InputDeletedData {
             input_id: queued.id.clone(),
+            reason: None,
         }),
     );
     env.dispatched("main", deleted.sequence).await;

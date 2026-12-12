@@ -386,6 +386,7 @@ fn resolve_database_path(path: PathBuf) -> Result<PathBuf> {
 
 fn verify_installed_database(
     path: &Path,
+    version: u32,
     fault: Option<fn(&str) -> Result<()>>,
     progress: &MigrationProgress,
 ) -> Result<()> {
@@ -403,8 +404,8 @@ fn verify_installed_database(
     {
         let _lease = progress.lease(bytes);
         check.execute_batch("BEGIN").map_err(error)?;
-        schema_ok = known_format(&schema(&check)?, Some(i64::from(FORMAT))) == Some(FORMAT)
-            && markers(&check)? == [i64::from(FORMAT)];
+        schema_ok = known_format(&schema(&check)?, Some(i64::from(version))) == Some(version)
+            && markers(&check)? == [i64::from(version)];
         migration_fault_point(fault, "before_quick_check")?;
         quick = check
             .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
@@ -414,7 +415,7 @@ fn verify_installed_database(
     check.close().map_err(|(_, failure)| error(failure))?;
     if !schema_ok || quick != "ok" {
         return Err(error(format!(
-            "installed v{FORMAT} database at {} failed verification ({quick})",
+            "installed v{version} database at {} failed verification ({quick})",
             path.display()
         )));
     }
@@ -458,6 +459,9 @@ fn finish_cutover_with_replace_mode(
     progress: &MigrationProgress,
     two_step_replace: bool,
 ) -> Result<MigratedStore> {
+    if !(FORMAT_BEFORE_CONTENT_COMPRESSION..=FORMAT).contains(&cutover.to) {
+        return Err(error(format!("unsupported cutover target v{}", cutover.to)));
+    }
     let staging_v61 = sibling_with_suffix(path, ".migrate-v61");
     let staging_v62 = sibling_with_suffix(path, ".migrate-staging");
     let old_path = sibling_with_suffix(path, ".migrate-old");
@@ -505,7 +509,7 @@ fn finish_cutover_with_replace_mode(
     migration_fault_point(fault, "after_rename")?;
 
     remove_sidecars(path, progress)?;
-    verify_installed_database(path, fault, progress)?;
+    verify_installed_database(path, cutover.to, fault, progress)?;
     remove_sqlite_files(&staging_v61);
     let _ = std::fs::remove_file(&old_path);
     let _ = std::fs::remove_file(startup_note_path(path));
@@ -1046,11 +1050,17 @@ fn migrate_store_run(
 ) -> Result<MigratedStore> {
     progress.cancel().checkpoint()?;
 
-    if let Some(pending) = read_pending_cutover(path)? {
+    let resumed = if let Some(pending) = read_pending_cutover(path)? {
         *active_cutover = Some(pending.clone());
         progress.set_cutover_pending(true);
-        return finish_cutover(path, &pending, fault, progress);
-    }
+        let resumed = finish_cutover(path, &pending, fault, progress)?;
+        if resumed.to == FORMAT {
+            return Ok(resumed);
+        }
+        Some(resumed)
+    } else {
+        None
+    };
     if !path.is_file() {
         return Err(error(format!("No dimcode database at {}", path.display())));
     }
@@ -1122,11 +1132,13 @@ fn migrate_store_run(
         }
         upgraded.close().map_err(|(_, failure)| error(failure))?;
         return Ok(MigratedStore {
-            from,
+            from: resumed.as_ref().map_or(from, |prior| prior.from),
             to: FORMAT,
-            before_bytes,
+            before_bytes: resumed
+                .as_ref()
+                .map_or(before_bytes, |prior| prior.before_bytes),
             after_bytes: store_bytes(path),
-            backup: None,
+            backup: resumed.and_then(|prior| prior.backup),
         });
     }
 

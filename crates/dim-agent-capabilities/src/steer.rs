@@ -89,6 +89,13 @@ impl SteerMark {
                     },
                 },
                 QueryFilter::Not {
+                    condition: Box::new(QueryFilter::Present {
+                        value: QueryOperand::Field {
+                            path: "data.execution".into(),
+                        },
+                    }),
+                },
+                QueryFilter::Not {
                     condition: Box::new(QueryFilter::Compare {
                         left: QueryOperand::Field {
                             path: "data.mode".into(),
@@ -111,7 +118,10 @@ impl SteerMark {
     pub fn apply(&mut self, event: &AgentEvent) {
         match &event.kind {
             EventKind::ModelStart(data) => self.0 = Some((data.request_id.clone(), false)),
-            EventKind::InputApplied(data) if data.mode.unwrap_or_default() != InputMode::Append => {
+            EventKind::InputApplied(data)
+                if data.execution.is_none()
+                    && data.mode.unwrap_or_default() != InputMode::Append =>
+            {
                 if let Some((_, steered)) = self.0.as_mut() {
                     *steered = true;
                 }

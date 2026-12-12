@@ -4,7 +4,10 @@ use crate::postgres_request_fixture as request_fixture;
 use crate::storage::{
     PostgresTimelineStore,
     backup::lock_database,
-    postgres::import::{import_locked, import_postgres},
+    postgres::{
+        FORMAT as POSTGRES_FORMAT,
+        import::{import_locked, import_postgres},
+    },
 };
 use dim_agent_capabilities::timeline_tree::SessionTreeExt;
 use dim_agent_runtime::{
@@ -360,7 +363,7 @@ async fn sqlite_import_rolls_back_retries_and_keeps_history_and_shared_files() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        5
+        POSTGRES_FORMAT
     );
     let titled = store_records(round_trip.as_ref(), &main, 1..=132)
         .await
@@ -884,7 +887,7 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
             .await
             .unwrap()
             .get::<_, i32>(0),
-        5
+        POSTGRES_FORMAT
     );
     let timeline = PostgresTimelineStore::new(upgraded.clone());
     let history = store_records(timeline.as_ref(), &main, 1..=old_history.len() as u64)
@@ -1107,7 +1110,7 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
         assert_eq!(directory_title(&lines, line).as_deref(), Some(title));
     }
     let client = upgraded.client().await.unwrap();
-    assert_eq!(store_format_version(&client).await, 5);
+    assert_eq!(store_format_version(&client).await, POSTGRES_FORMAT);
     assert_eq!(title_column_count(&client).await, 1);
     let check: String = client
         .query_one(
@@ -1322,7 +1325,7 @@ async fn postgres_upgrades_a_format_three_store_written_by_main_and_keeps_reques
         Some("另一个名字")
     );
     let client = upgraded.client().await.unwrap();
-    assert_eq!(store_format_version(&client).await, 5);
+    assert_eq!(store_format_version(&client).await, POSTGRES_FORMAT);
     assert_eq!(title_column_count(&client).await, 1);
     let check: String = client
         .query_one(

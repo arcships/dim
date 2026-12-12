@@ -1825,6 +1825,7 @@ async fn a_restore_keeps_pending_facts_on_a_line_its_parent_already_ended() {
     line.append(
         EventKind::InputApplied(InputAppliedData {
             input_id: input.id.clone(),
+            execution: None,
             mode: Some(InputMode::Queue),
         })
         .into(),
@@ -7603,6 +7604,7 @@ async fn a_move_while_a_block_is_held_is_written_after_the_block_is_deleted() {
         .append(
             EventKind::InputDeleted(InputDeletedData {
                 input_id: block.id.clone(),
+                reason: None,
             })
             .into(),
         )
