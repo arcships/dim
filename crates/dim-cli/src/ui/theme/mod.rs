@@ -10,8 +10,6 @@ use contrast::{
 };
 pub use palette::{Appearance, CodePalette, ColorMode, Palette};
 
-const ASSUMED_LIGHT_BACKGROUND: &str = "#f5f5f5";
-
 #[derive(Debug, Clone)]
 pub struct Theme {
     pub mode: ColorMode,
@@ -24,12 +22,14 @@ impl Theme {
     pub fn system(mode: ColorMode, appearance: Appearance, background: Option<&str>) -> Self {
         let mut palette = palette::terminal_palette(mode, appearance);
         let mut code = palette::terminal_code_palette(mode, appearance);
-        if palette::light_ramp_applies(mode, appearance)
-            && let Some(bg) = parse_hex(background.unwrap_or(ASSUMED_LIGHT_BACKGROUND))
-        {
+        let bg = background
+            .and_then(parse_hex)
+            .unwrap_or_else(|| palette::default_background(appearance));
+        if palette::light_ramp_applies(mode, appearance) {
             palette = with_floors(palette, bg);
             code = with_code_floor(code, bg);
         }
+        (palette.scroll_thumb, palette.scroll_track) = palette::scrollbar_specs(mode, bg);
         Self {
             mode,
             appearance,
@@ -52,14 +52,21 @@ impl Theme {
         if !usable {
             return Self::system(mode, appearance, background);
         }
-        let background = background.unwrap_or(entry.background);
+        let bg = background
+            .and_then(parse_hex)
+            .or_else(|| parse_hex(entry.background));
+        let terminal = palette::terminal_palette(mode, appearance);
+        let (scroll_thumb, scroll_track) = palette::scrollbar_specs(
+            mode,
+            bg.unwrap_or_else(|| palette::default_background(appearance)),
+        );
         let own = |h: &str| h.to_owned();
         let mut palette = Palette {
             accent: own(entry.accent),
             on_accent: own(entry.background),
             user: own(entry.accent),
             keybind: own(entry.func),
-            activity: palette::terminal_palette(mode, appearance).activity,
+            activity: terminal.activity,
             text: own(entry.text),
             text_soft: own(entry.text_soft),
             muted: own(entry.muted),
@@ -67,20 +74,17 @@ impl Theme {
             success: own(entry.success),
             warning: own(entry.warning),
             danger: own(entry.danger),
-            permission_read: palette::terminal_palette(mode, appearance).permission_read,
-            permission_write: palette::terminal_palette(mode, appearance).permission_write,
-            permission_full: palette::terminal_palette(mode, appearance).permission_full,
-            diff_add: palette::terminal_palette(mode, appearance).diff_add,
-            diff_remove: palette::terminal_palette(mode, appearance).diff_remove,
-            tool_hover: palette::terminal_palette(mode, appearance).tool_hover,
+            permission_read: terminal.permission_read,
+            permission_write: terminal.permission_write,
+            permission_full: terminal.permission_full,
+            diff_add: terminal.diff_add,
+            diff_remove: terminal.diff_remove,
+            tool_hover: terminal.tool_hover,
             highlight: own(entry.highlight),
             border: own(entry.border),
             surface: entry.surface.map(own),
-            scroll_thumb: own(entry.faint),
-            scroll_track: entry.surface.map_or_else(
-                || palette::terminal_palette(mode, appearance).scroll_track,
-                own,
-            ),
+            scroll_thumb,
+            scroll_track,
         };
         let mut code = CodePalette {
             keyword: own(entry.keyword),
@@ -93,7 +97,7 @@ impl Theme {
             operator: own(entry.operator),
             punctuation: own(entry.punctuation),
         };
-        if let Some(bg) = parse_hex(background) {
+        if let Some(bg) = bg {
             palette = with_floors(palette, bg);
             code = with_code_floor(code, bg);
         }
@@ -175,8 +179,8 @@ fn with_floors(palette: Palette, background: contrast::Rgb) -> Palette {
         highlight: lift_text(&palette.highlight, COLORED_TEXT),
         border: lift_bg(&palette.border, NON_TEXT),
         surface: surface.map(to_hex).or(palette.surface),
-        scroll_thumb: lift_bg(&palette.scroll_thumb, NON_TEXT),
-        scroll_track: surface.map(to_hex).unwrap_or(palette.scroll_track),
+        scroll_thumb: palette.scroll_thumb,
+        scroll_track: palette.scroll_track,
     }
 }
 
@@ -270,9 +274,9 @@ mod tests {
 
     #[test]
     fn scrollbar_colors_derive_rgb_for_truecolor_and_fall_back_for_lower_color_modes() {
-        let track_min = 1.25;
-        let thumb_min = NON_TEXT.ratio;
-        let thumb_track_min = 2.0;
+        let track_min = contrast::SCROLLBAR_TRACK_MIN_CONTRAST;
+        let thumb_min = contrast::SCROLLBAR_THUMB_MIN_CONTRAST;
+        let thumb_track_min = contrast::SCROLLBAR_THUMB_TRACK_MIN_CONTRAST;
 
         for (appearance, backgrounds, ids) in [
             (

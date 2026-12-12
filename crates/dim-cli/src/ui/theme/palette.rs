@@ -1,3 +1,5 @@
+use super::contrast::{Rgb, scrollbar_colors, to_hex};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appearance {
     Dark,
@@ -75,12 +77,29 @@ pub fn light_ramp_applies(mode: ColorMode, appearance: Appearance) -> bool {
     appearance == Appearance::Light && mode != ColorMode::Ansi16
 }
 
+const ASSUMED_DARK_BACKGROUND: Rgb = [10.0 / 255.0; 3];
+const ASSUMED_LIGHT_BACKGROUND: Rgb = [245.0 / 255.0; 3];
+
+pub(super) fn default_background(appearance: Appearance) -> Rgb {
+    match appearance {
+        Appearance::Dark => ASSUMED_DARK_BACKGROUND,
+        Appearance::Light => ASSUMED_LIGHT_BACKGROUND,
+    }
+}
+
+pub(super) fn scrollbar_specs(mode: ColorMode, background: Rgb) -> (String, String) {
+    match mode {
+        ColorMode::TrueColor => {
+            let (thumb, track) = scrollbar_colors(background);
+            (to_hex(thumb), to_hex(track))
+        }
+        ColorMode::Ansi256 | ColorMode::Ansi16 => ("default".to_owned(), "dim".to_owned()),
+    }
+}
+
 pub fn terminal_palette(mode: ColorMode, appearance: Appearance) -> Palette {
     let own = |spec: &str| spec.to_owned();
-    let (thumb, track) = match appearance {
-        Appearance::Dark => ("ansi:243", "ansi:236"),
-        Appearance::Light => ("ansi:248", "ansi:254"),
-    };
+    let (scroll_thumb, scroll_track) = scrollbar_specs(mode, default_background(appearance));
     let light = light_ramp_applies(mode, appearance);
     let slot = |ansi: &str, ramp: &'static str| own(if light { ramp } else { ansi });
     Palette {
@@ -140,8 +159,8 @@ pub fn terminal_palette(mode: ColorMode, appearance: Appearance) -> Palette {
         highlight: slot("ansi:6", LIGHT_RAMP.cyan),
         border: own("default"),
         surface: None,
-        scroll_thumb: own(thumb),
-        scroll_track: own(track),
+        scroll_thumb,
+        scroll_track,
     }
 }
 

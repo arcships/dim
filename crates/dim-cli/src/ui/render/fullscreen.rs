@@ -27,7 +27,8 @@ const WHEEL_MAX_TRACKPAD_MULTIPLIER: f64 = 6.0;
 const WHEEL_STREAK_SAMPLE_COUNT: usize = 3;
 const MULTI_CLICK: Duration = Duration::from_millis(400);
 const WORD_SEPARATORS: &str = "!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~";
-const EIGHTHS: [&str; 9] = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"];
+const SCROLLBAR_TRACK: &str = "│";
+const SCROLLBAR_THUMB: &str = "┃";
 const PICK_HINTS: [&str; 2] = ["e edit · b branch · f fork", "e edit"];
 
 pub trait Document {
@@ -1400,14 +1401,14 @@ impl FullScreen {
                     }
                 }
             };
-            let body = if dim { faint(&body) } else { body };
-            screen.push(match &bar {
+            let row = match &bar {
                 Some(bar) => {
                     let pad = cols.saturating_sub(1 + clip(&body, width).1);
                     format!("{body}\x1b[0m{}{}", " ".repeat(pad), bar[y])
                 }
                 None => body,
-            });
+            };
+            screen.push(if dim { faint(&row) } else { row });
         }
         for row in dock.iter().skip(dock_skip) {
             let selected = self
@@ -2252,33 +2253,18 @@ impl Thumb {
 
 fn scrollbar(view: usize, content: usize, top: usize, palette: &Palette) -> Option<Vec<String>> {
     let bar = Thumb::new(view, content)?;
-    let track = &palette.scroll_track;
-    let thumb = &palette.scroll_thumb;
     let start = bar.start(top, view, content);
     let end = start + bar.size;
-    let cell = |text: &str, fg: &str, bg: &str| {
-        paint(
-            text,
-            Paint {
-                fg: Some(fg),
-                bg: Some(bg),
-                ..Paint::default()
-            },
-        )
-    };
+    let track = fg(SCROLLBAR_TRACK, &palette.scroll_track);
+    let thumb = fg(SCROLLBAR_THUMB, &palette.scroll_thumb);
     Some(
         (0..view)
             .map(|y| {
                 let (lo, hi) = (y * 8, y * 8 + 8);
-                let covered = end.min(hi).saturating_sub(start.max(lo));
-                if covered == 0 {
-                    cell(" ", thumb, track)
-                } else if covered == 8 {
-                    cell(EIGHTHS[8], thumb, track)
-                } else if start > lo {
-                    cell(EIGHTHS[covered], thumb, track)
+                if lo < end && start < hi {
+                    thumb.clone()
                 } else {
-                    cell(EIGHTHS[8 - covered], track, thumb)
+                    track.clone()
                 }
             })
             .collect(),
@@ -3514,7 +3500,7 @@ mod tests {
         }
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         assert!(emu.row(5).starts_with("row 9"));
-        assert!(emu.row(5).ends_with('█'));
+        assert!(emu.row(5).ends_with('┃'));
         screen.page(false);
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         assert!(emu.row(5).starts_with("row 7"));
@@ -3848,7 +3834,7 @@ mod tests {
                 draw(&mut screen, &mut emu, &frame(&[], dock), &doc);
                 let rows = emu.rows_text();
                 let above = rows[SIZE.1 as usize - dock.len() - 1]
-                    .trim_end_matches(|c: char| c == ' ' || "▁▂▃▄▅▆▇█".contains(c));
+                    .trim_end_matches(|c: char| c == ' ' || "│┃".contains(c));
                 assert_eq!(above, last, "{blocks} blocks, dock {}", dock.len());
             }
         }
@@ -3866,7 +3852,7 @@ mod tests {
         let text = |rows: &[String]| -> Vec<String> {
             rows[..6]
                 .iter()
-                .map(|row| row.trim_end_matches(|c: char| c == ' ' || "▁▂▃▄▅▆▇█".contains(c)))
+                .map(|row| row.trim_end_matches(|c: char| c == ' ' || "│┃".contains(c)))
                 .map(str::to_owned)
                 .collect()
         };
@@ -4006,7 +3992,7 @@ mod tests {
         draw(&mut screen, &mut emu, &frame(&[], &DOCK), &doc);
         let bar = SIZE.0 - 1;
         let at = |kind, column, row| MouseEvent { kind, column, row };
-        assert!(emu.row(5).ends_with('█'));
+        assert!(emu.row(5).ends_with('┃'));
         assert_eq!(
             screen.mouse(at(MouseKind::Press, bar, 5), &doc),
             MouseOutcome::Redraw
@@ -4073,7 +4059,7 @@ mod tests {
         assert_eq!(screen.top(), 1000);
         let bar = SIZE.0 - 1;
         let at = |kind, column, row| MouseEvent { kind, column, row };
-        let thumb_on = |emu: &Emu, row: usize| emu.row(row).ends_with('▄');
+        let thumb_on = |emu: &Emu, row: usize| emu.row(row).ends_with('┃');
         assert!(thumb_on(&emu, 2) && thumb_on(&emu, 3) && !thumb_on(&emu, 4));
         screen.mouse(at(MouseKind::Press, bar, 2), &doc);
         screen.mouse(at(MouseKind::Drag, bar - 3, 2), &doc);
@@ -4093,9 +4079,9 @@ mod tests {
         let palette = terminal_palette(ColorMode::TrueColor, Appearance::Dark);
         let plain = |bar: Vec<String>| -> String { bar.iter().map(|c| strip_escapes(c)).collect() };
         assert!(scrollbar(4, 4, 0, &palette).is_none());
-        assert_eq!(plain(scrollbar(4, 8, 0, &palette).unwrap()), "██  ");
-        assert_eq!(plain(scrollbar(4, 8, 4, &palette).unwrap()), "  ██");
-        assert_eq!(plain(scrollbar(4, 8, 1, &palette).unwrap()), "▄█▄ ");
+        assert_eq!(plain(scrollbar(4, 8, 0, &palette).unwrap()), "┃┃││");
+        assert_eq!(plain(scrollbar(4, 8, 4, &palette).unwrap()), "││┃┃");
+        assert_eq!(plain(scrollbar(4, 8, 1, &palette).unwrap()), "┃┃┃│");
     }
 
     #[derive(Clone, Default)]
