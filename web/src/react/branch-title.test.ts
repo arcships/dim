@@ -264,7 +264,7 @@ describe("branch title UI", () => {
     expect(afterBlank[1]!.params.prompt).toBe(rawPrompt)
 
     await act(async () => {
-      connection.hello = makeHello(["session.branch_create", "session.branches", "session.branch.get"])
+      connection.hello = makeHello(["session.branch_create", "session.fork", "session.branches", "session.branch.get"])
       await Promise.resolve()
     })
     await act(async () => {
@@ -289,6 +289,7 @@ describe("branch title UI", () => {
       forkTrigger.click()
     })
     expect(document.body.querySelector('.rw-conversation-action input[type="text"]')).toBeNull()
+    expect(document.body.querySelector(".rw-conversation-action")?.textContent).toContain("Fork session")
   })
 
   it("loads sidebar branch details through WorkspaceApp for legacy rows, skips titled rows, and handles failures", async () => {
