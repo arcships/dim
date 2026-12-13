@@ -726,8 +726,8 @@ test('daemon stop reports the same cleanup result through direct and shared conn
         const directPipe = !shared && windows ? { DIMCODE_TERMINAL_PROXY: endpoint } : {};
         const result = await run([...args, 'daemon', 'stop'], input, cli, directPipe);
         assert.equal(result.code === 0, !fail, [result.err, diagnostics].filter(Boolean).join('\n'));
-        if (fail) assert.match(result.err, /shutdown_failed/);
-        else assert.match(result.out, /Daemon stopped/);
+        if (fail) assert.match(result.err, /shutdown_failed/, `shared=${shared}; daemon stderr:\n${diagnostics}`);
+        else assert.match(result.out, /Daemon stopped/, `shared=${shared}; daemon stderr:\n${diagnostics}`);
         results.push(result);
         const [code] = await ended;
         assert.equal(code === 0, !fail);

@@ -1661,7 +1661,7 @@ async fn display_entries_validates_parameters_and_preserves_complete_entry_bound
         )
         .await;
     assert_ok(&ended_page);
-    assert_eq!(ended_page["result"]["done"], true);
+    assert_eq!(ended_page["result"]["done"], true, "{ended_page}");
     let ended_items = ended_page["result"]["items"].as_array().unwrap();
     let ended_anchors: Vec<_> = ended_items
         .iter()

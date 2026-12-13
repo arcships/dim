@@ -205,12 +205,16 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 func clientTailnetStatus(ctx context.Context, dir, node string) *ipnstate.Status {
 	check, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	return tailnetStatus(check, dir, node)
+}
+
+func tailnetStatus(ctx context.Context, dir, node string) *ipnstate.Status {
 	var st *ipnstate.Status
 	var err error
 	if node == "" {
-		st, err = systemTailnetAPI.Status(check)
+		st, err = systemTailnetAPI.Status(ctx)
 	} else {
-		candidate, lock, leaseErr := leaseTailnetNode(check, dir, node)
+		candidate, lock, leaseErr := leaseTailnetNode(ctx, dir, node)
 		if leaseErr != nil {
 			return nil
 		}
@@ -222,7 +226,7 @@ func clientTailnetStatus(ctx context.Context, dir, node string) *ipnstate.Status
 		}
 		server := &tsnet.Server{Dir: candidate.StateDir, Hostname: candidate.Hostname}
 		defer server.Close()
-		st, err = server.Up(check)
+		st, err = server.Up(ctx)
 	}
 	if err != nil || tailnetReady(st) != nil {
 		return nil
