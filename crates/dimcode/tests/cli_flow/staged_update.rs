@@ -1235,18 +1235,20 @@ mod recovery {
         );
     }
 
-    fn setup_newer_store_recovery_case(
-        version: &str,
-        platform: &str,
-        registry: &str,
-        installed: &Installed,
-        home: &Home,
-        gate: &Path,
-        waiting: &Path,
-        restart_marker: &Path,
-    ) -> Command {
+    struct NewerStoreRecoveryCase<'a> {
+        version: &'a str,
+        platform: &'a str,
+        registry: &'a str,
+        installed: &'a Installed,
+        home: &'a Home,
+        gate: &'a Path,
+        waiting: &'a Path,
+        restart_marker: &'a Path,
+    }
+
+    fn setup_newer_store_recovery_case(case: NewerStoreRecoveryCase<'_>) -> Command {
         let future = dim_app_server::storage::STORE_FORMAT + 1;
-        let database = home.0.join("rust/dimcode.sqlite");
+        let database = case.home.0.join("rust/dimcode.sqlite");
         rusqlite::Connection::open(&database)
             .unwrap()
             .execute_batch(&format!(
@@ -1256,14 +1258,15 @@ mod recovery {
             .unwrap();
         let launcher = format!(
             "#!/bin/sh\n\
-             if [ \"$1\" = \"--version\" ]; then printf 'dimcode {version}\\n'; exit 0; fi\n\
+             if [ \"$1\" = \"--version\" ]; then printf 'dimcode {}\\n'; exit 0; fi\n\
              printf '%s\\n' \"$@\" > \"$RECOVERY_RESTART\"\n\
-             printf 'Replacement launcher started\\n'\n"
+             printf 'Replacement launcher started\\n'\n",
+            case.version
         );
-        let mut command = Command::new(&installed.updater);
+        let mut command = Command::new(&case.installed.updater);
         command
             .arg("--home")
-            .arg(&home.0)
+            .arg(&case.home.0)
             .args(["tui", "-p", "original message"])
             .env_remove("DIMCODE_DISABLE_AUTOUPDATE")
             .env_remove("DIMCODE_AUTOUPDATE")
@@ -1274,25 +1277,28 @@ mod recovery {
             .env("DIM_TEST_DAEMON_START_TIMEOUT_MS", "60000")
             .env("DIM_TEST_APP_SERVER_STARTUP_TIMEOUT_MS", "60000")
             .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
-            .env("DIMCODE_NPM_REGISTRY", registry)
+            .env("DIMCODE_NPM_REGISTRY", case.registry)
             .env("NO_PROXY", "127.0.0.1")
-            .env("RECOVERY_RESTART", restart_marker)
+            .env("RECOVERY_RESTART", case.restart_marker)
             .env("UPDATE_NATIVE", "")
-            .env("UPDATE_PLATFORM_PACKAGE", format!("dimcode-{platform}"))
-            .env("UPDATE_VERSION", version)
-            .env("UPDATE_ARGS", installed.home.0.join("install-args"))
-            .env("UPDATE_GATE", gate)
-            .env("UPDATE_WAITING", waiting)
+            .env(
+                "UPDATE_PLATFORM_PACKAGE",
+                format!("dimcode-{}", case.platform),
+            )
+            .env("UPDATE_VERSION", case.version)
+            .env("UPDATE_ARGS", case.installed.home.0.join("install-args"))
+            .env("UPDATE_GATE", case.gate)
+            .env("UPDATE_WAITING", case.waiting)
             .env(
                 "UPDATE_PACKAGE_JSON",
-                package_json(version, &[("dima", "bin/dimcode.mjs")]),
+                package_json(case.version, &[("dima", "bin/dimcode.mjs")]),
             )
             .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
             .env("UPDATE_COMMAND", launcher)
             .env(
                 "UPDATE_RELEASE_MANIFEST",
                 json!({
-                    "schemaVersion": 1, "platform": platform, "version": version,
+                    "schemaVersion": 1, "platform": case.platform, "version": case.version,
                     "storeFormats": [future]
                 })
                 .to_string(),
@@ -1351,16 +1357,16 @@ mod recovery {
             let waiting_update = installed.home.0.join("waiting-update");
             fs::write(&gate_update, "go").unwrap();
             let marker = home.0.join("restart");
-            let command = setup_newer_store_recovery_case(
-                &version,
+            let command = setup_newer_store_recovery_case(NewerStoreRecoveryCase {
+                version: &version,
                 platform,
-                &registry,
-                &installed,
-                &home,
-                &gate_recovery,
-                &waiting_recovery,
-                &marker,
-            );
+                registry: &registry,
+                installed: &installed,
+                home: &home,
+                gate: &gate_recovery,
+                waiting: &waiting_recovery,
+                restart_marker: &marker,
+            });
             let mut terminal = Terminal::launch_tui(command);
             let deadline = Instant::now() + HANG_GUARD;
             while !waiting_recovery.exists() {
@@ -1467,16 +1473,16 @@ mod recovery {
             let active_staging = staging_entry(&installed.staging());
 
             let marker = home.0.join("restart");
-            let recovery_command = setup_newer_store_recovery_case(
-                &version,
+            let recovery_command = setup_newer_store_recovery_case(NewerStoreRecoveryCase {
+                version: &version,
                 platform,
-                &registry,
-                &installed,
-                &home,
-                &gate_recovery,
-                &waiting_recovery,
-                &marker,
-            );
+                registry: &registry,
+                installed: &installed,
+                home: &home,
+                gate: &gate_recovery,
+                waiting: &waiting_recovery,
+                restart_marker: &marker,
+            });
             let mut terminal = Terminal::launch_tui(recovery_command);
             let status = terminal.wait();
             let output = strip_ansi(&terminal.transcript);
@@ -2541,7 +2547,10 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(
-            matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            matches!(
+                listener.accept(),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+            ),
             "staging failure must not connect to or stop the running daemon"
         );
         assert_eq!(installed.installed(), CURRENT);
