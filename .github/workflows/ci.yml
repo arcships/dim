@@ -76,33 +76,59 @@ jobs:
     env:
       CARGO_INCREMENTAL: "0"
       RUSTC_WRAPPER: ""
+      DIM_GITHUB_WAIT_SECONDS: "180"
     steps:
       - &wait-for-github
         name: Wait for GitHub to accept connections
         shell: powershell
         run: |
-          $deadline = (Get-Date).AddMinutes(5)
+          $budget = [int]$env:DIM_GITHUB_WAIT_SECONDS
+          $deadline = (Get-Date).AddSeconds($budget)
+          $proxy = @($env:HTTPS_PROXY, $env:https_proxy, $env:ALL_PROXY, $env:all_proxy) | Where-Object { $_ } | Select-Object -First 1
+          if (-not $proxy) { $proxy = (git config --get http.proxy) }
+          $shown = if ($proxy) { $proxy -replace "://[^/@]+@", "://[redacted]@" } else { "none" }
+          function Probe([string]$proxy, [string]$hostName, [int]$port) {
+            $client = New-Object System.Net.Sockets.TcpClient
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            try {
+              if ($proxy) {
+                $uri = [Uri]$proxy
+                if (-not $client.ConnectAsync($uri.Host, $uri.Port).Wait(15000)) { return "proxy $($uri.Host):$($uri.Port) connect timed out after 15000ms" }
+                $stream = $client.GetStream()
+                $request = [Text.Encoding]::ASCII.GetBytes("CONNECT ${hostName}:$port HTTP/1.1`r`nHost: ${hostName}:$port`r`n`r`n")
+                $stream.Write($request, 0, $request.Length)
+                $stream.ReadTimeout = 15000
+                $buffer = New-Object byte[] 256
+                $read = $stream.Read($buffer, 0, $buffer.Length)
+                $line = ([Text.Encoding]::ASCII.GetString($buffer, 0, $read) -split "`r`n")[0]
+                if ($line -match " 2\d\d ") { return "through proxy in $($watch.ElapsedMilliseconds)ms ($line)" }
+                return "proxy refused: $line"
+              }
+              $connected = $client.ConnectAsync($hostName, $port).Wait(15000)
+              if ($connected -and $client.Connected) { return "connected in $($watch.ElapsedMilliseconds)ms" }
+              if ($connected) { return "connect completed without a connection" }
+              return "connect timed out after 15000ms"
+            } catch {
+              $base = $_.Exception.GetBaseException()
+              $code = if ($base -is [System.Net.Sockets.SocketException]) { " [$($base.SocketErrorCode)]" } else { "" }
+              return "connect failed$code : $($base.Message)"
+            } finally { $client.Dispose() }
+          }
           $attempt = 0
           while ($true) {
             $attempt++
             $reachable = $true
             $outcomes = @()
-            foreach ($endpoint in @(@('github.com', 443), @('raw.githubusercontent.com', 443))) {
-              $client = New-Object System.Net.Sockets.TcpClient
-              $watch = [System.Diagnostics.Stopwatch]::StartNew()
-              $outcome = 'connect timed out after 15000ms'
-              try {
-                $connected = $client.ConnectAsync($endpoint[0], [int]$endpoint[1]).Wait(15000)
-                if ($connected -and $client.Connected) { $outcome = "connected in $($watch.ElapsedMilliseconds)ms" }
-                else { $reachable = $false }
-              } catch { $outcome = "connect failed: $($_.Exception.Message)"; $reachable = $false }
-              finally { $client.Dispose() }
+            foreach ($endpoint in @(@("github.com", 443), @("raw.githubusercontent.com", 443))) {
+              $outcome = Probe $proxy $endpoint[0] $endpoint[1]
+              if ($outcome -notmatch "^(connected|through proxy) in ") { $reachable = $false }
               $outcomes += "$($endpoint[0]):$($endpoint[1]) $outcome"
             }
-            Write-Host "attempt $attempt at $(Get-Date -Format o): $($outcomes -join '; '); HTTPS_PROXY=$env:HTTPS_PROXY ALL_PROXY=$env:ALL_PROXY"
+            Write-Host "attempt $attempt at $(Get-Date -Format o): $($outcomes -join "; "); proxy=$shown"
             if ($reachable) { break }
-            if ((Get-Date) -gt $deadline) {
-              Write-Error "GitHub stayed unreachable for 5 minutes across $attempt attempts; this runner cannot reach GitHub"
+            $remaining = ($deadline - (Get-Date)).TotalSeconds
+            if ($remaining -le 15) {
+              Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"
               exit 1
             }
             Start-Sleep -Seconds 15
@@ -158,6 +184,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/../.dim-windows-cli-target
       RUSTC_WRAPPER: ""
+      DIM_GITHUB_WAIT_SECONDS: "60"
     steps:
       - *wait-for-github
       - *clear-windows-git-lock
@@ -230,6 +257,8 @@ jobs:
     if: needs.changes.outputs.web == 'true'
     runs-on: [self-hosted, windows, x64]
     timeout-minutes: 15
+    env:
+      DIM_GITHUB_WAIT_SECONDS: "120"
     steps:
       - *wait-for-github
       - *clear-windows-git-lock
