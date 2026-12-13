@@ -466,6 +466,29 @@ pub enum OrchestratedOutcome {
     FailedInstall(crate::Error),
 }
 
+async fn stop_daemon_for_update(
+    options: &crate::args::Options,
+    locale: crate::locale::Locale,
+    drain_timeout: Duration,
+    signals: &mut crate::plugins::Signals,
+) -> Result<bool, (bool, OrchestratedOutcome)> {
+    if options.endpoint.is_some() {
+        return Ok(false);
+    }
+    match crate::client::stop_for_update(options, locale, drain_timeout, signals).await {
+        crate::client::StopOutcome::NoDaemon => Ok(false),
+        crate::client::StopOutcome::Stopped => Ok(true),
+        crate::client::StopOutcome::Cancelled { needs_daemon } => Err((
+            needs_daemon,
+            OrchestratedOutcome::Cancelled(INTERRUPTED.into()),
+        )),
+        crate::client::StopOutcome::Failed {
+            error,
+            needs_daemon,
+        } => Err((needs_daemon, OrchestratedOutcome::FailedStop(error))),
+    }
+}
+
 pub async fn run_orchestrated(
     options: &crate::args::Options,
     locale: crate::locale::Locale,
@@ -563,35 +586,20 @@ pub async fn run_orchestrated(
                     };
                 }
             };
-            let stopped_daemon = if options.endpoint.is_none() {
-                match crate::client::stop_for_update(options, locale, drain_timeout, signals).await
-                {
-                    Ok(crate::client::StopForUpdate::NoDaemon) => false,
-                    Ok(crate::client::StopForUpdate::Stopped) => true,
-                    Ok(crate::client::StopForUpdate::Cancelled) => {
+            let stopped_daemon =
+                match stop_daemon_for_update(options, locale, drain_timeout, signals).await {
+                    Ok(stopped) => stopped,
+                    Err((stopped_daemon, outcome)) => {
                         prepared.abort();
                         drop(staging_lock);
                         return Orchestrated {
-                            stopped_daemon: false,
+                            stopped_daemon,
                             launcher,
                             restart_launcher,
-                            outcome: OrchestratedOutcome::Cancelled(INTERRUPTED.into()),
+                            outcome,
                         };
                     }
-                    Err(error) => {
-                        prepared.abort();
-                        drop(staging_lock);
-                        return Orchestrated {
-                            stopped_daemon: false,
-                            launcher,
-                            restart_launcher,
-                            outcome: OrchestratedOutcome::FailedStop(error),
-                        };
-                    }
-                }
-            } else {
-                false
-            };
+                };
             let own = LEASE.lock().unwrap().take();
             drop(own);
             let commit_result = {
@@ -646,31 +654,18 @@ pub async fn run_orchestrated(
             }
         }
         Manager::InPlace { .. } => {
-            let stopped_daemon = if options.endpoint.is_none() {
-                match crate::client::stop_for_update(options, locale, drain_timeout, signals).await
-                {
-                    Ok(crate::client::StopForUpdate::NoDaemon) => false,
-                    Ok(crate::client::StopForUpdate::Stopped) => true,
-                    Ok(crate::client::StopForUpdate::Cancelled) => {
+            let stopped_daemon =
+                match stop_daemon_for_update(options, locale, drain_timeout, signals).await {
+                    Ok(stopped) => stopped,
+                    Err((stopped_daemon, outcome)) => {
                         return Orchestrated {
-                            stopped_daemon: false,
+                            stopped_daemon,
                             launcher,
                             restart_launcher,
-                            outcome: OrchestratedOutcome::Cancelled(INTERRUPTED.into()),
+                            outcome,
                         };
                     }
-                    Err(error) => {
-                        return Orchestrated {
-                            stopped_daemon: false,
-                            launcher,
-                            restart_launcher,
-                            outcome: OrchestratedOutcome::FailedStop(error),
-                        };
-                    }
-                }
-            } else {
-                false
-            };
+                };
             let invocation = invocation.to_owned();
             let result = run_with_progress(&package, tag, true, signals, |cancel| {
                 let installation = installation.clone();

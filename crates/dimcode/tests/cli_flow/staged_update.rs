@@ -1599,6 +1599,207 @@ printf 'Updated launcher started\n'
         );
     }
 
+    #[test]
+    fn update_now_recovers_daemon_on_ctrl_c_or_error_during_drain() {
+        let Some(platform) = target_platform() else {
+            return;
+        };
+        for case in ["cancelled_aborted", "cancelled_stopped", "failed_rpc"] {
+            let version = next_version();
+            let installed = Installed::new(CURRENT, &["dima"]);
+            installed.mock_npm();
+            installed.release();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let registry = format!("http://{}", listener.local_addr().unwrap());
+            let reply = json!({ "alpha": version }).to_string();
+            thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut request = String::new();
+                    BufReader::new(&stream).read_line(&mut request).unwrap();
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                }
+            });
+            let home = Home::new();
+            let replacement = home.0.join("replacement");
+            if case != "cancelled_aborted" {
+                let script = format!(
+                    r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'dimcode {CURRENT}\n'; exit 0; fi
+printf '%s\n' "$@" > "{}"
+"#,
+                    replacement.display()
+                );
+                let launcher = installed
+                    .prefix
+                    .join("lib/node_modules/dimcode-alpha/bin/dimcode.mjs");
+                fs::write(&launcher, script).unwrap();
+                fs::set_permissions(&launcher, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let socket = home.0.join("rust/daemon.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+            let (asked, shutdown_asked) = std::sync::mpsc::channel();
+            let (probed, probe_seen) = std::sync::mpsc::channel();
+            let daemon = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                let mut wire = Wire::new(stream);
+                let features = [
+                    "daemon.shutdown.completed",
+                    "daemon.shutdown.ifIdle",
+                    "daemon.shutdown.drain",
+                ];
+                wire.hello(&features);
+                let attach = wire.read("session.attach");
+                wire.reply(&attach, attach_record(&attach));
+                wire.notice(
+                    "session.state",
+                    json!({"sessionId":"session","branchId":"main","running":false,"stopping":false}),
+                );
+                let history = wire.read("session.history");
+                wire.reply(
+                    &history,
+                    json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+                );
+                wire.no_context();
+                let providers = loop {
+                    let request = wire.read_any();
+                    if request["method"] == "account.providers" {
+                        break request;
+                    }
+                    assert_eq!(request["method"], "session.context.usage", "{request}");
+                    wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                        "code":-32601,"message":"Unknown method: session.context.usage",
+                        "data":{"appError":"unknown_method"}}}));
+                };
+                wire.reply(&providers, json!([]));
+                while let Some(request) = wire.trailing_request() {
+                    let request: Value = serde_json::from_str(&request).unwrap();
+                    assert_ne!(request["method"], "daemon.shutdown", "{request}");
+                    wire.reply(&request, json!({}));
+                }
+
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                let mut wire = Wire::new(stream);
+                wire.hello(&features);
+                let shutdown = wire.read("daemon.shutdown");
+                assert_eq!(
+                    shutdown["params"],
+                    json!({"drain": true, "drainTimeoutMs": 30_000}),
+                    "{case}"
+                );
+                match case {
+                    "failed_rpc" => {
+                        wire.send(json!({"jsonrpc":"2.0","id":shutdown["id"],"error":{
+                            "code":-32000,"message":"Daemon cleanup failed",
+                            "data":{"appError":"shutdown_failed"}}}));
+                        drop(wire);
+                        drop(listener);
+                    }
+                    "cancelled_stopped" => {
+                        asked.send(()).unwrap();
+                        assert_eq!(wire.trailing_request(), None);
+                        drop(wire);
+                        drop(listener);
+                    }
+                    "cancelled_aborted" => {
+                        asked.send(()).unwrap();
+                        assert_eq!(wire.trailing_request(), None);
+                        drop(wire);
+                        let (probe, _) = listener.accept().unwrap();
+                        probe.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                        let mut probe_wire = Wire::new(probe);
+                        probe_wire.hello(&features);
+                        let _ = probed.send(());
+                    }
+                    _ => unreachable!(),
+                }
+            });
+            let launcher = format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'dimcode {version}\n'; exit 0; fi
+printf '%s\n' "$@" > "$UPDATE_RESTART"
+printf 'Updated launcher started\n'
+"#
+            );
+            let marker = home.0.join("restart");
+            let mut command = Command::new(&installed.updater);
+            command
+                .args([
+                    "--home",
+                    home.0.to_str().unwrap(),
+                    "tui",
+                    "--resume",
+                    "session",
+                ])
+                .env_remove("DIMCODE_DISABLE_AUTOUPDATE")
+                .env_remove("DIMCODE_AUTOUPDATE")
+                .env_remove("DIMCODE_UPDATE_CHECK")
+                .env("DIM_TEST_RELEASE_BUILD", "1")
+                .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
+                .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+                .env("DIMCODE_NPM_REGISTRY", &registry)
+                .env("NO_PROXY", "127.0.0.1")
+                .env("UPDATE_RESTART", &marker)
+                .env("UPDATE_PLATFORM_PACKAGE", format!("dimcode-{platform}"))
+                .env("UPDATE_VERSION", &version)
+                .env("UPDATE_ARGS", installed.home.0.join("install-args"))
+                .env("UPDATE_GATE", installed.home.0.join("gate"))
+                .env("UPDATE_WAITING", installed.home.0.join("waiting"))
+                .env(
+                    "UPDATE_PACKAGE_JSON",
+                    package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+                )
+                .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+                .env("UPDATE_COMMAND", &launcher);
+            sized(&mut command, 100, 30);
+            let mut terminal = Terminal::launch_tui(command);
+            terminal.until_plain("Update now");
+            terminal.write(b"\r");
+            if case != "failed_rpc" {
+                shutdown_asked.recv_timeout(HANG_GUARD).unwrap();
+                terminal.signal(libc::SIGINT);
+            }
+            let status = terminal.wait();
+            daemon.join().unwrap();
+            let output = strip_ansi(&terminal.transcript);
+            assert!(!status.success(), "{case}: {output}");
+            assert!(!marker.exists(), "{case}: {output}");
+            assert!(!installed.staging().exists(), "{case}: {output}");
+            assert_eq!(installed.installed(), CURRENT, "{case}");
+            match case {
+                "cancelled_aborted" => {
+                    assert!(output.contains("Update cancelled."), "{case}: {output}");
+                    probe_seen.recv_timeout(HANG_GUARD).unwrap();
+                    assert!(!replacement.exists(), "{case}: live daemon stayed up");
+                }
+                "cancelled_stopped" => {
+                    assert!(output.contains("Update cancelled."), "{case}: {output}");
+                    assert_eq!(
+                        fs::read_to_string(&replacement).unwrap(),
+                        format!("--home\n{}\ndaemon\nstart\n", home.0.display()),
+                        "{case}: {output}"
+                    );
+                }
+                "failed_rpc" => {
+                    assert!(output.contains("Could not update:"), "{case}: {output}");
+                    assert_eq!(
+                        fs::read_to_string(&replacement).unwrap(),
+                        format!("--home\n{}\ndaemon\nstart\n", home.0.display()),
+                        "{case}: {output}"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
     fn assert_history_lock_update(released: bool) {
         let Some(platform) = target_platform() else {
             return;
@@ -2123,5 +2324,332 @@ printf '%s\n' "$@" > "$UPDATE_RESTART"
         );
         assert_eq!(installed.installed(), version);
         assert!(!marker.exists());
+    }
+
+    fn test_rpc(wire: &mut Wire, id: u64, method: &str, params: Value) -> Value {
+        wire.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+        loop {
+            let line = wire
+                .trailing_request()
+                .unwrap_or_else(|| panic!("daemon closed before answering {method}"));
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message.get("id") == Some(&json!(id)) {
+                return message;
+            }
+        }
+    }
+
+    fn connect_client(socket: &Path) -> Wire {
+        let stream = UnixStream::connect(socket).unwrap();
+        stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire = Wire::new(stream);
+        let hello = test_rpc(
+            &mut wire,
+            1,
+            "hello",
+            json!({"protocolVersion":4,"clientKind":"cli","clientName":"test"}),
+        );
+        assert!(hello.get("result").is_some(), "hello failed: {hello}");
+        wire
+    }
+
+    #[test]
+    fn update_ctrl_c_during_drain_aborts_drain_and_keeps_live_daemon_running() {
+        if platform().is_none() {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let model_server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            assert!(
+                request_line.starts_with("POST /v1/chat/completions "),
+                "{request_line}"
+            );
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            entered_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(HANG_GUARD);
+            let sse = format!(
+                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                json!({"id":"drain-ctrl-c","choices":[{"index":0,"delta":{"content":"survived"},"finish_reason":null}]}),
+                json!({"id":"drain-ctrl-c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]})
+            );
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                sse.len()
+            );
+            let stream = reader.get_mut();
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(sse.as_bytes());
+            let _ = stream.flush();
+        });
+
+        let version = next_version();
+        let installed = Installed::new(CURRENT, &["dima"]);
+        installed.mock_npm();
+        installed.release();
+        let config = installed.home.0.join("model.json");
+        fs::write(
+            &config,
+            json!({
+                "defaultModel": { "providerId": "local", "modelId": "test-model" },
+                "providers": [
+                    {
+                        "id": "local",
+                        "kind": "openai-compatible",
+                        "baseUrl": format!("http://{address}/v1"),
+                        "models": [
+                            { "id": "test-model", "contextWindow": 128000, "maxOutputTokens": 4096, "config": { "maxTokens": 4096 } }
+                        ]
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let started = Command::new(&installed.updater)
+            .args([
+                "--home",
+                installed.home.0.to_str().unwrap(),
+                "--model-config",
+                config.to_str().unwrap(),
+                "daemon",
+                "start",
+            ])
+            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_UPDATE_CHECK", "0")
+            .output()
+            .unwrap();
+        assert!(
+            started.status.success(),
+            "daemon start failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&started.stdout),
+            String::from_utf8_lossy(&started.stderr)
+        );
+
+        let socket = installed.home.0.join("rust/daemon.sock");
+        let mut client = connect_client(&socket);
+        let initial_ping = test_rpc(&mut client, 2, "daemon.ping", json!({}));
+        assert!(initial_ping.get("result").is_some(), "{initial_ping}");
+        let created = test_rpc(
+            &mut client,
+            3,
+            "session.create",
+            json!({"cwd": installed.home.0.to_str().unwrap()}),
+        );
+        let sid = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("session.create failed: {created}"))
+            .to_owned();
+        let attached = test_rpc(&mut client, 4, "session.attach", json!({"sessionId": sid}));
+        assert!(attached.get("result").is_some(), "{attached}");
+        let submitted = test_rpc(
+            &mut client,
+            5,
+            "session.submit",
+            json!({"sessionId": sid, "branchId": "main", "text": "hold turn"}),
+        );
+        assert!(submitted.get("result").is_some(), "{submitted}");
+        entered_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the turn never reached the model call");
+
+        let mut command = orchestration_command(&installed, &version, &launcher_script(&version));
+        command.args(["--model-config", config.to_str().unwrap()]);
+        let update = OwnedChild::spawn(
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
+
+        let deadline = Instant::now() + HANG_GUARD;
+        let mut req_id = 10;
+        loop {
+            req_id += 1;
+            let probe = test_rpc(
+                &mut client,
+                req_id,
+                "session.create",
+                json!({"cwd": installed.home.0.to_str().unwrap()}),
+            );
+            if probe["error"]["data"]["appError"] == "daemon_draining" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "daemon never entered drain mode: {probe}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(unsafe { libc::kill(update.id() as i32, libc::SIGINT) }, 0);
+        let output = update.wait();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("Update interrupted"), "{stderr}");
+        assert!(!installed.staging().exists(), "{stderr}");
+        assert_eq!(installed.installed(), CURRENT);
+
+        let reopened_deadline = Instant::now() + HANG_GUARD;
+        loop {
+            req_id += 1;
+            let probe = test_rpc(
+                &mut client,
+                req_id,
+                "session.create",
+                json!({"cwd": installed.home.0.to_str().unwrap()}),
+            );
+            if probe.get("result").is_some() {
+                break;
+            }
+            assert!(
+                Instant::now() < reopened_deadline,
+                "daemon remained draining after Ctrl-C: {probe}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut second = connect_client(&socket);
+        let ping = test_rpc(&mut second, 2, "daemon.ping", json!({}));
+        assert!(ping.get("result").is_some(), "{ping}");
+
+        let _ = release_tx.send(());
+        let idle = test_rpc(
+            &mut client,
+            req_id + 1,
+            "session.idle",
+            json!({"sessionId": sid, "branchId": "main"}),
+        );
+        assert!(
+            idle.get("result").is_some(),
+            "active turn did not complete cleanly: {idle}"
+        );
+        model_server.join().unwrap();
+
+        let stopped = Command::new(&installed.updater)
+            .args([
+                "--home",
+                installed.home.0.to_str().unwrap(),
+                "daemon",
+                "stop",
+            ])
+            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_UPDATE_CHECK", "0")
+            .output()
+            .unwrap();
+        assert!(stopped.status.success(), "{stopped:?}");
+    }
+
+    #[test]
+    fn update_restarts_daemon_on_ctrl_c_error_or_timeout_after_drain_request() {
+        if platform().is_none() {
+            return;
+        }
+        let cases: &[&str] = if cfg!(debug_assertions) {
+            &["ctrl_c_after_stop", "rpc_error", "client_timeout"]
+        } else {
+            &["ctrl_c_after_stop", "rpc_error"]
+        };
+        for &case in cases {
+            let version = next_version();
+            let installed = Installed::new(CURRENT, &["dima"]);
+            installed.mock_npm();
+            record_restarts(&installed, CURRENT);
+            installed.release();
+            let rust = installed.home.0.join("rust");
+            fs::create_dir_all(&rust).unwrap();
+            fs::set_permissions(&rust, fs::Permissions::from_mode(0o700)).unwrap();
+            let socket = rust.join("daemon.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+            let (asked_tx, asked_rx) = mpsc::channel();
+            let daemon = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                let mut wire = Wire::new(stream);
+                wire.hello(&[
+                    "daemon.shutdown.completed",
+                    "daemon.shutdown.ifIdle",
+                    "daemon.shutdown.drain",
+                ]);
+                let shutdown = wire.read("daemon.shutdown");
+                let expected_ms = if case == "client_timeout" { 0 } else { 30_000 };
+                assert_eq!(
+                    shutdown["params"],
+                    json!({"drain": true, "drainTimeoutMs": expected_ms}),
+                    "{case}"
+                );
+                match case {
+                    "rpc_error" => {
+                        wire.send(json!({"jsonrpc":"2.0","id":shutdown["id"],"error":{
+                            "code":-32000,"message":"Daemon cleanup failed",
+                            "data":{"appError":"shutdown_failed"}}}));
+                    }
+                    "ctrl_c_after_stop" => {
+                        asked_tx.send(()).unwrap();
+                        assert_eq!(wire.trailing_request(), None);
+                    }
+                    "client_timeout" => {
+                        assert_eq!(wire.trailing_request(), None);
+                    }
+                    _ => unreachable!(),
+                }
+                drop(wire);
+                drop(listener);
+            });
+
+            let marker = installed.home.0.join("replacement");
+            let mut command =
+                orchestration_command(&installed, &version, &launcher_script(&version));
+            command.env("UPDATE_RESTART", &marker);
+            if case == "client_timeout" {
+                command
+                    .arg("--no-wait")
+                    .env("DIM_TEST_DAEMON_SHUTDOWN_TIMEOUT_MS", "200");
+            }
+            let output = if case == "ctrl_c_after_stop" {
+                let child = OwnedChild::spawn(
+                    command
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped()),
+                );
+                asked_rx.recv_timeout(HANG_GUARD).unwrap();
+                assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+                child.wait()
+            } else {
+                command.output().unwrap()
+            };
+            daemon.join().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{case}: {stderr}");
+            assert_eq!(installed.installed(), CURRENT, "{case}");
+            assert_eq!(
+                fs::read_to_string(&marker).unwrap_or_else(|error| panic!(
+                    "{case}: missing replacement daemon restart ({error}); stderr: {stderr}"
+                )),
+                format!("--home\n{}\ndaemon\nstart\n", installed.home.0.display()),
+                "{case}: {stderr}"
+            );
+        }
     }
 }

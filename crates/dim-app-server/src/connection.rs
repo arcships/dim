@@ -466,7 +466,7 @@ pub(crate) struct Connection {
     pub(crate) sender: Sender,
     close: CloseRecorder,
     finished: AtomicBool,
-    shutdown_reply: Mutex<Option<RequestId>>,
+    shutdown_reply: Mutex<Option<(RequestId, Option<Arc<DrainControl>>)>>,
     ids: Mutex<HashMap<RequestId, Option<CancellationToken>>>,
     attachments: Mutex<HashMap<String, Attachment>>,
     transitions: tokio::sync::Mutex<()>,
@@ -1030,7 +1030,9 @@ impl Connection {
         }
         self.finish().await;
         let mut writer = writer_task.await.unwrap_or_default();
-        if let Some(id) = self.shutdown_reply.lock().expect("shutdown reply").take() {
+        if let Some((id, drain)) = self.shutdown_reply.lock().expect("shutdown reply").take()
+            && !drain.is_some_and(|drain| drain.aborted.load(Ordering::Acquire))
+        {
             let control = self.hub.control.clone();
             self.hub.replies.spawn(async move {
                 let success = crate::control::settled(&control).await;
@@ -1143,6 +1145,9 @@ impl Connection {
     async fn finish(&self) {
         if self.finished.swap(true, Ordering::SeqCst) {
             return;
+        }
+        if self.hub.abort_drain_on_close(&self.id) {
+            *self.shutdown_reply.lock().expect("shutdown reply") = None;
         }
         self.closed.cancel();
         let attached_sessions = self.attachments.lock().expect("attachments").len();
@@ -2883,12 +2888,19 @@ fn daemon_draining_error() -> RpcError {
     RpcError::app(-32000, "daemon_draining", "Server is draining for shutdown")
 }
 
+pub(crate) struct DrainControl {
+    requester: String,
+    wake: CancellationToken,
+    aborted: AtomicBool,
+}
+
 #[derive(Default)]
 pub(crate) enum ShutdownAdmission {
     #[default]
     Open,
-    Draining(CancellationToken),
+    Draining(Arc<DrainControl>),
     ClosingForIdle,
+    ClosingForDrain,
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IdleBusy {
@@ -3108,22 +3120,89 @@ impl ConnectionHub {
         *admission = ShutdownAdmission::ClosingForIdle;
         Ok(())
     }
-    pub(crate) fn begin_drain(&self) -> Option<CancellationToken> {
+    pub(crate) fn begin_drain(
+        &self,
+        requester: &str,
+        index: &AgentIndex,
+        connection_closed: &CancellationToken,
+    ) -> Option<Arc<DrainControl>> {
         let mut admission = self.admission.lock().expect("admission");
         if !matches!(*admission, ShutdownAdmission::Open)
             || crate::control::is_shutdown_requested(&self.control)
+            || connection_closed.is_cancelled()
         {
             return None;
         }
-        let cancel = CancellationToken::new();
-        *admission = ShutdownAdmission::Draining(cancel.clone());
-        Some(cancel)
+        index.begin_drain();
+        let drain = Arc::new(DrainControl {
+            requester: requester.to_owned(),
+            wake: CancellationToken::new(),
+            aborted: AtomicBool::new(false),
+        });
+        *admission = ShutdownAdmission::Draining(drain.clone());
+        Some(drain)
     }
     pub(crate) fn cancel_drain(&self) {
         let admission = self.admission.lock().expect("admission");
-        if let ShutdownAdmission::Draining(cancel) = &*admission {
-            cancel.cancel();
+        if let ShutdownAdmission::Draining(drain) = &*admission {
+            drain.wake.cancel();
         }
+    }
+    pub(crate) fn abort_drain_on_close(&self, requester: &str) -> bool {
+        let mut admission = self.admission.lock().expect("admission");
+        let abort = matches!(
+            &*admission,
+            ShutdownAdmission::Draining(drain)
+                if drain.requester == requester
+                    && !self.closing.is_cancelled()
+                    && !crate::control::is_shutdown_requested(&self.control)
+        );
+        if !abort {
+            return false;
+        }
+        if let ShutdownAdmission::Draining(drain) = &*admission {
+            drain.aborted.store(true, Ordering::Release);
+            drain.wake.cancel();
+        }
+        if let Some(index) = self.ctx.get::<AgentIndex>() {
+            index.abort_drain();
+        }
+        *admission = ShutdownAdmission::Open;
+        true
+    }
+    pub(crate) fn finish_drain(
+        &self,
+        drain: &Arc<DrainControl>,
+        index: &AgentIndex,
+        connection_closed: &CancellationToken,
+    ) -> bool {
+        let mut admission = self.admission.lock().expect("admission");
+        if drain.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        if connection_closed.is_cancelled()
+            && !self.closing.is_cancelled()
+            && !crate::control::is_shutdown_requested(&self.control)
+            && !drain.wake.is_cancelled()
+        {
+            drain.aborted.store(true, Ordering::Release);
+            if matches!(
+                &*admission,
+                ShutdownAdmission::Draining(current) if Arc::ptr_eq(current, drain)
+            ) {
+                index.abort_drain();
+                *admission = ShutdownAdmission::Open;
+            }
+            return false;
+        }
+        if matches!(
+            &*admission,
+            ShutdownAdmission::Draining(current) if Arc::ptr_eq(current, drain)
+        ) {
+            *admission = ShutdownAdmission::ClosingForDrain;
+        }
+        crate::control::request_shutdown(&self.control, false);
+        true
     }
     pub(crate) fn is_draining(&self) -> bool {
         matches!(
@@ -3136,7 +3215,7 @@ impl ConnectionHub {
         match *admission {
             ShutdownAdmission::Open => Ok(admission),
             ShutdownAdmission::Draining(_) => Err(daemon_draining_error()),
-            ShutdownAdmission::ClosingForIdle => {
+            ShutdownAdmission::ClosingForIdle | ShutdownAdmission::ClosingForDrain => {
                 Err(RpcError::wire(-32603, "Server is shutting down"))
             }
         }
@@ -3611,18 +3690,21 @@ impl RpcService {
                     )));
                 }
                 if params.drain {
-                    let drain_cancel = {
+                    let drain = {
                         let mut reply = connection.shutdown_reply.lock().expect("shutdown reply");
                         if reply.is_some() {
                             return Some(Err(RpcError::invalid("Shutdown already requested")));
                         }
-                        let Some(drain_cancel) = connection.hub.begin_drain() else {
+                        let Some(drain) = connection.hub.begin_drain(
+                            &connection.id,
+                            &self.index,
+                            &connection.closed,
+                        ) else {
                             return Some(Err(RpcError::invalid("Shutdown already requested")));
                         };
-                        *reply = Some(id);
-                        drain_cancel
+                        *reply = Some((id, Some(drain.clone())));
+                        drain
                     };
-                    self.index.begin_drain();
                     let timeout = params
                         .drain_timeout_ms
                         .map(Duration::from_millis)
@@ -3631,7 +3713,8 @@ impl RpcService {
                     loop {
                         if self.index.running_sessions() == 0
                             || tokio::time::Instant::now() >= deadline
-                            || drain_cancel.is_cancelled()
+                            || drain.wake.is_cancelled()
+                            || connection.closed.is_cancelled()
                             || crate::control::is_shutdown_requested(&self.control)
                         {
                             break;
@@ -3641,11 +3724,17 @@ impl RpcService {
                         tokio::select! {
                             biased;
                             _ = self.control.closing() => break,
-                            _ = drain_cancel.cancelled() => break,
+                            _ = drain.wake.cancelled() => break,
+                            _ = connection.closed.cancelled() => break,
                             _ = tokio::time::sleep_until(sleep_until) => {}
                         }
                     }
-                    crate::control::request_shutdown(&self.control, false);
+                    if !connection
+                        .hub
+                        .finish_drain(&drain, &self.index, &connection.closed)
+                    {
+                        *connection.shutdown_reply.lock().expect("shutdown reply") = None;
+                    }
                     return None;
                 }
                 if params.if_idle && !params.force {
@@ -3676,7 +3765,7 @@ impl RpcService {
                     if reply.is_some() {
                         return Some(Err(RpcError::invalid("Shutdown already requested")));
                     }
-                    *reply = Some(id);
+                    *reply = Some((id, None));
                     drop(reply);
                     connection.hub.cancel_drain();
                     crate::control::request_shutdown(&self.control, false);

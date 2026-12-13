@@ -232,6 +232,10 @@ fn daemon_start_timeout() -> Duration {
     test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").unwrap_or(DAEMON_START_TIMEOUT)
 }
 
+fn daemon_shutdown_timeout() -> Duration {
+    test_timeout("DIM_TEST_DAEMON_SHUTDOWN_TIMEOUT_MS").unwrap_or(DAEMON_SHUTDOWN_TIMEOUT)
+}
+
 fn start_lock_timeout() -> Duration {
     test_timeout("DIM_TEST_START_LOCK_TIMEOUT_MS").unwrap_or(START_LOCK_TIMEOUT)
 }
@@ -612,7 +616,7 @@ pub async fn shutdown(mut client: Client) -> Result<()> {
     if !client.offers("daemon.shutdown.completed") {
         return Err("Daemon does not support verified shutdown completion; stop the older daemon with its matching CLI before restarting".into());
     }
-    tokio::time::timeout(DAEMON_SHUTDOWN_TIMEOUT, async {
+    tokio::time::timeout(daemon_shutdown_timeout(), async {
         client.rpc("daemon.shutdown", json!({})).await?;
         client.wait_closed().await?;
         Ok::<_, crate::Error>(())
@@ -668,10 +672,11 @@ fn busy_counts(error: &crate::Error) -> Option<BusyCounts> {
     })
 }
 
-async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
-    tokio::time::timeout(DAEMON_SHUTDOWN_TIMEOUT, async {
+async fn shutdown_if_idle(client: &mut Client, accepted: &mut bool) -> Result<IdleShutdown> {
+    tokio::time::timeout(daemon_shutdown_timeout(), async {
         match client.rpc("daemon.shutdown", json!({"ifIdle": true})).await {
             Ok(_) => {
+                *accepted = true;
                 client.wait_closed().await?;
                 Ok(IdleShutdown::Stopped)
             }
@@ -685,16 +690,31 @@ async fn shutdown_if_idle(client: &mut Client) -> Result<IdleShutdown> {
     .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
 }
 
-pub enum StopForUpdate {
+pub enum StopOutcome {
     NoDaemon,
     Stopped,
-    Cancelled,
+    Cancelled {
+        needs_daemon: bool,
+    },
+    Failed {
+        error: crate::Error,
+        needs_daemon: bool,
+    },
 }
 
-async fn shutdown_draining(client: &mut Client, drain_timeout: Duration) -> Result<()> {
+#[derive(Default)]
+struct DrainProgress {
+    accepted: bool,
+}
+
+async fn shutdown_draining(
+    client: &mut Client,
+    drain_timeout: Duration,
+    progress: &mut DrainProgress,
+) -> Result<()> {
     let timeout_ms = u64::try_from(drain_timeout.as_millis()).unwrap_or(u64::MAX);
     tokio::time::timeout(
-        drain_timeout.saturating_add(DAEMON_SHUTDOWN_TIMEOUT),
+        drain_timeout.saturating_add(daemon_shutdown_timeout()),
         async {
             client
                 .rpc(
@@ -702,6 +722,7 @@ async fn shutdown_draining(client: &mut Client, drain_timeout: Duration) -> Resu
                     json!({"drain": true, "drainTimeoutMs": timeout_ms}),
                 )
                 .await?;
+            progress.accepted = true;
             client.wait_closed().await?;
             Ok::<_, crate::Error>(())
         },
@@ -710,100 +731,173 @@ async fn shutdown_draining(client: &mut Client, drain_timeout: Duration) -> Resu
     .map_err(|_| "Daemon shutdown timed out; it is still settling and was not force-killed")?
 }
 
+async fn daemon_alive_after_drain(options: &Options, locale: crate::locale::Locale) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match connect_inner(options, false, locale).await {
+            Ok(Some(_)) => return true,
+            Ok(None) => return false,
+            Err(error) if app_error(&error) == Some("daemon_draining") => {
+                if tokio::time::Instant::now() >= deadline {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 pub async fn stop_for_update(
     options: &Options,
     locale: crate::locale::Locale,
     drain_timeout: Duration,
     signals: &mut crate::plugins::Signals,
-) -> Result<StopForUpdate> {
+) -> StopOutcome {
     let command = invocation(options);
     let mut stop_options = options.clone();
     stop_options.action = crate::args::Action::DaemonStop;
     let linked = tokio::select! {
         biased;
-        () = signals.received() => return Ok(StopForUpdate::Cancelled),
-        linked = connect_inner(&stop_options, false, locale) => linked?,
+        () = signals.received() => return StopOutcome::Cancelled { needs_daemon: false },
+        linked = connect_inner(&stop_options, false, locale) => match linked {
+            Ok(linked) => linked,
+            Err(error) => {
+                return StopOutcome::Failed {
+                    error,
+                    needs_daemon: false,
+                };
+            }
+        },
     };
     let Some(Link { mut client, .. }) = linked else {
-        return Ok(StopForUpdate::NoDaemon);
+        return StopOutcome::NoDaemon;
     };
     if client.offers("daemon.shutdown.drain") {
+        enum DrainWait {
+            Stopped,
+            Cancelled,
+            Failed(crate::Error),
+        }
         let mut stderr = std::io::stderr();
         let interactive = stderr.is_terminal() && !drain_timeout.is_zero();
-        let draining = shutdown_draining(&mut client, drain_timeout);
-        tokio::pin!(draining);
-        let started = tokio::time::Instant::now();
-        let mut progress = tokio::time::interval(Duration::from_millis(120));
-        let mut drew = false;
-        let outcome = loop {
-            tokio::select! {
-                biased;
-                () = signals.received() => break Ok(StopForUpdate::Cancelled),
-                result = &mut draining => break result.map(|()| StopForUpdate::Stopped),
-                _ = progress.tick(), if interactive => {
-                    let elapsed = started.elapsed();
-                    if elapsed < Duration::from_millis(250) {
-                        continue;
-                    }
-                    let frame = ['|', '/', '-', '\\'][(elapsed.as_millis() / 120 % 4) as usize];
-                    let text = format!(
-                        "{frame} Draining active work ({}s / {}s)",
-                        elapsed.as_secs(),
-                        drain_timeout.as_secs()
-                    );
-                    if crossterm::execute!(
-                        stderr,
-                        crossterm::cursor::MoveToColumn(0),
-                        crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
-                        crossterm::style::Print(text),
-                    ).is_ok() {
-                        drew = true;
+        let mut progress = DrainProgress::default();
+        let wait = {
+            let draining = shutdown_draining(&mut client, drain_timeout, &mut progress);
+            tokio::pin!(draining);
+            let started = tokio::time::Instant::now();
+            let mut interval = tokio::time::interval(Duration::from_millis(120));
+            let mut drew = false;
+            let wait = loop {
+                tokio::select! {
+                    biased;
+                    () = signals.received() => break DrainWait::Cancelled,
+                    result = &mut draining => break match result {
+                        Ok(()) => DrainWait::Stopped,
+                        Err(error) => DrainWait::Failed(error),
+                    },
+                    _ = interval.tick(), if interactive => {
+                        let elapsed = started.elapsed();
+                        if elapsed < Duration::from_millis(250) {
+                            continue;
+                        }
+                        let frame = ['|', '/', '-', '\\'][(elapsed.as_millis() / 120 % 4) as usize];
+                        let text = format!(
+                            "{frame} Draining active work ({}s / {}s)",
+                            elapsed.as_secs(),
+                            drain_timeout.as_secs()
+                        );
+                        if crossterm::execute!(
+                            stderr,
+                            crossterm::cursor::MoveToColumn(0),
+                            crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+                            crossterm::style::Print(text),
+                        ).is_ok() {
+                            drew = true;
+                        }
                     }
                 }
+            };
+            if drew {
+                let _ = crossterm::execute!(
+                    stderr,
+                    crossterm::cursor::MoveToColumn(0),
+                    crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
+                );
             }
+            wait
         };
-        if drew {
-            let _ = crossterm::execute!(
-                stderr,
-                crossterm::cursor::MoveToColumn(0),
-                crossterm::terminal::Clear(crossterm::terminal::ClearType::CurrentLine),
-            );
-        }
-        return outcome;
+        drop(client);
+        return match wait {
+            DrainWait::Stopped => StopOutcome::Stopped,
+            DrainWait::Cancelled => StopOutcome::Cancelled {
+                needs_daemon: progress.accepted
+                    || !daemon_alive_after_drain(&stop_options, locale).await,
+            },
+            DrainWait::Failed(error) => StopOutcome::Failed {
+                error,
+                needs_daemon: progress.accepted
+                    || !daemon_alive_after_drain(&stop_options, locale).await,
+            },
+        };
     }
     if !client.offers("daemon.shutdown.ifIdle") {
-        return Err(format!(
-            "The running server is too old to stop safely.\nClose all DimCode windows, run `{command} daemon stop`, then run: {command} update"
-        )
-        .into());
+        return StopOutcome::Failed {
+            error: format!(
+                "The running server is too old to stop safely.\nClose all DimCode windows, run `{command} daemon stop`, then run: {command} update"
+            )
+            .into(),
+            needs_daemon: false,
+        };
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
+        let mut accepted = false;
         let step = tokio::select! {
             biased;
-            () = signals.received() => return Ok(StopForUpdate::Cancelled),
-            step = shutdown_if_idle(&mut client) => step?,
+            () = signals.received() => Some(Err(None)),
+            step = shutdown_if_idle(&mut client, &mut accepted) => Some(step.map_err(Some)),
         };
-        match step {
-            IdleShutdown::Stopped => return Ok(StopForUpdate::Stopped),
-            IdleShutdown::Busy(_) if tokio::time::Instant::now() < deadline => {
+        match step.expect("select yields a branch") {
+            Ok(IdleShutdown::Stopped) => return StopOutcome::Stopped,
+            Ok(IdleShutdown::Busy(_)) if tokio::time::Instant::now() < deadline => {
                 tokio::select! {
                     biased;
-                    () = signals.received() => return Ok(StopForUpdate::Cancelled),
+                    () = signals.received() => {
+                        return StopOutcome::Cancelled { needs_daemon: false };
+                    }
                     () = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
             }
-            IdleShutdown::Busy(counts) => {
+            Ok(IdleShutdown::Busy(counts)) => {
                 let detail = counts.map_or_else(String::new, |counts| {
                     format!(
                         " (clients: {}, attached sessions: {}, running turns: {})",
                         counts.connections, counts.attached_sessions, counts.running
                     )
                 });
-                return Err(format!(
-                    "Other DimCode windows or tasks are using the server{detail}.\nClose them or let them finish, then run: {command} update"
-                )
-                .into());
+                return StopOutcome::Failed {
+                    error: format!(
+                        "Other DimCode windows or tasks are using the server{detail}.\nClose them or let them finish, then run: {command} update"
+                    )
+                    .into(),
+                    needs_daemon: false,
+                };
+            }
+            Err(None) => {
+                drop(client);
+                return StopOutcome::Cancelled {
+                    needs_daemon: accepted,
+                };
+            }
+            Err(Some(error)) => {
+                drop(client);
+                let needs_daemon =
+                    accepted || !daemon_alive_after_drain(&stop_options, locale).await;
+                return StopOutcome::Failed {
+                    error,
+                    needs_daemon,
+                };
             }
         }
     }
@@ -937,7 +1031,8 @@ async fn adopt(
         }));
     }
     let counts = if client.offers("daemon.shutdown.ifIdle") {
-        match shutdown_if_idle(&mut client).await? {
+        let mut accepted = false;
+        match shutdown_if_idle(&mut client, &mut accepted).await? {
             IdleShutdown::Busy(counts) => counts,
             IdleShutdown::Stopped => return Ok(None),
         }
@@ -997,17 +1092,29 @@ async fn connect_negotiating(
     negotiate: bool,
     wait: &mut StartupWait<'_>,
 ) -> Result<Option<Client>> {
-    connect_negotiating_with_features(config, starting, negotiate, wait, &[]).await
+    connect_negotiating_with_features(config, starting, negotiate, false, wait, &[]).await
+}
+
+fn is_transient_closing_error(error: &crate::Error) -> bool {
+    matches!(
+        app_error(error),
+        Some("daemon_draining" | "service_reloading")
+    ) || error
+        .downcast_ref::<RpcError>()
+        .is_some_and(|rpc| rpc.code == -32603 && rpc.message == "Server is shutting down")
+        || error.downcast_ref::<io::Error>().is_some()
 }
 
 async fn connect_negotiating_with_features(
     config: &ConnectionConfig,
     starting: bool,
     negotiate: bool,
+    wait_on_closing: bool,
     wait: &mut StartupWait<'_>,
     features: &[&str],
 ) -> Result<Option<Client>> {
     let mut config = config.clone();
+    let mut closing_extended = false;
     loop {
         let mut client = match Client::open(&config, starting).await {
             Ok(client) => client,
@@ -1019,16 +1126,20 @@ async fn connect_negotiating_with_features(
             }
             Err(error) => return Err(error.into()),
         };
-        let id = client.greet_with_features(features).await?;
-        let greeting = wait.reply(&mut client, id).await;
-        let greeting = match greeting.and_then(|reply| client.complete_hello(reply)) {
-            Err(error) if hello_invalid_params(&error) => {
-                let id = client.greet_without_features().await?;
-                wait.reply(&mut client, id)
-                    .await
-                    .and_then(|reply| client.complete_hello(reply))
+        let greeting = match client.greet_with_features(features).await {
+            Ok(id) => {
+                let greeting = wait.reply(&mut client, id).await;
+                match greeting.and_then(|reply| client.complete_hello(reply)) {
+                    Err(error) if hello_invalid_params(&error) => {
+                        let id = client.greet_without_features().await?;
+                        wait.reply(&mut client, id)
+                            .await
+                            .and_then(|reply| client.complete_hello(reply))
+                    }
+                    other => other,
+                }
             }
-            other => other,
+            Err(error) => Err(error),
         };
         match greeting {
             Ok(_) => return Ok(Some(client)),
@@ -1038,6 +1149,16 @@ async fn connect_negotiating_with_features(
                     && config.protocol_version > CLIENT_PROTOCOL_FLOOR =>
             {
                 config.protocol_version -= 1;
+            }
+            Err(error) if wait_on_closing && is_transient_closing_error(&error) => {
+                if !closing_extended && test_timeout("DIM_TEST_DAEMON_START_TIMEOUT_MS").is_none() {
+                    wait.rebind(DAEMON_SHUTDOWN_TIMEOUT.saturating_add(DAEMON_START_TIMEOUT));
+                    closing_extended = true;
+                }
+                if wait.expired() {
+                    return Err(error);
+                }
+                tokio::time::sleep(STARTUP_POLL).await;
             }
             Err(error) => return Err(error),
         }
@@ -1197,9 +1318,15 @@ pub(crate) async fn connect_local_with_features(
     } else {
         None
     };
-    let found =
-        connect_negotiating_with_features(&connection, false, negotiate, &mut wait, features)
-            .await?;
+    let found = connect_negotiating_with_features(
+        &connection,
+        false,
+        negotiate,
+        start,
+        &mut wait,
+        features,
+    )
+    .await?;
     if let Some(client) = found
         && let Some(link) = adopt(
             client,
@@ -1323,9 +1450,15 @@ pub(crate) async fn connect_local_with_features(
     let mut child: Option<std::process::Child> = None;
     let mut poll = Duration::from_millis(5);
     loop {
-        if let Some(client) =
-            connect_negotiating_with_features(&connection, true, negotiate, &mut wait, features)
-                .await?
+        if let Some(client) = connect_negotiating_with_features(
+            &connection,
+            true,
+            negotiate,
+            false,
+            &mut wait,
+            features,
+        )
+        .await?
         {
             match adopt(
                 client,

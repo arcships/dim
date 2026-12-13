@@ -182,6 +182,24 @@ async fn open_tui(
     }
 }
 
+async fn ensure_replacement_daemon(
+    options: &Options,
+    command: &str,
+    stopped: bool,
+    launcher: Option<&std::path::Path>,
+) {
+    if !stopped {
+        return;
+    }
+    let started = match launcher {
+        Some(launcher) => client::start_replacement_daemon(options, launcher).await,
+        None => Err("the update produced no launcher to start the replacement server".to_owned()),
+    };
+    if let Err(error) = started {
+        eprintln!("Could not start the App Server: {error}. Start it with: {command} daemon start");
+    }
+}
+
 async fn update_after_tui(
     options: &Options,
     locale: locale::Locale,
@@ -206,20 +224,6 @@ async fn update_after_tui(
         &mut signals,
     )
     .await;
-    let restore_daemon = async |stopped: bool, launcher: Option<&std::path::Path>| {
-        if !stopped {
-            return;
-        }
-        let started = match launcher {
-            Some(launcher) => client::start_replacement_daemon(options, launcher).await,
-            None => Err("the update produced no launcher to start the replacement server".into()),
-        };
-        if let Err(error) = started {
-            eprintln!(
-                "Could not start the App Server: {error}. Start it with: {command} daemon start"
-            );
-        }
-    };
     match run.outcome {
         update::OrchestratedOutcome::Updated => {
             if let Some(launcher) = run.restart_launcher {
@@ -232,28 +236,58 @@ async fn update_after_tui(
                 ) {
                     Ok(code) => Ok(code),
                     Err(error) => {
-                        restore_daemon(run.stopped_daemon, Some(&launcher)).await;
+                        ensure_replacement_daemon(
+                            options,
+                            &command,
+                            run.stopped_daemon,
+                            Some(&launcher),
+                        )
+                        .await;
                         Err(error)
                     }
                 }
             } else {
-                restore_daemon(run.stopped_daemon, run.launcher.as_deref()).await;
+                ensure_replacement_daemon(
+                    options,
+                    &command,
+                    run.stopped_daemon,
+                    run.launcher.as_deref(),
+                )
+                .await;
                 eprintln!("Start {command} again to use the new version.");
                 resume(0)
             }
         }
         update::OrchestratedOutcome::Cancelled(_) => {
-            restore_daemon(run.stopped_daemon, run.launcher.as_deref()).await;
+            ensure_replacement_daemon(
+                options,
+                &command,
+                run.stopped_daemon,
+                run.launcher.as_deref(),
+            )
+            .await;
             eprintln!("Update cancelled. To update later, run: {command} update");
             resume(130)
         }
         update::OrchestratedOutcome::FailedStop(error) => {
-            restore_daemon(run.stopped_daemon, run.launcher.as_deref()).await;
+            ensure_replacement_daemon(
+                options,
+                &command,
+                run.stopped_daemon,
+                run.launcher.as_deref(),
+            )
+            .await;
             eprintln!("Could not update: {error}");
             resume(1)
         }
         update::OrchestratedOutcome::FailedInstall(error) => {
-            restore_daemon(run.stopped_daemon, run.launcher.as_deref()).await;
+            ensure_replacement_daemon(
+                options,
+                &command,
+                run.stopped_daemon,
+                run.launcher.as_deref(),
+            )
+            .await;
             eprintln!("Error: {error}");
             eprintln!("To try again, run: {command} update");
             resume(1)
@@ -878,19 +912,13 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
             drain_timeout.unwrap_or(update::DEFAULT_DRAIN_TIMEOUT)
         };
         let run = update::run_orchestrated(&options, locale, timeout, &command, &mut signals).await;
-        if run.stopped_daemon {
-            let started = match run.launcher {
-                Some(launcher) => client::start_replacement_daemon(&options, &launcher).await,
-                None => Err(
-                    "the update produced no launcher to start the replacement server".to_owned(),
-                ),
-            };
-            if let Err(error) = started {
-                eprintln!(
-                    "Could not start the App Server: {error}. Start it with: {command} daemon start"
-                );
-            }
-        }
+        ensure_replacement_daemon(
+            &options,
+            &command,
+            run.stopped_daemon,
+            run.launcher.as_deref(),
+        )
+        .await;
         return match run.outcome {
             update::OrchestratedOutcome::Updated => Ok(0),
             update::OrchestratedOutcome::Cancelled(error)

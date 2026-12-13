@@ -1216,3 +1216,90 @@ async fn daemon_shutdown_and_drain_do_not_emit_session_closed_to_attached_client
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drain_shutdown_aborts_when_requester_disconnects_and_leaves_daemon_open() {
+    let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
+    let mut viewer = Client::new_version(&server, false, 3).await;
+    let created = viewer.rpc("session.create", create(json!(["wait"]))).await;
+    assert_ok(&created);
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &viewer
+            .rpc("session.attach", json!({"sessionId": sid}))
+            .await,
+    );
+    assert_ok(
+        &viewer
+            .rpc(
+                "session.submit",
+                json!({"sessionId": sid, "branchId": "main", "text": "tool:wait {\"millis\":800,\"text\":\"survived\"}"}),
+            )
+            .await,
+    );
+
+    let mut drainer = Client::new_version(&server, false, 3).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let listed = drainer.rpc("session.summaries", json!({})).await;
+        if listed["result"][0]["running"] == json!(true) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{listed}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let _drain_id = drainer
+        .send(
+            "daemon.shutdown",
+            json!({"drain": true, "drainTimeoutMs": 30000}),
+        )
+        .await;
+    let admitted = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rejected = viewer.rpc("session.create", create(json!([]))).await;
+        if rejected["error"]["data"]["appError"] == "daemon_draining" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < admitted, "{rejected}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    drop(drainer);
+
+    let reopened = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let created = viewer.rpc("session.create", create(json!([]))).await;
+        if created.get("result").is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < reopened,
+            "drain did not abort after requester disconnected: {created}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut newcomer = Client::new_version(&server, false, 3).await;
+    assert_ok(&newcomer.rpc("daemon.ping", json!({})).await);
+
+    loop {
+        let value = viewer.notice("session.event").await;
+        if value["params"]["event"]["type"] == "turn" && value["params"]["event"]["name"] == "end" {
+            assert_eq!(
+                value["params"]["event"]["data"]["status"], "completed",
+                "{value}"
+            );
+            break;
+        }
+    }
+
+    assert_ok(&newcomer.rpc("daemon.shutdown", json!({})).await);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), server.join())
+            .await
+            .expect("daemon should shut down cleanly after aborted drain")
+            .unwrap(),
+        ShutdownReason::Graceful
+    );
+}
