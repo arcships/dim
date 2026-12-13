@@ -27,7 +27,8 @@ type SearchHook = std::convert::Infallible;
 const SEARCH_RESULT_BYTE_LIMIT: usize = 2 * 1024 * 1024;
 const SEARCH_MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
 const SEARCH_MAX_RESULTS: u64 = 100;
-const GREP_MAX_MATCHES_PER_FILE: usize = 5;
+const GREP_DEFAULT_MATCHES_PER_FILE: usize = 10;
+const GREP_MAX_MATCHES_PER_FILE: usize = 100;
 const GREP_MAX_CONTEXT_LINES: u64 = 10;
 const GLOB_QUERY_MAX_LENGTH: usize = 256;
 const GLOB_DEADLINE: Duration = Duration::from_millis(5_000);
@@ -72,14 +73,14 @@ pub(super) fn grep_definition() -> Value {
     let context = |description: &str| json!({ "type": "number", "minimum": 0, "maximum": 10, "description": description });
     json!({
         "name": "grep",
-        "description": "Search file contents with smart-case regex or literal matching. Returns a bounded preview with at most 5 matches per file.",
+        "description": "Search file contents with smart-case regex or literal matching. Returns a bounded preview with at most 10 matches per file; raise it with matchesPerFile.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "pattern": {
                     "type": "string",
-                    "description": "Regex pattern to search for using smart case. Results are a bounded preview with at most 5 matches per file. Narrow path or include when truncated. Use literal=true for plain text.",
+                    "description": "Regex pattern to search for using smart case. Results are a bounded preview with at most 10 matches per file. Narrow path or include when truncated. Use literal=true for plain text.",
                 },
                 "path": {
                     "type": "string",
@@ -114,6 +115,10 @@ pub(super) fn grep_definition() -> Value {
                 "limit": {
                     "type": "integer",
                     "description": "Optional preview record limit from 1 to 100. A value outside that range is clamped, and the result states the limit it used.",
+                },
+                "matchesPerFile": {
+                    "type": "integer",
+                    "description": "Optional matches-per-file cap from 1 to 100. Defaults to 10. A value outside that range is clamped, and the result states the cap it used.",
                 },
                 "multiline": {
                     "type": "boolean",
@@ -592,6 +597,8 @@ struct GrepRequest {
     literal: bool,
     limit: usize,
     clamped_limit: Option<i64>,
+    matches_per_file: usize,
+    clamped_matches_per_file: Option<i64>,
     timeout_ms: u64,
 }
 
@@ -651,6 +658,8 @@ fn normalize_grep_input(input: &JsonObject) -> Result<GrepRequest, SearchError> 
     let multiline = flag(field(input, "multiline"), "multiline")?;
     let literal = flag(field(input, "literal"), "literal")?;
     let (limit, clamped_limit) = preview_limit(field(input, "limit"))?;
+    let (matches_per_file, clamped_matches_per_file) =
+        matches_per_file_limit(field(input, "matchesPerFile"))?;
     let timeout_ms = match field(input, "timeoutMs") {
         None => GREP_DEFAULT_TIMEOUT_MS,
         Some(value) => match safe_integer(value) {
@@ -674,8 +683,20 @@ fn normalize_grep_input(input: &JsonObject) -> Result<GrepRequest, SearchError> 
         literal,
         limit,
         clamped_limit,
+        matches_per_file,
+        clamped_matches_per_file,
         timeout_ms,
     })
+}
+
+fn matches_per_file_limit(value: Option<&Value>) -> Result<(usize, Option<i64>), SearchError> {
+    let Some(value) = value else {
+        return Ok((GREP_DEFAULT_MATCHES_PER_FILE, None));
+    };
+    let requested =
+        safe_integer(value).ok_or_else(|| input_error("matchesPerFile must be an integer"))?;
+    let limit = requested.clamp(1, GREP_MAX_MATCHES_PER_FILE as i64);
+    Ok((limit as usize, (limit != requested).then_some(requested)))
 }
 
 static LOOKBEHIND: LazyLock<regex::Regex> =
@@ -971,7 +992,11 @@ fn run_grep(
     results.truncated |=
         results.matches.len() >= request.limit || results.files.len() >= request.limit;
     let duration = started.elapsed().as_millis() as u64;
-    let notice = limit_notice(request.clamped_limit, request.limit);
+    let notice = format!(
+        "{}{}",
+        matches_per_file_notice(request.clamped_matches_per_file, request.matches_per_file),
+        limit_notice(request.clamped_limit, request.limit)
+    );
     Ok(match request.mode {
         OutputMode::Content => succeeded(
             format!(
@@ -988,7 +1013,7 @@ fn run_grep(
         OutputMode::Files => succeeded(
             format!(
                 "{notice}{}",
-                format_files(&results.files, results.truncated)
+                format_files(&results.files, results.truncated, request.matches_per_file)
             ),
             json!({
                 "files": results.files,
@@ -1121,7 +1146,7 @@ impl FileSearch<'_> {
         let haystack = text.as_bytes();
         let mut found = Vec::new();
         let mut at = 0;
-        while at <= haystack.len() && found.len() < GREP_MAX_MATCHES_PER_FILE {
+        while at <= haystack.len() && found.len() < self.request.matches_per_file {
             self.active.check()?;
             let Ok(Some(found_match)) = self.matcher.find_at(haystack, at) else {
                 break;
@@ -1147,7 +1172,7 @@ impl FileSearch<'_> {
                 found_match.end()
             };
         }
-        if found.len() >= GREP_MAX_MATCHES_PER_FILE {
+        if found.len() >= self.request.matches_per_file {
             results.truncated = true;
         }
         if self.request.mode == OutputMode::Files {
@@ -1336,7 +1361,7 @@ impl FileSink<'_> {
                 }
             }
         }
-        if self.raw >= GREP_MAX_MATCHES_PER_FILE {
+        if self.raw >= self.request.matches_per_file {
             self.commit_prefix()?;
             return Ok(true);
         }
@@ -1439,7 +1464,15 @@ fn format_content(matches: &[ContentMatch], line_numbers: bool, truncated: bool)
     format!("{heading}\n\n{}", lines.join("\n"))
 }
 
-fn format_files(files: &[FileCount], truncated: bool) -> String {
+fn matches_per_file_notice(clamped: Option<i64>, matches_per_file: usize) -> String {
+    clamped.map_or_else(String::new, |requested| {
+        format!(
+            "Requested matchesPerFile {requested} is outside 1 to {GREP_MAX_MATCHES_PER_FILE}; using {matches_per_file}.\n\n"
+        )
+    })
+}
+
+fn format_files(files: &[FileCount], truncated: bool, matches_per_file: usize) -> String {
     let heading = if truncated {
         format!(
             "Matched at least {0} files in {0} shown files. More matches may remain; narrow path or include and retry.",
@@ -1457,7 +1490,7 @@ fn format_files(files: &[FileCount], truncated: bool) -> String {
     let lines: Vec<String> = files
         .iter()
         .map(|file| {
-            let plus = if file.match_count == GREP_MAX_MATCHES_PER_FILE {
+            let plus = if file.match_count >= matches_per_file {
                 "+"
             } else {
                 ""

@@ -2204,19 +2204,19 @@ async fn grep_matches_the_ripgrep_runner() {
     files.dedup();
     files.sort();
     assert_eq!(files, [".hidden.ts", "visible.ts"]);
-    assert_eq!(structured(&found)["truncated"], true);
+    assert_eq!(structured(&found)["truncated"], false);
     assert_eq!(
         matches
             .iter()
             .filter(|row| row["file"] == "visible.ts")
             .count(),
-        5
+        7
     );
     assert_eq!(
         ok(&found),
-        "Matched at least 6 records in 2 shown files. More matches may remain; narrow path or include and retry.\n\n\
+        "Matched 8 records in 2 shown files. Not truncated.\n\n\
          .hidden.ts\n  1| needle hidden\n\
-         visible.ts\n  1| needle visible 0\n  2| needle visible 1\n  3| needle visible 2\n  4| needle visible 3\n  5| needle visible 4"
+         visible.ts\n  1| needle visible 0\n  2| needle visible 1\n  3| needle visible 2\n  4| needle visible 3\n  5| needle visible 4\n  6| needle visible 5\n  7| needle visible 6"
     );
 
     let large = workspace
@@ -2335,6 +2335,66 @@ async fn grep_matches_the_ripgrep_runner() {
         assert_eq!(code(&rejected), "invalid_input");
         assert_eq!(text(&rejected), message);
     }
+}
+
+#[tokio::test]
+async fn grep_per_file_cap_defaults_to_ten_and_accepts_an_override() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    let body: String = (0..12).map(|i| format!("needle {i}\n")).collect();
+    workspace.put("needles.txt", body.as_bytes());
+
+    let default_cap = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "needles.txt" }),
+        )
+        .await;
+    assert_eq!(
+        structured(&default_cap)["matches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+    assert_eq!(structured(&default_cap)["truncated"], true);
+
+    let raised = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "needles.txt", "matchesPerFile": 20 }),
+        )
+        .await;
+    assert_eq!(structured(&raised)["matches"].as_array().unwrap().len(), 12);
+    assert_eq!(structured(&raised)["truncated"], false);
+
+    let clamped = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "needles.txt", "matchesPerFile": 0 }),
+        )
+        .await;
+    assert_eq!(structured(&clamped)["matches"].as_array().unwrap().len(), 1);
+    assert!(
+        ok(&clamped).starts_with(
+            "Requested matchesPerFile 0 is outside 1 to 100; using 1.\n\nMatched at least 1 records in 1 shown files. More matches may remain; narrow path or include and retry.\n\n"
+        ),
+        "{}",
+        ok(&clamped)
+    );
+
+    let rejected = workspace
+        .call(
+            &reads,
+            "grep",
+            json!({ "pattern": "needle", "path": "needles.txt", "matchesPerFile": 1.5 }),
+        )
+        .await;
+    assert_eq!(code(&rejected), "invalid_input");
+    assert_eq!(text(&rejected), "matchesPerFile must be an integer");
 }
 
 #[tokio::test]
