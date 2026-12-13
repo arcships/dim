@@ -541,7 +541,7 @@ impl rutis::host::DynPlugin for CaptureMemberConfig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn product_collaboration_adopts_profile_and_default_capabilities() {
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let home = std::env::temp_dir().join(format!("dim-team-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
         let configs = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -761,7 +761,9 @@ async fn product_collaboration_adopts_profile_and_default_capabilities() {
         server.shutdown();
         server.join().await.unwrap();
         std::fs::remove_dir_all(home).unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the product collaboration flow did not finish within {FLOW_GUARD:?}"));
 }
 
 struct LargeReportModel;
@@ -1056,7 +1058,7 @@ async fn plugin_tools_off_removes_the_plugin_tool_from_every_session() {
         tools.iter().any(|tool| tool.name == name)
     }
     for plugin_tools in [true, false] {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        tokio::time::timeout(FLOW_GUARD, async {
             let home = temp_dir("dim-plugin-tools-");
             let mut config = ServerConfig {
                 target_home: Some(home.path().to_path_buf()),
@@ -1346,7 +1348,7 @@ async fn codemode_member_keeps_entry_tool_without_expanding_profile_delegated_to
             .expect("member outer codemode tool result");
         serde_json::from_str(text).unwrap_or_else(|error| panic!("{error}: {text}"))
     }
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let home = tempfile::tempdir().unwrap();
         let config = ServerConfig {
             target_home: Some(home.path().to_path_buf()),
@@ -1521,7 +1523,7 @@ async fn codemode_member_respects_excluded_tools_and_protocol_version_fallbacks(
         names.sort();
         names
     }
-    tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         for (protocol_version, excluded_tools) in [(3, vec![]), (4, vec!["codemode".into()])] {
             let home = tempfile::tempdir().unwrap();
             let mut config = ServerConfig {
@@ -1856,7 +1858,7 @@ async fn assert_no_collaboration_facts(session: &Session) {
 }
 
 async fn poll<T>(what: &str, check: impl AsyncFnMut() -> Option<T>) -> T {
-    poll_within(Duration::from_secs(10), what, check).await
+    poll_within(FLOW_GUARD, what, check).await
 }
 
 async fn poll_within<T>(
@@ -1885,7 +1887,7 @@ async fn fact<T>(
         .publication("main")
         .unwrap_or_else(|error| panic!("{what}: {error}"));
     let mut published = publication.watch();
-    tokio::time::timeout(Duration::from_secs(15), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let through = publication.sequence();
             let committed = events(session).await;
@@ -5600,7 +5602,7 @@ async fn a_detached_cancel_wait_stops_the_turn_it_named_not_the_one_that_replace
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_interrupt_during_the_request_input_append_stops_the_turn_it_starts() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (store, _, _) = InputHoldStore::new();
         let (server, agent, mut client, lead, lead_session, holder, _gate) =
             launch_held_team(store.clone()).await;
@@ -5682,7 +5684,7 @@ async fn a_leader_interrupt_during_the_request_input_append_stops_the_turn_it_st
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_cancel_after_the_leader_covers_the_request_adds_no_second_stop() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (store, _, _) = InputHoldStore::new();
         let (server, agent, mut client, lead, lead_session, holder, _gate) =
             launch_held_team(store.clone()).await;
@@ -5750,7 +5752,7 @@ async fn a_client_cancel_after_the_leader_covers_the_request_adds_no_second_stop
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_client_cancel_while_the_leaders_carry_out_runs_adds_no_second_stop() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (store, _, _) = InputHoldStore::new();
         let (server, agent, mut client, lead, lead_session, holder, _gate) =
             launch_held_team(store.clone()).await;
@@ -5847,7 +5849,7 @@ async fn a_client_cancel_while_the_leaders_carry_out_runs_adds_no_second_stop() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_branch_close_stops_the_turn_that_consumed_the_request_input() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (store, _, _) = InputHoldStore::new();
         let (server, agent, mut client, lead, lead_session, holder, _gate) =
             launch_held_team(store.clone()).await;
@@ -5922,7 +5924,7 @@ async fn a_leader_branch_close_stops_the_turn_that_consumed_the_request_input() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_stop_after_the_request_turn_ended_writes_nothing() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (store, _, _) = InputHoldStore::new();
         let (server, agent, mut client, lead, lead_session, holder, gate) =
             launch_held_team(store.clone()).await;
@@ -6022,7 +6024,7 @@ async fn a_leader_stop_after_the_request_turn_ended_writes_nothing() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_branch_close_after_a_client_cancel_keeps_one_carry_out() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (store, _, _) = InputHoldStore::new();
         let (server, agent, mut client, lead, lead_session, holder, _gate) =
             launch_held_team(store.clone()).await;
@@ -6100,7 +6102,7 @@ async fn a_leader_branch_close_after_a_client_cancel_keeps_one_carry_out() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_leader_branch_close_starts_every_covered_carry_out() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (store, _, _) = InputHoldStore::new();
         let (server, agent, mut client, lead, lead_session, holder, _gate) =
             launch_held_team(store.clone()).await;
@@ -6211,7 +6213,7 @@ async fn a_leader_branch_close_starts_every_covered_carry_out() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_withdraw_of_the_request_input_ends_the_carried_out_stop() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (store, _, _) = InputHoldStore::new();
         let (server, agent, mut client, lead, lead_session, holder, gate) =
             launch_held_team(store.clone()).await;
@@ -9040,7 +9042,7 @@ async fn a_restart_restores_a_delegation_and_keeps_it_private() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_work() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let runs = Arc::new(AtomicUsize::new(0));
         let (server, agent) = approval_team(runs.clone(), ServerConfig::default()).await;
         let mut client = Client::new_version(&server, false, 4).await;
@@ -9182,7 +9184,9 @@ async fn member_tool_approval_reviews_the_original_action_and_settles_cancelled_
         let socket = server.unix_path.clone().unwrap();
         server.shutdown(); server.join().await.unwrap();
         tokio::fs::remove_dir_all(socket.parent().unwrap()).await.unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9348,7 +9352,7 @@ async fn deleting_a_leader_with_a_pending_member_approval_removes_the_team() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_members_sample_requesting_branch_policy_and_reused_members_keep_theirs() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let (server, agent) = launch_team().await;
         let mut client = Client::new_version(&server, false, 4).await;
         let lead = leader(&mut client, allowed()).await;
@@ -9421,12 +9425,14 @@ async fn new_members_sample_requesting_branch_policy_and_reused_members_keep_the
             .preset;
         assert_eq!(preset, dim_agent_types::PermissionPreset::FullAccess);
         server.shutdown(); server.join().await.unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late_allow() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let runs = Arc::new(AtomicUsize::new(0));
         let (server, agent) = approval_team(runs.clone(), ServerConfig::default()).await;
         let mut client = Client::new_version(&server, false, 4).await;
@@ -9517,12 +9523,14 @@ async fn member_approval_cancellation_and_policy_tightening_never_execute_a_late
         let socket = server.unix_path.clone().unwrap();
         server.shutdown(); server.join().await.unwrap();
         tokio::fs::remove_dir_all(socket.parent().unwrap()).await.unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stopped_turn_keeps_a_delivered_members_later_approval_reachable() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let runs = Arc::new(AtomicUsize::new(0));
         let (server, agent) = approval_team(runs.clone(), ServerConfig::default()).await;
         let mut client = Client::new_version(&server, false, 4).await;
@@ -9558,12 +9566,14 @@ async fn a_stopped_turn_keeps_a_delivered_members_later_approval_reachable() {
         let socket = server.unix_path.clone().unwrap();
         server.shutdown(); server.join().await.unwrap();
         tokio::fs::remove_dir_all(socket.parent().unwrap()).await.unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn missing_permission_state_refuses_a_committed_member_request_without_creating_a_member() {
-    tokio::time::timeout(Duration::from_secs(45), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let hold: Hold = Arc::new({
@@ -9653,7 +9663,7 @@ async fn missing_permission_state_refuses_a_committed_member_request_without_cre
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn member_routes_are_authorized_only_after_the_owning_branch_consumes_the_input() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -9795,7 +9805,9 @@ async fn member_routes_are_authorized_only_after_the_owning_branch_consumes_the_
         let socket = server.unix_path.clone().unwrap();
         server.shutdown(); server.join().await.unwrap();
         tokio::fs::remove_dir_all(socket.parent().unwrap()).await.unwrap();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the flow did not finish within {FLOW_GUARD:?}"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

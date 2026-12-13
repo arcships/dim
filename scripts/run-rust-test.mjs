@@ -8,8 +8,10 @@ import {dirname} from 'node:path';
 const [artifacts,target,...args]=process.argv.slice(2);
 assert(artifacts&&target,'Usage: node scripts/run-rust-test.mjs ARTIFACTS TARGET|--workspace [TEST_ARGUMENTS...]');
 const workspace=target==='--workspace';
-const timeout=Number(process.env.DIM_TEST_TIMEOUT_MS??600_000);
-assert(Number.isSafeInteger(timeout)&&timeout>0,'DIM_TEST_TIMEOUT_MS must be a positive integer');
+const idleTimeout=Number(process.env.DIM_TEST_TIMEOUT_MS??600_000);
+const wallTimeout=Number(process.env.DIM_TEST_WALL_TIMEOUT_MS??3_600_000);
+for(const [name,value] of [['DIM_TEST_TIMEOUT_MS',idleTimeout],['DIM_TEST_WALL_TIMEOUT_MS',wallTimeout]])
+  assert(Number.isSafeInteger(value)&&value>0,`${name} must be a positive integer`);
 const defaultJobs=Math.max(3,Math.min(8,Math.floor(availableParallelism()/3)));
 const jobs=workspace?Number(process.env.DIM_TEST_JOBS??defaultJobs):1;
 assert(Number.isSafeInteger(jobs)&&jobs>0,'DIM_TEST_JOBS must be a positive integer');
@@ -20,6 +22,8 @@ function captureOff(args){
   if(options.includes('--nocapture')) return args;
   return separator<0?[...options,'--nocapture']:[...options,'--nocapture',...args.slice(separator)];
 }
+/** libtest repeats this line for a test that keeps running; it says nothing about progress, so it never counts as output. */
+const SLOW_TEST_NOTICE=/^test .* has been running for over \d+ seconds\s*$/;
 const matches=readFileSync(artifacts,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line))
   .filter(record=>record.reason==='compiler-artifact'&&record.profile.test&&record.executable&&(workspace||record.target.name===target));
 if(workspace){
@@ -68,6 +72,13 @@ function terminate(child){
     }
   }
 }
+/** Forwards a target's stream and reports every write that is not a slow-test notice as proof the target is alive. */
+function forward(source,sink,alive){
+  source.on('data',chunk=>{
+    if(!SLOW_TEST_NOTICE.test(chunk.toString())) alive();
+    sink.write(chunk);
+  });
+}
 for(const [signal,code] of [['SIGINT',130],['SIGTERM',143]]){
   process.once(signal,()=>{
     stopping=true;
@@ -81,24 +92,26 @@ await Promise.all(Array.from({length:Math.min(jobs,matches.length)},async()=>{
     const started=performance.now();
     const label=`${record.target.name} (${dirname(record.manifest_path)})`;
     console.error(`[test] START ${label}`);
-    const child=spawn(record.executable,captureOff(args),{cwd:dirname(record.manifest_path),stdio:workspace?['ignore','inherit','inherit']:'inherit',detached:process.platform!=='win32'});
+    const child=spawn(record.executable,captureOff(args),{cwd:dirname(record.manifest_path),stdio:[workspace?'ignore':'inherit','pipe','pipe'],detached:process.platform!=='win32'});
     active.add(child);
     let timedOut=false;
-    const timer=setTimeout(()=>{
-      timedOut=true;
-      console.error(`[test] TIMEOUT ${label} after ${timeout}ms`);
-      terminate(child);
-    },timeout);
+    let expired='';
+    const idle=setTimeout(()=>{timedOut=true;expired=` after ${idleTimeout}ms without output`;terminate(child);},idleTimeout);
+    const wall=setTimeout(()=>{timedOut=true;expired=` after ${wallTimeout}ms`;terminate(child);},wallTimeout);
+    forward(child.stdout,process.stdout,()=>{if(!timedOut) idle.refresh();});
+    forward(child.stderr,process.stderr,()=>{if(!timedOut) idle.refresh();});
     try{
       const [code,signal]=await once(child,'close');
       const result=timedOut?124:code??1;
+      if(timedOut) console.error(`[test] TIMEOUT ${label}${expired}`);
       console.error(`[test] END ${label}: exit=${result}, signal=${signal??'none'}, ${(performance.now()-started).toFixed(0)}ms`);
       status ||= result;
     }catch(error){
       console.error(`[test] ERROR ${label}: ${error.message}`);
       status ||= 1;
     }finally{
-      clearTimeout(timer);
+      clearTimeout(idle);
+      clearTimeout(wall);
       terminate(child);
       active.delete(child);
     }

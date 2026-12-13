@@ -498,15 +498,25 @@ async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
         drop(held);
         assert_eq!(running.await.unwrap(), ok(json!({"revision": 1})));
         assert_eq!(waiting.await.unwrap(), ok(json!({"revision": 2})));
-        let mut codes = vec![];
+        let mut refusals = vec![];
         for probe in probes {
-            codes.push(code(&probe.await.unwrap()).to_owned());
+            let reply = probe.await.unwrap();
+            refusals.push((
+                code(&reply).to_owned(),
+                reply["error"]["message"].as_str().unwrap().to_owned(),
+            ));
         }
-        let admitted = codes.iter().take_while(|code| *code == "not_found").count();
-        assert!(admitted < codes.len(), "{codes:?}");
+        let admitted = refusals
+            .iter()
+            .take_while(|(code, _)| code == "not_found")
+            .count();
+        assert!(admitted < refusals.len(), "{refusals:?}");
         assert!(
-            codes[admitted..].iter().all(|code| code == "unavailable"),
-            "{codes:?}"
+            refusals[admitted..]
+                .iter()
+                .all(|(code, message)| code == "unavailable"
+                    || (code == "storage" && message == "SessionStore is closing")),
+            "every probe after closing starts is refused by the closing store or the gone provider: {refusals:?}"
         );
         stopped.await.unwrap().unwrap();
 

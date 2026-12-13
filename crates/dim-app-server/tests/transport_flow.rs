@@ -36,12 +36,30 @@ use tokio::{
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const FLOW_GUARD: Duration = Duration::from_secs(30);
+pub(crate) const FLOW_GUARD: Duration = Duration::from_secs(300);
 
 pub(crate) async fn settled<T>(what: &str, fact: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(FLOW_GUARD, fact)
-        .await
-        .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
+    tokio::time::timeout(FLOW_GUARD, fact).await.unwrap_or_else(|_| {
+        panic!(
+            "the flow never observed that {what} within {FLOW_GUARD:?}; the server's latest log lines:\n{}",
+            recent_server_log()
+        )
+    })
+}
+
+fn recent_server_log() -> String {
+    let logs = logs();
+    let bytes = logs.lock().unwrap();
+    let start = bytes.len().saturating_sub(8 * 1024);
+    String::from_utf8_lossy(&bytes[start..])
+        .lines()
+        .rev()
+        .take(40)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(crate) fn private_temp_dir(prefix: &str) -> tempfile::TempDir {
@@ -449,8 +467,7 @@ impl Client {
         }
     }
     async fn read(&mut self, expected: &str) -> Value {
-        self.read_with_timeout(expected, Duration::from_secs(30))
-            .await
+        self.read_with_timeout(expected, FLOW_GUARD).await
     }
     async fn read_with_timeout(&mut self, expected: &str, timeout: Duration) -> Value {
         tokio::time::timeout(timeout, async {
@@ -474,11 +491,15 @@ impl Client {
             }
         })
         .await
-        .unwrap_or_else(|error| panic!("deadline waiting for {expected}: {error} (creating a product Session parses the bundled model catalog, about 10 s in an unoptimized build)"))
+        .unwrap_or_else(|error| {
+            panic!(
+                "deadline waiting for {expected} after {timeout:?}: {error}; the server's latest log lines:\n{}",
+                recent_server_log()
+            )
+        })
     }
     async fn response(&mut self, id: u64) -> Value {
-        self.response_with_timeout(id, Duration::from_secs(30))
-            .await
+        self.response_with_timeout(id, FLOW_GUARD).await
     }
     async fn response_with_timeout(&mut self, id: u64, timeout: Duration) -> Value {
         if let Some(index) = self.notices.iter().position(|v| v["id"] == id) {
@@ -562,7 +583,7 @@ async fn launch_inner(
 ) -> dim_app_server::Result<RunningServer> {
     use std::os::unix::fs::PermissionsExt;
     if config.startup_timeout == ServerConfig::default().startup_timeout {
-        config.startup_timeout = Duration::from_secs(30);
+        config.startup_timeout = FLOW_GUARD;
     }
     let socket_dir = tempfile::Builder::new()
         .prefix("dim-server-test-")

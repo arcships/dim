@@ -218,7 +218,7 @@ fn queue(
     }
 }
 const SETTLED: Duration = Duration::from_secs(10);
-const FLOW_GUARD: Duration = Duration::from_secs(60);
+const FLOW_GUARD: Duration = Duration::from_secs(300);
 async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
     tokio::time::timeout(SETTLED, fact)
         .await

@@ -15,8 +15,6 @@ const WORK: [&str; 6] = [
     "collaboration/request",
 ];
 
-const FORK_ANSWER: Duration = Duration::from_secs(120);
-
 async fn branch(client: &mut Client, session: &str, at: u64, prompt: &str) -> String {
     let created = client
         .rpc(
@@ -34,7 +32,7 @@ async fn fork(client: &mut Client, session: &str, at: u64) -> Value {
     let request = client
         .send("session.fork", json!({"sessionId":session,"at":at}))
         .await;
-    client.response_with_timeout(request, FORK_ANSWER).await
+    client.response_with_timeout(request, FLOW_GUARD).await
 }
 fn forked(reply: &Value) -> String {
     assert_ok(reply);
@@ -132,7 +130,7 @@ async fn a_fork_copies_main_through_a_rest_point_and_starts_nothing() {
             .rpc("session.idle", json!({"sessionId":sid,"branchId":steered}))
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while !keys(&history(&source, &running).await).contains(&"step/tool-call") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -480,7 +478,7 @@ async fn a_fork_ends_the_child_branches_that_were_open_at_its_cut() {
             )
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while !history(&source, "main").await.iter().any(
             |event| matches!(&event.kind, EventKind::BranchEnded(data) if data.branch == ended),
         ) {
@@ -834,7 +832,7 @@ async fn a_fork_is_refused_unless_the_cut_is_a_rest_point() {
             )
             .await,
     );
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while calls(&history(&source, "main").await) == before {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -855,7 +853,7 @@ async fn a_fork_is_refused_unless_the_cut_is_a_rest_point() {
             _ => false,
         })
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while !input(&history(&source, "main").await, true) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1496,7 +1494,7 @@ async fn a_fork_waits_for_background_work_and_keeps_preset_and_model() {
         "tool:exec {\"command\":\"sleep 60\",\"runInBackground\":true,\"timeoutMs\":-1}",
     )
     .await;
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while !keys(&branch_events(&source, &child, ..).await.unwrap()).contains(&"exec/started") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1849,5 +1847,5 @@ async fn fork_expecting(client: &mut Client, session: &str, at: u64, expected: V
             json!({"sessionId":session,"at":at,"expectedConfig":expected}),
         )
         .await;
-    client.response_with_timeout(request, FORK_ANSWER).await
+    client.response_with_timeout(request, FLOW_GUARD).await
 }

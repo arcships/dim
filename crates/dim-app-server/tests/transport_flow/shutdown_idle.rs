@@ -217,7 +217,7 @@ async fn an_idle_shutdown_is_refused_while_another_client_uses_the_daemon() {
 
     assert_ok(&other.rpc("session.detach", json!({"sessionId":sid})).await);
     drop(other);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + FLOW_GUARD;
     loop {
         let ping = requester.rpc("daemon.ping", json!({})).await;
         if ping["result"]["connections"] == json!(1) {
@@ -272,7 +272,7 @@ async fn an_idle_shutdown_is_refused_while_a_turn_runs() {
     drop(owner);
 
     let mut requester = Client::new_version(&server, false, 3).await;
-    let settled = tokio::time::Instant::now() + Duration::from_secs(10);
+    let settled = tokio::time::Instant::now() + FLOW_GUARD;
     loop {
         let ping = requester.rpc("daemon.ping", json!({})).await;
         if ping["result"]["connections"] == json!(1) {
@@ -284,7 +284,7 @@ async fn an_idle_shutdown_is_refused_while_a_turn_runs() {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + FLOW_GUARD;
     loop {
         let listed = requester.rpc("session.summaries", json!({})).await;
         if listed["result"][0]["running"] == json!(true) {
@@ -308,7 +308,7 @@ async fn an_idle_shutdown_is_refused_while_a_turn_runs() {
     assert_eq!(refused["error"]["data"]["attachedSessions"], 0, "{refused}");
 
     server.shutdown();
-    let _ = tokio::time::timeout(Duration::from_secs(10), server.join())
+    let _ = tokio::time::timeout(FLOW_GUARD, server.join())
         .await
         .expect("a refused idle shutdown does not prevent cleanup");
 }

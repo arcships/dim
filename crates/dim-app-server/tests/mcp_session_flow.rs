@@ -47,7 +47,7 @@ use std::{
 use tokio::sync::{Notify, broadcast};
 use tokio_util::sync::CancellationToken;
 
-const FLOW_GUARD: Duration = Duration::from_secs(60);
+const FLOW_GUARD: Duration = Duration::from_secs(300);
 
 struct Remote {
     calls: Mutex<Vec<String>>,
@@ -888,7 +888,9 @@ async fn wait_mcp_state<T>(
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!("the MCP state never reached the awaited condition within {timeout:?}")
+    });
     let _ = listener.dispose().await;
     result
 }

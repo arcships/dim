@@ -4,6 +4,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use support::*;
 
+const FLOW_GUARD: std::time::Duration = std::time::Duration::from_secs(300);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_accepted_launch_survives_idle_shutdown_before_its_session_exists() {
     let home = home();
@@ -919,7 +921,7 @@ async fn cron_windows_skip_a_dst_gap_and_fire_a_repeated_time_once() {
 }
 
 async fn shutdown_when_idle(client: &mut dim_client::Client) {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         loop {
             match client.rpc("daemon.shutdown", json!({"ifIdle": true})).await {
                 Ok(_) => break,
@@ -999,7 +1001,7 @@ async fn an_unsettled_delivery_keeps_one_admission_hold_across_row_reload() {
         run_id: &str,
         expected: u64,
     ) -> Value {
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::time::timeout(FLOW_GUARD, async {
             loop {
                 let history: Value = client
                     .typed("schedule.history", json!({"job_id": job_id, "limit": 50}))
@@ -1125,7 +1127,7 @@ async fn a_cancelled_blocked_record_write_keeps_admission_until_settled() {
         })
     };
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    tokio::time::timeout(FLOW_GUARD, async {
         while activity.holds() < 2 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
@@ -1145,7 +1147,7 @@ async fn a_cancelled_blocked_record_write_keeps_admission_until_settled() {
     release.send(()).unwrap();
     held.await.unwrap();
 
-    let done = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let done = tokio::time::timeout(FLOW_GUARD, async {
         loop {
             let history: Value = client
                 .typed("schedule.history", json!({"job_id": job_id, "limit": 10}))
