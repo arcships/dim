@@ -1491,8 +1491,19 @@ async fn a_max_unused_setting_throttles_after_one_unused_offer() {
         "no request while throttled"
     );
 
+    configure(&mut client, json!({"enabled":true,"maxUnused":2})).await;
+    assert_eq!(
+        suggest(&mut client, &id, &turn).await,
+        json!({"accepted": true})
+    );
+    suggestion_notice(&mut client, "offer").await;
+    respond(&mut client, &id, &turn, "dismiss").await;
+    suggestion_notice(&mut client, "cleared").await;
+
     configure(&mut client, json!({"enabled":false,"maxUnused":1})).await;
+    let seen = prompt_suggestion::testing::settings_applied_count(&id);
     configure(&mut client, json!({"enabled":true,"maxUnused":1})).await;
+    prompt_suggestion::testing::settings_applied_after(&id, seen, true, 80).await;
     assert_eq!(
         suggest(&mut client, &id, &turn).await,
         json!({"accepted": true})
@@ -1669,7 +1680,7 @@ async fn the_settings_source_is_user_only_and_range_checked() {
         json!({"enabled":true,"maxChars":5}),
         json!({"enabled":true,"maxChars":201}),
         json!({"enabled":true,"maxUnused":0}),
-        json!({"enabled":true,"maxUnused":201}),
+        json!({"enabled":true,"maxUnused":101}),
         json!({"enabled":true,"unknown":true}),
     ] {
         let refused = client

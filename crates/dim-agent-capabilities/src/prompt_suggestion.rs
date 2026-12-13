@@ -982,7 +982,7 @@ impl Part {
         {
             return Decision::Shared;
         }
-        if state.unused >= settings.max_unused.clamp(1, 200) {
+        if state.unused >= settings.max_unused.clamp(1, 100) {
             return Decision::Refused("throttled");
         }
         if let Some(reason) = self.refuse(state, turn_id) {

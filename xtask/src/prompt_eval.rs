@@ -1062,7 +1062,7 @@ async fn replay_one(
             max_chars as u32,
         ) {
             Some("compaction_due")
-        } else if unused >= 20 {
+        } else if unused >= PromptSuggestionConfig::default().max_unused {
             Some("throttled")
         } else {
             None

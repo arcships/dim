@@ -516,11 +516,11 @@ fn settings_toggles_the_switch_through_the_daemon() {
         assert_eq!(
             update["params"],
             json!({"source":"prompt-suggestion","scope":"user","expectedRevision":"r1",
-                "document":{"enabled":true,"maxChars":80}})
+                "document":{"enabled":true,"maxChars":80,"maxUnused":20}})
         );
         wire.reply(
             &update,
-            json!({"revision":"r2","document":{"enabled":true,"maxChars":80}}),
+            json!({"revision":"r2","document":{"enabled":true,"maxChars":80,"maxUnused":20}}),
         );
         wire.hold();
     });
