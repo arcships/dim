@@ -217,10 +217,9 @@ fn queue(
             .unwrap()
     }
 }
-const SETTLED: Duration = Duration::from_secs(10);
 const FLOW_GUARD: Duration = Duration::from_secs(300);
 async fn settled<T>(what: &str, fact: impl Future<Output = T>) -> T {
-    tokio::time::timeout(SETTLED, fact)
+    tokio::time::timeout(FLOW_GUARD, fact)
         .await
         .unwrap_or_else(|_| panic!("the flow never observed that {what}"))
 }

@@ -72,11 +72,26 @@ function terminate(child){
     }
   }
 }
-/** Forwards a target's stream and reports every write that is not a slow-test notice as proof the target is alive. */
+/** Forwards a target's stream and reports every complete line that is not a slow-test notice as proof the target is alive. */
 function forward(source,sink,alive){
+  let pending='';
+  const aliveLines=()=>{
+    let end;
+    while((end=pending.indexOf('\n'))>=0){
+      const line=pending.slice(0,end).replace(/\r$/,'');
+      pending=pending.slice(end+1);
+      if(line&&!SLOW_TEST_NOTICE.test(line)) alive();
+    }
+  };
+  source.setEncoding('utf8');
   source.on('data',chunk=>{
-    if(!SLOW_TEST_NOTICE.test(chunk.toString())) alive();
+    pending+=chunk;
+    aliveLines();
     sink.write(chunk);
+  });
+  source.on('end',()=>{
+    aliveLines();
+    if(pending&&!SLOW_TEST_NOTICE.test(pending)) alive();
   });
 }
 for(const [signal,code] of [['SIGINT',130],['SIGTERM',143]]){

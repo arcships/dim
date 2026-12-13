@@ -200,6 +200,54 @@ test('compiled targets stream output and stop descendants on timeout or cancella
   }
 });
 
+async function runTarget(t, source, env) {
+  const temporary = mkdtempSync(path.join(os.tmpdir(), 'dim idle target '));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const artifacts = path.join(temporary, 'artifacts.jsonl');
+  writeFileSync(artifacts, JSON.stringify({ reason: 'compiler-artifact', profile: { test: true }, target: { name: 'target' }, manifest_path: path.join(temporary, 'Cargo.toml'), executable: process.execPath }) + '\n');
+  const script = path.join(temporary, 'target.cjs');
+  writeFileSync(script, source);
+  const child = spawn(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, 'target', script], { env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
+  const closed = once(child, 'close');
+  t.after(() => child.kill('SIGKILL'));
+  let stderr = '';
+  child.stderr.on('data', chunk => stderr += chunk);
+  child.stdout.resume();
+  const [code] = await closed;
+  return { code, stderr };
+}
+
+test('a target that keeps writing output outlives the idle timeout', async (t) => {
+  const { code, stderr } = await runTarget(t, "setInterval(() => console.log('still working'), 500);\nsetTimeout(() => process.exit(0), 4500);\n", { DIM_TEST_TIMEOUT_MS: '3000' });
+  assert.equal(code, 0, stderr);
+});
+
+test('slow-test notices never count as output, whether merged or split', async (t) => {
+  const source = [
+    "const line = 'test stuck::flow has been running for over 60 seconds\\n';",
+    'process.stdout.write(line + line);',
+    'setTimeout(() => process.stdout.write(line.slice(0, 20)), 100);',
+    'setTimeout(() => process.stdout.write(line.slice(20)), 200);',
+    'setInterval(() => process.stdout.write(line), 200);',
+  ].join('\n') + '\n';
+  const { code, stderr } = await runTarget(t, source, { DIM_TEST_TIMEOUT_MS: '1000' });
+  assert.equal(code, 124, stderr);
+  assert.match(stderr, /TIMEOUT target .* after 1000ms without output/);
+});
+
+test('DIM_TEST_WALL_TIMEOUT_MS ends a chatty target and must be a positive integer', async (t) => {
+  const { code, stderr } = await runTarget(t, "setInterval(() => console.log('still working'), 200);\n", { DIM_TEST_TIMEOUT_MS: '10000', DIM_TEST_WALL_TIMEOUT_MS: '1500' });
+  assert.equal(code, 124, stderr);
+  assert.match(stderr, /TIMEOUT target .* after 1500ms/);
+  const temporary = mkdtempSync(path.join(os.tmpdir(), 'dim wall budget '));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const artifacts = path.join(temporary, 'artifacts.jsonl');
+  writeFileSync(artifacts, JSON.stringify({ reason: 'compiler-artifact', profile: { test: true }, target: { name: 'target' }, manifest_path: path.join(temporary, 'Cargo.toml'), executable: process.execPath }) + '\n');
+  const invalid = spawnSync(process.execPath, [path.join(import.meta.dirname, 'run-rust-test.mjs'), artifacts, 'target'], { encoding: 'utf8', env: { ...process.env, DIM_TEST_WALL_TIMEOUT_MS: '0' } });
+  assert.notEqual(invalid.status, 0);
+  assert.match(invalid.stderr, /DIM_TEST_WALL_TIMEOUT_MS must be a positive integer/);
+});
+
 test('developer entry runs without Node or plugin packages and preserves terminal invocation', { skip: process.platform === 'win32' }, (t) => {
   const temporary = mkdtempSync(path.join(os.tmpdir(), 'dim dev flow '));
   t.after(() => rmSync(temporary, { recursive: true, force: true }));

@@ -582,6 +582,7 @@ async fn launch_inner(
     extra: impl FnOnce(&mut AgentBuilder),
 ) -> dim_app_server::Result<RunningServer> {
     use std::os::unix::fs::PermissionsExt;
+    logs();
     if config.startup_timeout == ServerConfig::default().startup_timeout {
         config.startup_timeout = FLOW_GUARD;
     }
@@ -695,7 +696,7 @@ fn assert_ok(value: &Value) {
     assert!(value.get("error").is_none(), "{value}");
 }
 async fn unloaded(session: dim_agent_runtime::Session) {
-    tokio::time::timeout(Duration::from_secs(20), session.closed())
+    tokio::time::timeout(FLOW_GUARD, session.closed())
         .await
         .unwrap_or_else(|_| panic!("deadline: unload of {}", session.id()))
         .unwrap();

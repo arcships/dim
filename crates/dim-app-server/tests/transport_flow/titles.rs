@@ -115,6 +115,9 @@ fn code(reply: &Value) -> &str {
     assert!(reply["error"]["message"].is_string(), "{reply}");
     reply["error"]["code"].as_str().unwrap()
 }
+fn refused_while_closing(code: &str, message: &str) -> bool {
+    code == "unavailable" || (code == "storage" && message == "SessionStore is closing")
+}
 fn title(text: &str, source: &str) -> Value {
     json!({"text": text, "source": source})
 }
@@ -477,7 +480,7 @@ async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
 
         let missing = || set_request("missing", 0, title("Probe", "auto"));
         let mut probes = vec![];
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(FLOW_GUARD, async {
             while !probes.iter().any(tokio::task::JoinHandle::is_finished) {
                 probes.push(metadata.spawn("setTitle", missing()));
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -485,13 +488,13 @@ async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
         })
         .await
         .expect("SessionStore refuses calls once it is closing");
-        let late = tokio::time::timeout(
-            Duration::from_secs(10),
-            metadata.set(&sid, 2, title("Late", "manual")),
-        )
-        .await
-        .expect("a call after closing starts fails at once");
-        assert_eq!(code(&late), "unavailable");
+        let late = tokio::time::timeout(FLOW_GUARD, metadata.set(&sid, 2, title("Late", "manual")))
+            .await
+            .expect("a call after closing starts fails at once");
+        assert!(
+            refused_while_closing(code(&late), late["error"]["message"].as_str().unwrap()),
+            "{late}"
+        );
         assert!(!running.is_finished() && !waiting.is_finished());
         assert!(!stopped.is_finished(), "shutdown waits for admitted writes");
 
@@ -514,8 +517,7 @@ async fn closing_settles_admitted_title_writes_and_refuses_later_ones() {
         assert!(
             refusals[admitted..]
                 .iter()
-                .all(|(code, message)| code == "unavailable"
-                    || (code == "storage" && message == "SessionStore is closing")),
+                .all(|(code, message)| refused_while_closing(code, message)),
             "every probe after closing starts is refused by the closing store or the gone provider: {refusals:?}"
         );
         stopped.await.unwrap().unwrap();

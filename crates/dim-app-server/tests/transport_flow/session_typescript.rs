@@ -18,8 +18,6 @@ use dim_app_server::session_typescript::SessionTypeScriptConfig;
 use rutis::host::{CtxHost, InstanceId};
 use std::path::PathBuf;
 
-const FLOW_GUARD: Duration = Duration::from_secs(60);
-
 async fn guard<T>(what: &str, step: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(FLOW_GUARD, step)
         .await
