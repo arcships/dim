@@ -53,7 +53,7 @@ pub(crate) fn is_shutdown_rpc_error(error: &dim_client::RpcError) -> bool {
         .as_ref()
         .and_then(|data| data.get("appError"))
         .and_then(serde_json::Value::as_str)
-        == Some("daemon_draining")
+        .is_some_and(|code| matches!(code, "daemon_draining" | "service_reloading"))
         || (error.code == -32603 && error.message == "Server is shutting down")
 }
 

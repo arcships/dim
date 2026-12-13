@@ -98,8 +98,15 @@ impl Pty {
     }
 
     fn read_until(&self, needle: &str) -> String {
+        self.read_until_after(String::new(), needle)
+    }
+
+    fn read_until_after(&self, initial: String, needle: &str) -> String {
+        let mut output = initial.into_bytes();
+        if String::from_utf8_lossy(&output).contains(needle) {
+            return String::from_utf8_lossy_owned(output);
+        }
         let deadline = Instant::now() + Duration::from_secs(20);
-        let mut output = Vec::new();
         while Instant::now() < deadline {
             let mut poll = libc::pollfd {
                 fd: self.master,
@@ -321,14 +328,19 @@ fn instances(rpc: &mut Rpc) -> Vec<Value> {
 }
 
 fn wait_new_online(rpc: &mut Rpc, pty: &Pty, known: &[String]) -> Value {
+    wait_new_online_with_output(rpc, pty, known).0
+}
+
+fn wait_new_online_with_output(rpc: &mut Rpc, pty: &Pty, known: &[String]) -> (Value, String) {
     let deadline = Instant::now() + Duration::from_secs(20);
+    let mut output = String::new();
     loop {
-        pty.drain(Duration::from_millis(25));
+        output.push_str(&pty.drain(Duration::from_millis(25)));
         if let Some(found) = instances(rpc)
             .into_iter()
             .find(|i| i["state"] == "online" && !known.iter().any(|id| i["uiId"] == id.as_str()))
         {
-            return found;
+            return (found, output);
         }
         assert!(Instant::now() < deadline, "no new leaf came online");
     }
@@ -626,9 +638,9 @@ fn a_reconnected_tui_registers_a_fresh_leaf_after_daemon_restart() {
     );
 
     let mut rpc2 = home.rpc();
-    let second_leaf = wait_new_online(&mut rpc2, &pty, &[first_id]);
+    let (second_leaf, drained) = wait_new_online_with_output(&mut rpc2, &pty, &[first_id]);
     assert_eq!(second_leaf["sessionId"], session_id);
-    pty.read_until("Reconnected to App Server");
+    pty.read_until_after(drained, "Reconnected to App Server");
 
     pty.drain(Duration::from_millis(200));
     pty.write(b"/exit");
