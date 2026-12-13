@@ -466,18 +466,28 @@ pub enum OrchestratedOutcome {
     FailedInstall(crate::Error),
 }
 
+enum DaemonStop {
+    Stopped,
+    NotStopped,
+    AlreadyCurrent,
+}
+
 async fn stop_daemon_for_update(
     options: &crate::args::Options,
     locale: crate::locale::Locale,
     drain_timeout: Duration,
+    target_version: Option<&str>,
     signals: &mut crate::plugins::Signals,
-) -> Result<bool, (bool, OrchestratedOutcome)> {
+) -> Result<DaemonStop, (bool, OrchestratedOutcome)> {
     if options.endpoint.is_some() {
-        return Ok(false);
+        return Ok(DaemonStop::NotStopped);
     }
-    match crate::client::stop_for_update(options, locale, drain_timeout, signals).await {
-        crate::client::StopOutcome::NoDaemon => Ok(false),
-        crate::client::StopOutcome::Stopped => Ok(true),
+    match crate::client::stop_for_update(options, locale, drain_timeout, target_version, signals)
+        .await
+    {
+        crate::client::StopOutcome::NoDaemon => Ok(DaemonStop::NotStopped),
+        crate::client::StopOutcome::AlreadyCurrent => Ok(DaemonStop::AlreadyCurrent),
+        crate::client::StopOutcome::Stopped => Ok(DaemonStop::Stopped),
         crate::client::StopOutcome::Cancelled { needs_daemon } => Err((
             needs_daemon,
             OrchestratedOutcome::Cancelled(INTERRUPTED.into()),
@@ -586,20 +596,47 @@ pub async fn run_orchestrated(
                     };
                 }
             };
-            let stopped_daemon =
-                match stop_daemon_for_update(options, locale, drain_timeout, signals).await {
-                    Ok(stopped) => stopped,
-                    Err((stopped_daemon, outcome)) => {
-                        prepared.abort();
-                        drop(staging_lock);
-                        return Orchestrated {
-                            stopped_daemon,
-                            launcher,
-                            restart_launcher,
-                            outcome,
-                        };
-                    }
+            let (stopped_daemon, already_current) = match stop_daemon_for_update(
+                options,
+                locale,
+                drain_timeout,
+                Some(prepared.version()),
+                signals,
+            )
+            .await
+            {
+                Ok(DaemonStop::Stopped) => (true, false),
+                Ok(DaemonStop::NotStopped) => (false, false),
+                Ok(DaemonStop::AlreadyCurrent) => (false, true),
+                Err((stopped_daemon, outcome)) => {
+                    prepared.abort();
+                    drop(staging_lock);
+                    return Orchestrated {
+                        stopped_daemon,
+                        launcher,
+                        restart_launcher,
+                        outcome,
+                    };
+                }
+            };
+            if already_current && staged::is_installed_at_least(&installation, prepared.version()) {
+                prepared.abort();
+                drop(staging_lock);
+                if let Err(error) = write_updated(&package, tag, &[]) {
+                    return Orchestrated {
+                        stopped_daemon: false,
+                        launcher,
+                        restart_launcher,
+                        outcome: OrchestratedOutcome::FailedInstall(error.into()),
+                    };
+                }
+                return Orchestrated {
+                    stopped_daemon: false,
+                    launcher,
+                    restart_launcher,
+                    outcome: OrchestratedOutcome::Updated,
                 };
+            }
             let own = LEASE.lock().unwrap().take();
             drop(own);
             let commit_result = {
@@ -607,16 +644,7 @@ pub async fn run_orchestrated(
                 run_with_progress(&package, tag, false, signals, |cancel| {
                     let installation = installation.clone();
                     async move {
-                        let lock = match lease(&installation, &invocation, &cancel).await {
-                            Ok(lock) => lock,
-                            Err(error) => {
-                                prepared.abort();
-                                return Err(error);
-                            }
-                        };
-                        let result = staged::commit(&installation, prepared, &cancel).await;
-                        drop(lock);
-                        result
+                        commit_staged(&installation, prepared, &invocation, &cancel).await
                     }
                 })
                 .await
@@ -655,8 +683,9 @@ pub async fn run_orchestrated(
         }
         Manager::InPlace { .. } => {
             let stopped_daemon =
-                match stop_daemon_for_update(options, locale, drain_timeout, signals).await {
-                    Ok(stopped) => stopped,
+                match stop_daemon_for_update(options, locale, drain_timeout, None, signals).await {
+                    Ok(DaemonStop::Stopped) => true,
+                    Ok(DaemonStop::NotStopped | DaemonStop::AlreadyCurrent) => false,
                     Err((stopped_daemon, outcome)) => {
                         return Orchestrated {
                             stopped_daemon,
@@ -935,6 +964,25 @@ pub fn hold_client_installation() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
+async fn commit_staged(
+    installation: &Install,
+    prepared: staged::Prepared,
+    invocation: &str,
+    cancel: &CancellationToken,
+) -> Result<Vec<String>, String> {
+    let lock = match lease(installation, invocation, cancel).await {
+        Ok(lock) => lock,
+        Err(error) => {
+            prepared.abort();
+            return Err(error);
+        }
+    };
+    let result = staged::commit(installation, prepared, cancel).await;
+    drop(lock);
+    result
+}
+
 pub async fn install(
     install: Install,
     invocation: &str,
@@ -943,7 +991,13 @@ pub async fn install(
     let own = LEASE.lock().unwrap().take();
     drop(own);
     let result = install_exclusive(&install, invocation, cancel).await;
-    *LEASE.lock().unwrap() = shared(&install.directory).ok().flatten();
+    #[cfg(unix)]
+    let keep_lease = install.manager != Manager::Staged;
+    #[cfg(not(unix))]
+    let keep_lease = true;
+    if keep_lease {
+        *LEASE.lock().unwrap() = shared(&install.directory).ok().flatten();
+    }
     result
 }
 
@@ -952,16 +1006,30 @@ async fn install_exclusive(
     invocation: &str,
     cancel: CancellationToken,
 ) -> Result<Vec<String>, String> {
-    let lock = lease(install, invocation, &cancel).await?;
-    let result = match install.manager {
+    match install.manager {
         #[cfg(unix)]
-        Manager::Staged => staged::update(install, &cancel).await,
-        Manager::InPlace { .. } => run_manager(install, install.in_place_command(), cancel)
-            .await
-            .map(|()| Vec::new()),
-    };
-    drop(lock);
-    result
+        Manager::Staged => {
+            let staging_lock = lease_file(install, STAGING_LOCK_FILE, invocation, &cancel).await?;
+            let prepared = match staged::prepare(install, &cancel).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    drop(staging_lock);
+                    return Err(error);
+                }
+            };
+            let result = commit_staged(install, prepared, invocation, &cancel).await;
+            drop(staging_lock);
+            result
+        }
+        Manager::InPlace { .. } => {
+            let lock = lease(install, invocation, &cancel).await?;
+            let result = run_manager(install, install.in_place_command(), cancel)
+                .await
+                .map(|()| Vec::new());
+            drop(lock);
+            result
+        }
+    }
 }
 
 async fn lease(

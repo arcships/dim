@@ -1584,7 +1584,10 @@ impl DynPlugin for ContextUsagePlugin {
                         _ = task.branch.closing() => return,
                     };
                     if let Err(error) = result {
-                        if matches!(error, AgentError::Closed(_)) {
+                        if matches!(error, AgentError::Closed(_))
+                            && (task.cancel.is_cancelled()
+                                || task.branch.phase() >= dim_agent_runtime::BranchPhase::Closing)
+                        {
                             return;
                         }
                         task.errors.lock().unwrap().push(error.clone());

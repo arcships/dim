@@ -25,17 +25,21 @@ pub(super) struct Prepared {
 }
 
 impl Prepared {
+    pub(super) fn version(&self) -> &str {
+        &self.version
+    }
+
     pub(super) fn abort(self) {
         finished(&self.root, &self.kept);
     }
 }
 
-pub(super) async fn update(
-    install: &Install,
-    cancel: &CancellationToken,
-) -> Result<Vec<String>, String> {
-    let prepared = prepare(install, cancel).await?;
-    commit(install, prepared, cancel).await
+pub(super) fn is_installed_at_least(install: &Install, target: &str) -> bool {
+    let live = package_at(&install.directory, &install.package);
+    let Ok(version) = manifest_version(&live) else {
+        return false;
+    };
+    version == target || super::newer(target, &version)
 }
 
 pub(super) async fn prepare(
