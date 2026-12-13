@@ -84,53 +84,44 @@ jobs:
         run: |
           $budget = [int]$env:DIM_GITHUB_WAIT_SECONDS
           $deadline = (Get-Date).AddSeconds($budget)
-          $proxy = @($env:HTTPS_PROXY, $env:https_proxy, $env:ALL_PROXY, $env:all_proxy) | Where-Object { $_ } | Select-Object -First 1
-          if (-not $proxy) { $proxy = (git config --get http.proxy) }
-          $shown = if ($proxy) { $proxy -replace "://[^/@]+@", "://[redacted]@" } else { "none" }
-          function Probe([string]$proxy, [string]$hostName, [int]$port) {
-            $client = New-Object System.Net.Sockets.TcpClient
+          $proxyEnv = @("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy") | Where-Object { [Environment]::GetEnvironmentVariable($_) }
+          git config --get http.proxy | Out-Null
+          $gitProxy = $LASTEXITCODE -eq 0
+          $global:LASTEXITCODE = 0
+          $shown = "proxy env: " + $(if ($proxyEnv) { $proxyEnv -join "," } else { "none" }) + "; git http.proxy: " + $(if ($gitProxy) { "set" } else { "unset" })
+          function GitProbe([int]$timeoutMs) {
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = "git"
+            $info.Arguments = "ls-remote https://github.com/arcships/dim.git HEAD"
+            $info.UseShellExecute = $false
+            $info.RedirectStandardError = $true
+            $info.RedirectStandardOutput = $true
+            $info.CreateNoWindow = $true
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $process = [System.Diagnostics.Process]::Start($info)
+            if (-not $process.WaitForExit($timeoutMs)) { try { $process.Kill() } catch {}; return "git ls-remote timed out after ${timeoutMs}ms" }
+            $detail = ($process.StandardError.ReadToEnd() -split "`n" | Where-Object { $_ -match "Failed to connect|Could not resolve|unable to access|fatal" } | Select-Object -First 1)
+            if ($process.ExitCode -eq 0) { return "git ls-remote ok in $($watch.ElapsedMilliseconds)ms" }
+            return "git ls-remote exit $($process.ExitCode) in $($watch.ElapsedMilliseconds)ms: $detail"
+          }
+          function RawProbe([int]$timeoutSec) {
             $watch = [System.Diagnostics.Stopwatch]::StartNew()
             try {
-              if ($proxy) {
-                $uri = [Uri]$proxy
-                if (-not $client.ConnectAsync($uri.Host, $uri.Port).Wait(15000)) { return "proxy $($uri.Host):$($uri.Port) connect timed out after 15000ms" }
-                $stream = $client.GetStream()
-                $request = [Text.Encoding]::ASCII.GetBytes("CONNECT ${hostName}:$port HTTP/1.1`r`nHost: ${hostName}:$port`r`n`r`n")
-                $stream.Write($request, 0, $request.Length)
-                $stream.ReadTimeout = 15000
-                $buffer = New-Object byte[] 256
-                $read = $stream.Read($buffer, 0, $buffer.Length)
-                $line = ([Text.Encoding]::ASCII.GetString($buffer, 0, $read) -split "`r`n")[0]
-                if ($line -match " 2\d\d ") { return "through proxy in $($watch.ElapsedMilliseconds)ms ($line)" }
-                return "proxy refused: $line"
-              }
-              $connected = $client.ConnectAsync($hostName, $port).Wait(15000)
-              if ($connected -and $client.Connected) { return "connected in $($watch.ElapsedMilliseconds)ms" }
-              if ($connected) { return "connect completed without a connection" }
-              return "connect timed out after 15000ms"
+              $response = Invoke-WebRequest -UseBasicParsing -Method Head -TimeoutSec $timeoutSec -Uri "https://raw.githubusercontent.com/arcships/dim/main/README.md"
+              return "raw ok ($($response.StatusCode)) in $($watch.ElapsedMilliseconds)ms"
             } catch {
-              $base = $_.Exception.GetBaseException()
-              $code = if ($base -is [System.Net.Sockets.SocketException]) { " [$($base.SocketErrorCode)]" } else { "" }
-              return "connect failed$code : $($base.Message)"
-            } finally { $client.Dispose() }
+              return "raw failed in $($watch.ElapsedMilliseconds)ms: $($_.Exception.GetBaseException().Message)"
+            }
           }
           $attempt = 0
           while ($true) {
             $attempt++
-            $reachable = $true
-            $outcomes = @()
-            foreach ($endpoint in @(@("github.com", 443), @("raw.githubusercontent.com", 443))) {
-              $outcome = Probe $proxy $endpoint[0] $endpoint[1]
-              if ($outcome -notmatch "^(connected|through proxy) in ") { $reachable = $false }
-              $outcomes += "$($endpoint[0]):$($endpoint[1]) $outcome"
-            }
-            Write-Host "attempt $attempt at $(Get-Date -Format o): $($outcomes -join "; "); proxy=$shown"
-            if ($reachable) { break }
-            $remaining = ($deadline - (Get-Date)).TotalSeconds
-            if ($remaining -le 15) {
-              Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"
-              exit 1
-            }
+            if (($deadline - (Get-Date)).TotalMilliseconds -le 0) { Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"; exit 1 }
+            $git = GitProbe ([int][Math]::Min(20000, ($deadline - (Get-Date)).TotalMilliseconds))
+            $raw = RawProbe ([int][Math]::Max(1, [Math]::Min(15, ($deadline - (Get-Date)).TotalSeconds)))
+            Write-Host "attempt $attempt at $(Get-Date -Format o): $git; $raw; $shown"
+            if ($git -match "^git ls-remote ok" -and $raw -match "^raw ok") { exit 0 }
+            if (($deadline - (Get-Date)).TotalSeconds -le 15) { Write-Error "GitHub stayed unreachable for ${budget}s across $attempt attempts; this runner cannot reach GitHub"; exit 1 }
             Start-Sleep -Seconds 15
           }
       - &clear-windows-git-lock
