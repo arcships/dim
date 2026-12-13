@@ -3544,7 +3544,7 @@ const scenarios = [
   {
     name: 'daemon_stop_reports_disconnect_and_resume_replays_history',
     area: 'daemon',
-    title: 'A stopped daemon keeps the draft in the same process, names the resume command, and the resumed session replays history',
+    title: 'A stopped daemon tries to reconnect while keeping the draft, then names the resume command and replays history on resume',
     async run(tui) {
       const RESUMED_ANSWER = 'The resumed session answered the new prompt, not a replay.';
       await tui.setup({
@@ -3553,7 +3553,10 @@ const scenarios = [
             ? {text: RESUMED_ANSWER}
             : {text: ANSWER},
       });
-      const terminal = await tui.launch([], {waitForComposer: true});
+      const terminal = await tui.launch([], {
+        waitForComposer: true,
+        env: {DIM_TEST_RECONNECT_TIMEOUT_MS: '500'},
+      });
 
       await terminal.sendPrompt('remember this');
       await terminal.waitFor(ANSWER);
@@ -3561,6 +3564,7 @@ const scenarios = [
       await terminal.waitFor('unfinished follow-up');
 
       tui.stopDaemon();
+      await terminal.waitFor('Reconnecting to App Server…');
       await terminal.waitFor('Disconnected; draft kept');
       assert(
         terminal.capture().includes('unfinished follow-up'),
@@ -3569,6 +3573,7 @@ const scenarios = [
       const screen = await terminal.waitFor('dimcode --resume');
       const resume = /dimcode --resume ([0-9a-f-]{36})/.exec(screen);
       assert(resume, `the notice names the resume command: ${screen}`);
+      terminal.key('C-c');
       assert.equal((await terminal.waitForExit()).status, 0);
       assert(restoreTail(terminal.raw()).includes('\u001b[?25h'), 'the terminal is restored when the daemon leaves');
 
@@ -3582,6 +3587,131 @@ const scenarios = [
       assert.equal(lastTurnText(tui.model), 'after restart', 'the resumed session sent the new prompt, not a replay');
 
       await exitWith(resumed);
+    },
+  },
+  {
+    name: 'daemon_drained_handover_recovers_two_windows_in_place',
+    area: 'daemon',
+    title: 'Drained handover waits for or interrupts active work, restarts the daemon, and recovers two attached windows with drafts intact',
+    async run(tui) {
+      const DRAINED_ANSWER = 'The drained turn finished before handover.';
+      const AFTER_HANDOVER = 'The preserved draft ran on the replacement daemon.';
+      const AFTER_INTERRUPT = 'Conversation continued cleanly after drain timeout.';
+      let releaseDrained;
+      const drainedGate = new Promise((resolve) => {
+        releaseDrained = resolve;
+      });
+      let releaseBlocked;
+      const blockedGate = new Promise((resolve) => {
+        releaseBlocked = resolve;
+      });
+      await tui.setup({
+        respond: async (request) => {
+          if ((request.tools ?? []).length === 0) return {text: ANSWER};
+          const text = userText(request);
+          if (text.includes('slow drained turn')) {
+            await drainedGate;
+            return {text: DRAINED_ANSWER};
+          }
+          if (text.includes('follow-up from window B')) {
+            return {text: AFTER_HANDOVER};
+          }
+          if (text.includes('blocked turn')) {
+            await blockedGate;
+            return {text: 'never reached'};
+          }
+          if (text.includes('after interruption')) {
+            return {text: AFTER_INTERRUPT};
+          }
+          return {text: ANSWER};
+        },
+      });
+      const socket = path.join(tui.home, 'rust', 'daemon.sock');
+      const windowA = await tui.launch([], {cols: 120, rows: 30, waitForComposer: true});
+      await windowA.sendPrompt('before handover');
+      await windowA.waitFor(ANSWER);
+
+      const inspect = await rpc(socket);
+      const listed = await inspect.call('session.summaries', {});
+      inspect.stream.destroy();
+      assert(!listed.error, `session.summaries failed: ${JSON.stringify(listed.error)}`);
+      const sessionId = listed.result[0]?.sessionId;
+      assert(sessionId, 'expected an active session id');
+
+      const windowB = await tui.launch(['--resume', sessionId], {cols: 120, rows: 30, waitForComposer: true});
+      await windowB.waitFor('before handover', {history: true});
+      await windowB.waitFor(ANSWER, {history: true});
+      windowB.send('follow-up from window B');
+      await windowB.waitFor('follow-up from window B');
+
+      const beforeDrained = tui.model.requests.length;
+      windowA.send('slow drained turn');
+      windowA.key('Enter');
+      await waitForRequest(tui.model, (body) => userText(body).includes('slow drained turn'), {
+        after: beforeDrained,
+        describe: 'the active turn before drain',
+      });
+
+      const drainClient = await rpc(socket);
+      let shutdownSettled = false;
+      const shutdownPromise = drainClient
+        .call('daemon.shutdown', {drain: true, drainTimeoutMs: 10_000})
+        .then((reply) => {
+          shutdownSettled = true;
+          return reply;
+        });
+      await sleep(350);
+      assert(!shutdownSettled, 'drained shutdown must wait while the turn is running');
+      releaseDrained();
+      const shutdownReply = await shutdownPromise;
+      drainClient.stream.destroy();
+      assert(!shutdownReply.error, `drained shutdown failed: ${JSON.stringify(shutdownReply.error)}`);
+
+      await windowA.waitFor('Reconnecting to App Server…');
+      await windowB.waitFor('Reconnecting to App Server…');
+      assert(windowA.alive(), 'window A stays open while reconnecting');
+      assert(windowB.alive(), 'window B stays open while reconnecting');
+      assert(
+        windowB.capture().includes('follow-up from window B'),
+        'window B keeps its composer draft while reconnecting',
+      );
+
+      await tui.runCommandAsync(['--home', tui.home, '--model-config', tui.modelFile, 'daemon', 'start']);
+      await windowA.waitFor('Reconnected to App Server.');
+      await windowB.waitFor('Reconnected to App Server.');
+      await windowA.waitFor(DRAINED_ANSWER, {history: true});
+      await windowB.waitFor(DRAINED_ANSWER, {history: true});
+
+      windowB.key('Enter');
+      await windowB.waitFor(AFTER_HANDOVER);
+      await windowA.waitFor(AFTER_HANDOVER);
+
+      const beforeBlocked = tui.model.requests.length;
+      windowA.send('blocked turn');
+      windowA.key('Enter');
+      await waitForRequest(tui.model, (body) => userText(body).includes('blocked turn'), {
+        after: beforeBlocked,
+        describe: 'the blocked turn before immediate handover',
+      });
+
+      const cutClient = await rpc(socket);
+      const cutReply = await cutClient.call('daemon.shutdown', {drain: true, drainTimeoutMs: 0});
+      cutClient.stream.destroy();
+      assert(!cutReply.error, `immediate drained shutdown failed: ${JSON.stringify(cutReply.error)}`);
+      releaseBlocked();
+
+      await windowA.waitFor('Reconnecting to App Server…');
+      await windowB.waitFor('Reconnecting to App Server…');
+      await tui.runCommandAsync(['--home', tui.home, '--model-config', tui.modelFile, 'daemon', 'start']);
+      await windowA.waitFor('Reconnected to App Server; previous turn interrupted.');
+      await windowB.waitFor('Reconnected to App Server; previous turn interrupted.');
+
+      await windowA.sendPrompt('after interruption');
+      await windowA.waitFor(AFTER_INTERRUPT);
+      await windowB.waitFor(AFTER_INTERRUPT);
+
+      await exitWith(windowB);
+      await exitWith(windowA);
     },
   },
   {

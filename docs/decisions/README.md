@@ -23,8 +23,9 @@ Governed by [Decision 028](documentation-and-governance.md#028-code-is-the-prima
 | [permission-sandbox-and-access.md](permission-sandbox-and-access.md) | Agent-only approval, single-preset permission, opt-in sandbox, file facts/grants/outputs, web-fetch address policy | Accepted |
 | [observability.md](observability.md) | Timeline export + structured process logs, opt-in user-only model request log | Accepted |
 | [context-usage.md](context-usage.md) | Dedicated branch capability for incremental effective context usage | Accepted |
+| [daemon-hot-update.md](daemon-hot-update.md) | Drained daemon shutdown, Unix staged lock split, sequential handover, bounded interactive reconnect, instance-aware recovery (029) | Accepted |
 
-## Decision Ledger (001–028)
+## Decision Ledger (001–029)
 
 One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and Decision `028`. Under `#2670` / `#2673` (2026-12-08), maintainer `@eric8810` explicitly confirmed and promoted all remaining active decisions from formerly `Proposed` ADRs to **Accepted** (retaining prior supersessions).
 
@@ -58,6 +59,7 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | 026 | Verification tiers, test coverage and CI governance | Proposed | **Accepted** (doc checkers **Superseded by 028**) | `@eric8810` | [build-and-verification.md](../rules/build-and-verification.md) §4 |
 | 027 | Cross-scope access reaches owner directly by ID | Proposed | **Accepted** | `@eric8810` | [plugin-model-and-routing.md](plugin-model-and-routing.md) §4 |
 | 028 | Code is the primary context; orthogonal documentation and living decisions | New | **Accepted** | `@eric8810` | [documentation-and-governance.md](documentation-and-governance.md) (supersedes 006 D1/D9 doc-layer clauses, 008, and 026 doc checkers) |
+| 029 | Daemon hot update, drained handover, and bounded interactive client reconnect | New | **Accepted** | `@zerob13` | [daemon-hot-update.md](daemon-hot-update.md) (revises non-reconnecting interactive client clause in [clients-and-interaction.md](../requirements/clients-and-interaction.md) §1.4) |
 
 ## Revision and Supersession Log
 
@@ -65,3 +67,4 @@ One-time consolidation ledger mapping the 27 historical ADRs (`001`–`027`) and
 | --- | --- | --- | --- |
 | 2026-12-08 | `#2670`, `#2673` | `@eric8810` | Adopted Decision 028 (superseding ADR 006 D1/D9 documentation-layer authority/Rule check/PR template clauses, ADR 008 immutable ADR directory and `docs/zh/` mirrors, and ADR 026 doc checkers); consolidated active ADRs 001–027 into `docs/decisions/` and `docs/rules/` and promoted all remaining formerly `Proposed` active decisions to `Accepted`. |
 | 2026-12-12 | `#2821` | `@eric8810`, `@zerob13` | Narrowed [permission-sandbox-and-access.md](permission-sandbox-and-access.md) §3 so one-shot agent commands and persistent agent shells use the default environment allowlist plus user-scoped explicit opt-in regardless of sandbox state, deferring host rc loading under `HOME` to private `HOME`. |
+| 2026-12-13 | `#2759` | `@zerob13` | Adopted Decision 029 ([daemon-hot-update.md](daemon-hot-update.md)): stage-before-drain update orchestration, feature-gated drained daemon shutdown (`30 s` default with `--drain-timeout` / `--no-wait`), Unix staged installation lock split, sequential replacement daemon handover, bounded interactive client auto-reconnect (`250 ms` → `2 s`, `60 s` budget; headless `exec` stays non-reconnecting), and daemon-instance-aware recovery of pending approvals/questions; updated [clients-and-interaction.md](../requirements/clients-and-interaction.md) §1.4 accordingly. |
