@@ -52,6 +52,9 @@ use workflow::WorkflowReads;
 
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(16);
 const OUTPUT_INTERVAL: Duration = Duration::from_secs(1);
+const SHELL_LIST_INTERVAL: Duration = Duration::from_millis(500);
+const LEAF_CLOSE_DRAIN: Duration = Duration::from_millis(100);
+const LEAF_PING_TIMEOUT: Duration = Duration::from_millis(500);
 const STARTUP_PREVIEW_BUDGET: Duration = Duration::from_secs(5);
 const PROVIDER_METHODS: [&str; 5] = [
     "provider.management",
@@ -320,7 +323,8 @@ struct Worker {
     account_expiration_request: Option<(u64, Instant, tokio::sync::oneshot::Sender<()>)>,
     expired_account: Option<AccountGeneration>,
     publish_at: Option<tokio::time::Instant>,
-    shell: Option<(u64, String)>,
+    shell: Option<ShellState>,
+    shell_list_request: Option<u64>,
     ui_id: Option<String>,
     shell_stops: Vec<u64>,
     model: Option<Configuration>,
@@ -351,6 +355,114 @@ struct MemberDetailRead {
     branch_id: String,
     request_id: String,
     allow: bool,
+}
+
+enum ShellState {
+    Request {
+        id: u64,
+        run_id: String,
+        branch_id: String,
+        command: String,
+        private: bool,
+        after_seq: u64,
+        stop_requested: bool,
+        recorded_seq: Option<u64>,
+    },
+    Detached {
+        run_id: String,
+        branch_id: String,
+        command: String,
+        private: bool,
+        after_seq: u64,
+        stop_requested: bool,
+        poll_at: Instant,
+    },
+}
+
+impl ShellState {
+    fn run_id(&self) -> &str {
+        match self {
+            Self::Request { run_id, .. } | Self::Detached { run_id, .. } => run_id,
+        }
+    }
+
+    fn stop_requested(&self) -> bool {
+        match self {
+            Self::Request { stop_requested, .. } | Self::Detached { stop_requested, .. } => {
+                *stop_requested
+            }
+        }
+    }
+
+    fn set_stop_requested(&mut self, value: bool) {
+        match self {
+            Self::Request { stop_requested, .. } | Self::Detached { stop_requested, .. } => {
+                *stop_requested = value;
+            }
+        }
+    }
+
+    fn take_recorded(&mut self) -> Option<u64> {
+        match self {
+            Self::Request { recorded_seq, .. } => recorded_seq.take(),
+            Self::Detached { .. } => None,
+        }
+    }
+
+    fn into_detached(self, poll_at: Instant) -> Self {
+        match self {
+            Self::Request {
+                run_id,
+                branch_id,
+                command,
+                private,
+                after_seq,
+                stop_requested,
+                ..
+            }
+            | Self::Detached {
+                run_id,
+                branch_id,
+                command,
+                private,
+                after_seq,
+                stop_requested,
+                ..
+            } => Self::Detached {
+                run_id,
+                branch_id,
+                command,
+                private,
+                after_seq,
+                stop_requested,
+                poll_at,
+            },
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellList {
+    runs: Vec<ShellListRun>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShellListRun {
+    run_id: String,
+}
+
+fn recorded_shell_result(sequence: u64) -> crate::model::shell::ShellResult {
+    crate::model::shell::ShellResult {
+        status: "completed".into(),
+        exit_code: None,
+        signal: None,
+        reason: None,
+        output: String::new(),
+        truncated: false,
+        recorded: Some(crate::model::shell::Recorded::Written { sequence }),
+    }
 }
 
 struct OutputWatch {
@@ -568,6 +680,7 @@ async fn run(
         worker.poll_compaction().await;
         let workflow_poll = worker.workflow.next_at.filter(|_| worker.workflow_ready());
         let login_poll = worker.login.as_ref().and_then(|login| login.poll_at);
+        let shell_poll = worker.shell_poll_at();
         let output_poll = worker
             .output
             .as_ref()
@@ -754,12 +867,27 @@ async fn run(
                 worker.leaf_closed = None;
                 worker.ui_identity = None;
                 if leaf.is_ok() {
-                    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
                     let mut closed = false;
                     let mut reconnect = None;
+                    let mut ping_id = None;
+                    let mut deadline = tokio::time::Instant::now() + LEAF_CLOSE_DRAIN;
                     loop {
                         match tokio::time::timeout_at(deadline, worker.client.next()).await {
                             Ok(Ok(message)) => {
+                                if let Message::Response { id: reply, result } = &message
+                                    && Some(*reply) == ping_id
+                                {
+                                    if let Err(error) = result
+                                        && client::is_shutdown_rpc_error(error)
+                                    {
+                                        reconnect = Some(crate::Error::from(dim_client::RpcError {
+                                            code: error.code,
+                                            message: error.message.clone(),
+                                            data: error.data.clone(),
+                                        }));
+                                    }
+                                    break;
+                                }
                                 let is_shutdown = matches!(
                                     &message,
                                     Message::Notice { method, .. } if method == "ui.shutdown"
@@ -776,6 +904,18 @@ async fn run(
                             Ok(Err(error)) => {
                                 reconnect = Some(error);
                                 break;
+                            }
+                            Err(_) if ping_id.is_none() => {
+                                match worker.client.send("daemon.ping", json!({})).await {
+                                    Ok(id) => {
+                                        ping_id = Some(id);
+                                        deadline = tokio::time::Instant::now() + LEAF_PING_TIMEOUT;
+                                    }
+                                    Err(error) => {
+                                        reconnect = Some(error);
+                                        break;
+                                    }
+                                }
                             }
                             Err(_) => break,
                         }
@@ -810,6 +950,22 @@ async fn run(
             _ = tokio::time::sleep_until(output_poll.unwrap_or_else(tokio::time::Instant::now)),
                 if output_poll.is_some() => {
                     if let Err(error) = worker.poll_task_output().await {
+                        match worker
+                            .recover_or_fail(error, &mut commands, &mut preparation)
+                            .await
+                        {
+                            ReconnectOutcome::Restored => continue,
+                            ReconnectOutcome::Exited => break,
+                            ReconnectOutcome::Failed(error) => {
+                                worker.send(Update::Failed(error.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                },
+            _ = tokio::time::sleep_until(shell_poll.unwrap_or_else(tokio::time::Instant::now)),
+                if shell_poll.is_some() => {
+                    if let Err(error) = worker.poll_detached_shell().await {
                         match worker
                             .recover_or_fail(error, &mut commands, &mut preparation)
                             .await
@@ -1068,6 +1224,7 @@ impl Worker {
             expired_account: None,
             publish_at: None,
             shell: None,
+            shell_list_request: None,
             ui_id: None,
             shell_stops: Vec::new(),
             model: None,
@@ -1741,6 +1898,13 @@ impl Worker {
                                 result: Err("Reconnecting to App Server".into()),
                             });
                         }
+                        Command::ShellStop { run_id } => {
+                            if let Some(shell) = &mut self.shell
+                                && shell.run_id() == run_id
+                            {
+                                shell.set_stop_requested(true);
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -1748,23 +1912,35 @@ impl Worker {
                     if Instant::now() >= deadline {
                         return ReconnectOutcome::Failed(last_error);
                     }
-                    if let Ok(fresh) = client::reconnect_client(
+                    match client::reconnect_client(
                         &config,
                         &[dim_agent_types::SESSION_LAGGED_FEATURE],
                     )
                     .await
                     {
-                        self.client = fresh;
-                        match self
-                            .restore_after_reconnect(&old_instance, was_running, was_interrupted)
-                            .await
-                        {
-                            Ok(()) => return ReconnectOutcome::Restored,
-                            Err(error) if client::is_reconnectable_error(&error) => {
+                        Ok(fresh) => {
+                            self.client = fresh;
+                            let restored = self
+                                .restore_after_reconnect(
+                                    &old_instance,
+                                    was_running,
+                                    was_interrupted,
+                                )
+                                .await;
+                            match restored {
+                                Ok(()) => return ReconnectOutcome::Restored,
+                                Err(error) if client::is_reconnectable_error(&error) => {
+                                    last_error = error;
+                                }
+                                Err(error) => return ReconnectOutcome::Failed(error),
+                            }
+                        }
+                        Err(error) if client::is_reconnectable_error(&error) => {
+                            if !client::is_endpoint_unavailable(&error) {
                                 last_error = error;
                             }
-                            Err(error) => return ReconnectOutcome::Failed(error),
                         }
+                        Err(error) => return ReconnectOutcome::Failed(error),
                     }
                     delay = (delay * 2).min(client::RECONNECT_MAX_DELAY);
                     next_attempt = Instant::now() + delay;
@@ -1785,18 +1961,17 @@ impl Worker {
         self.task_history_request = None;
         self.context_request = None;
         self.output_request = None;
+        self.shell_list_request = None;
         self.repository_request = None;
         self.account_read = None;
         self.account_expiration_request = None;
         self.compact_requests.clear();
         self.question_responses.clear();
         self.approval_details.clear();
+        let had_pending_shell_stop = !self.shell_stops.is_empty();
         self.shell_stops.clear();
-        if let Some((_, run_id)) = self.shell.take() {
-            self.send(Update::ShellDone {
-                run_id,
-                result: Err("App Server connection closed".into()),
-            });
+        if had_pending_shell_stop && let Some(shell) = &mut self.shell {
+            shell.set_stop_requested(true);
         }
         self.mcp_attempt = None;
         self.login = None;
@@ -1806,6 +1981,12 @@ impl Worker {
             && self.client.offers("daemon.shutdown.drain");
         self.send(Update::DaemonCapabilities { can_drain });
         if self.session_id.is_empty() {
+            if let Some(shell) = self.shell.take() {
+                self.send(Update::ShellDone {
+                    run_id: shell.run_id().to_owned(),
+                    result: Err("App Server connection closed".into()),
+                });
+            }
             if self.client.offers("session.model.preview") {
                 let _ = self
                     .preview_model(Instant::now() + STARTUP_PREVIEW_BUDGET)
@@ -1819,6 +2000,7 @@ impl Worker {
             return Ok(());
         }
         let caught = self.reattach_after_reconnect(same_instance).await?;
+        self.restore_shell_after_reconnect(same_instance).await?;
         self.register_ui().await?;
         self.read_skills().await;
         while let Some(notice) = self.client.next_buffered() {
@@ -1837,6 +2019,86 @@ impl Worker {
                     || caught.turn_interrupted
                     || (was_running && !caught.turn_completed)),
         });
+        Ok(())
+    }
+
+    async fn restore_shell_after_reconnect(&mut self, same_instance: bool) -> crate::Result<()> {
+        if self.shell.is_none() {
+            return Ok(());
+        }
+        if !same_instance {
+            if let Some(shell) = self.shell.take() {
+                self.send(Update::ShellDone {
+                    run_id: shell.run_id().to_owned(),
+                    result: Err("App Server connection closed".into()),
+                });
+            }
+            return Ok(());
+        }
+        if let Some(sequence) = self.shell.as_mut().and_then(ShellState::take_recorded) {
+            let shell = self.shell.take().expect("shell");
+            self.send(Update::ShellDone {
+                run_id: shell.run_id().to_owned(),
+                result: Ok(recorded_shell_result(sequence)),
+            });
+            return Ok(());
+        }
+        let still_running = if self.methods.contains("shell.list") {
+            let run_id = self.shell.as_ref().expect("shell").run_id().to_owned();
+            match self
+                .client
+                .typed::<ShellList>("shell.list", json!({"sessionId": self.session_id}))
+                .await
+            {
+                Ok(list) => list.runs.iter().any(|run| run.run_id == run_id),
+                Err(error) if client::is_reconnectable_error(&error) => return Err(error),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        if still_running {
+            let shell = self
+                .shell
+                .take()
+                .expect("shell")
+                .into_detached(Instant::now() + SHELL_LIST_INTERVAL);
+            let run_id = shell.run_id().to_owned();
+            let retry_stop = shell.stop_requested();
+            self.shell = Some(shell);
+            if retry_stop {
+                let params = json!({"sessionId": self.session_id, "runId": run_id});
+                match self.client.send("shell.stop", params).await {
+                    Ok(id) => self.shell_stops.push(id),
+                    Err(error) => {
+                        if client::is_reconnectable_error(&error) {
+                            return Err(error);
+                        }
+                        self.send(Update::Notice(error.to_string()));
+                    }
+                }
+            }
+            return Ok(());
+        }
+        while let Some(notice) = self.client.next_buffered() {
+            if let Err(error) = self.message(notice).await
+                && client::is_reconnectable_error(&error)
+            {
+                return Err(error);
+            }
+        }
+        if let Some(sequence) = self.shell.as_mut().and_then(ShellState::take_recorded) {
+            let shell = self.shell.take().expect("shell");
+            self.send(Update::ShellDone {
+                run_id: shell.run_id().to_owned(),
+                result: Ok(recorded_shell_result(sequence)),
+            });
+        } else if let Some(shell) = self.shell.take() {
+            self.send(Update::ShellDone {
+                run_id: shell.run_id().to_owned(),
+                result: Err("App Server connection closed".into()),
+            });
+        }
         Ok(())
     }
 
@@ -2125,6 +2387,11 @@ impl Worker {
                 },
             );
             self.model = Some(configuration);
+        }
+        if self.methods.is_empty() {
+            let offered = self.suggestion_offered().await;
+            self.suggestion_methods = Some(offered);
+            self.send(Update::SuggestionMethods(offered));
         }
         if self.client.supports(&["session.branches"]) {
             let directory: dim_client::wire::BranchDirectory = self
@@ -3438,15 +3705,28 @@ impl Worker {
                     });
                     return Ok(());
                 }
+                let branch_id = self.focus.clone();
+                let after_seq = self.cursors.get(&branch_id).copied().unwrap_or(0);
                 let params = json!({
                     "sessionId": self.session_id,
-                    "branchId": self.focus,
+                    "branchId": branch_id,
                     "runId": run_id,
                     "command": command,
                     "mode": if private { "private" } else { "record" },
                 });
                 match self.client.send("shell.run", params).await {
-                    Ok(id) => self.shell = Some((id, run_id)),
+                    Ok(id) => {
+                        self.shell = Some(ShellState::Request {
+                            id,
+                            run_id,
+                            branch_id,
+                            command,
+                            private,
+                            after_seq,
+                            stop_requested: false,
+                            recorded_seq: None,
+                        });
+                    }
                     Err(error) => self.send(Update::ShellDone {
                         run_id,
                         result: Err(error.to_string()),
@@ -3454,6 +3734,11 @@ impl Worker {
                 }
             }
             Command::ShellStop { run_id } => {
+                if let Some(shell) = &mut self.shell
+                    && shell.run_id() == run_id
+                {
+                    shell.set_stop_requested(true);
+                }
                 let params = json!({"sessionId": self.session_id, "runId": run_id});
                 match self.client.send("shell.stop", params).await {
                     Ok(id) => self.shell_stops.push(id),
@@ -4133,12 +4418,12 @@ impl Worker {
         match method.as_str() {
             "management.progress"
                 if params["method"] == "shell.run"
-                    && self
-                        .shell
-                        .as_ref()
-                        .is_some_and(|(request, _)| params["id"].as_u64() == Some(*request)) =>
+                    && matches!(
+                        &self.shell,
+                        Some(ShellState::Request { id, .. }) if params["id"].as_u64() == Some(*id)
+                    ) =>
             {
-                let run_id = self.shell.as_ref().expect("shell run").1.clone();
+                let run_id = self.shell.as_ref().expect("shell run").run_id().to_owned();
                 let data = &params["data"];
                 if let Some(text) = data["text"].as_str() {
                     self.send(Update::ShellProgress {
@@ -6305,15 +6590,80 @@ impl Worker {
             self.shell_stops.remove(index);
             if let Err(error) = result {
                 self.send(Update::Notice(format!("Shell stop: {error}")));
+            } else if let Some(ShellState::Detached { poll_at, .. }) = &mut self.shell {
+                *poll_at = Instant::now();
             }
             return Ok(());
         }
-        if self
-            .shell
-            .as_ref()
-            .is_some_and(|(request, _)| *request == id)
-        {
-            let (_, run_id) = self.shell.take().expect("shell run");
+        if self.shell_list_request == Some(id) {
+            self.shell_list_request = None;
+            if let Some(ShellState::Detached { .. }) = &self.shell {
+                match result {
+                    Ok(value) => match serde_json::from_value::<ShellList>(value) {
+                        Ok(list)
+                            if self.shell.as_ref().is_some_and(|shell| {
+                                list.runs.iter().any(|run| run.run_id == shell.run_id())
+                            }) =>
+                        {
+                            if let Some(ShellState::Detached { poll_at, .. }) = &mut self.shell {
+                                *poll_at = Instant::now() + SHELL_LIST_INTERVAL;
+                            }
+                        }
+                        Ok(_) => {
+                            if let Some(ShellState::Detached {
+                                branch_id,
+                                private: false,
+                                after_seq,
+                                ..
+                            }) = &self.shell
+                            {
+                                let branch_id = branch_id.clone();
+                                let after =
+                                    self.cursors.get(&branch_id).copied().unwrap_or(*after_seq);
+                                match self
+                                    .catch_up_branch(&self.session_id.clone(), &branch_id, after)
+                                    .await
+                                {
+                                    Ok(_) => {}
+                                    Err(error) if client::is_reconnectable_error(&error) => {
+                                        return Err(error);
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if let Some(shell) = self.shell.take() {
+                                self.send(Update::ShellDone {
+                                    run_id: shell.run_id().to_owned(),
+                                    result: Err("App Server connection closed".into()),
+                                });
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(shell) = self.shell.take() {
+                                self.send(Update::ShellDone {
+                                    run_id: shell.run_id().to_owned(),
+                                    result: Err("App Server connection closed".into()),
+                                });
+                            }
+                        }
+                    },
+                    Err(error) => {
+                        if client::is_shutdown_rpc_error(&error) {
+                            return Err(error.into());
+                        }
+                        if let Some(shell) = self.shell.take() {
+                            self.send(Update::ShellDone {
+                                run_id: shell.run_id().to_owned(),
+                                result: Err("App Server connection closed".into()),
+                            });
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if matches!(&self.shell, Some(ShellState::Request { id: request, .. }) if *request == id) {
+            let run_id = self.shell.take().expect("shell run").run_id().to_owned();
             let result = result
                 .map_err(|error| match app_error(&error) {
                     Some("operation_interrupted") => {
@@ -6425,6 +6775,49 @@ impl Worker {
         {
             self.reportable(error, false);
         }
+        if let EventContent::Input(data) = &event.content
+            && data.user.is_none()
+            && let Some(parsed) = data.blocks.iter().find_map(|block| {
+                let dim_agent_types::InputBlock::Raw { text, .. } = block;
+                crate::model::shell::ShellRun::parse(text)
+            })
+        {
+            match &mut self.shell {
+                Some(ShellState::Request {
+                    branch_id: sb,
+                    command,
+                    private: false,
+                    after_seq,
+                    recorded_seq,
+                    ..
+                }) if sb == branch_id
+                    && command == &parsed.command
+                    && event.sequence > *after_seq =>
+                {
+                    *recorded_seq = Some(event.sequence);
+                }
+                Some(ShellState::Detached {
+                    branch_id: sb,
+                    command,
+                    private: false,
+                    after_seq,
+                    ..
+                }) if sb == branch_id
+                    && command == &parsed.command
+                    && event.sequence > *after_seq =>
+                {
+                    let run_id = self.shell.take().expect("shell").run_id().to_owned();
+                    self.shell_list_request = None;
+                    self.send(Update::ShellDone {
+                        run_id,
+                        result: Ok(recorded_shell_result(event.sequence)),
+                    });
+                    self.publish();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if let EventContent::ExecEnded(data) = &event.content
             && self.output.as_ref().is_some_and(|output| {
                 output.target.branch_id == branch_id && output.target.task_id == data.task_id
@@ -6435,6 +6828,31 @@ impl Worker {
             return;
         }
         self.changed();
+    }
+
+    fn shell_poll_at(&self) -> Option<Instant> {
+        if self.shell_list_request.is_some() {
+            return None;
+        }
+        match &self.shell {
+            Some(ShellState::Detached { poll_at, .. }) => Some(*poll_at),
+            _ => None,
+        }
+    }
+
+    async fn poll_detached_shell(&mut self) -> crate::Result<()> {
+        if self.session_id.is_empty() || !matches!(self.shell, Some(ShellState::Detached { .. })) {
+            return Ok(());
+        }
+        let id = self
+            .client
+            .send("shell.list", json!({"sessionId": self.session_id}))
+            .await?;
+        self.shell_list_request = Some(id);
+        if let Some(ShellState::Detached { poll_at, .. }) = &mut self.shell {
+            *poll_at = Instant::now() + SHELL_LIST_INTERVAL;
+        }
+        Ok(())
     }
 
     fn watch_task_output(&mut self, target: Option<TaskTarget>) {

@@ -9797,3 +9797,307 @@ fn line_client_same_instance_reconnect_on_resume_waits_for_approval_and_running_
     assert!(terminal.wait().success());
     daemon.join().unwrap();
 }
+
+#[test]
+fn tui_same_instance_reconnect_keeps_running_shell_and_supports_stop() {
+    let home = Home::new();
+    let path = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (drop_first, wait_drop_first) = std::sync::mpsc::channel();
+    let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let features = json!([
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.methods",
+            "provider.list"
+        ]);
+        let methods = json!({
+            "methods": [
+                {"name": "session.input.pending", "mutating": false},
+                {"name": "session.exec.pending", "mutating": false},
+                {"name": "session.turn.get", "mutating": false},
+                {"name": "shell.run", "mutating": true},
+                {"name": "shell.stop", "mutating": true},
+                {"name": "shell.list", "mutating": false}
+            ]
+        });
+        let (stream1, _) = listener.accept().unwrap();
+        stream1
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut wire1 = Wire::new(stream1);
+        wire1.2 = true;
+        let mut run_id = None;
+        let mut line = String::new();
+        loop {
+            if wait_drop_first.try_recv().is_ok() {
+                break;
+            }
+            line.clear();
+            match wire1.0.read_line(&mut line) {
+                Ok(0) => panic!("CLI closed connection 1 before drop_first"),
+                Ok(_) => {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    if request["method"] != "session.methods" && wire1.empty_state(&request) {
+                        continue;
+                    }
+                    match request["method"].as_str().unwrap() {
+                        "hello" => wire1.reply(
+                            &request,
+                            json!({
+                                "instanceId": "same-server",
+                                "serverVersion": env!("CARGO_PKG_VERSION"),
+                                "protocolVersion": 4,
+                                "daemonProfile": {"kind": "product"},
+                                "features": features,
+                            }),
+                        ),
+                        "session.attach" => wire1.reply(&request, attach_record(&request)),
+                        "session.methods" => wire1.reply(&request, methods.clone()),
+                        "session.context.usage" => wire1.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": {
+                                "code": -32601,
+                                "message": "Unknown method: session.context.usage",
+                                "data": {"appError": "unknown_method"}
+                            }
+                        })),
+                        "session.history" => wire1.reply(
+                            &request,
+                            json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+                        ),
+                        "account.providers" => wire1.reply(&request, json!([])),
+                        "shell.run" => {
+                            let id = request["params"]["runId"].as_str().unwrap().to_owned();
+                            run_id = Some(id);
+                            wire1.notice(
+                                "management.progress",
+                                json!({
+                                    "id": request["id"],
+                                    "method": "shell.run",
+                                    "data": {"text": "running step 1\n"}
+                                }),
+                            );
+                        }
+                        _ => wire1.reply(&request, json!({})),
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        drop(wire1);
+        let run_id = run_id.expect("shell.run before disconnect");
+
+        let (stream2, _) = listener.accept().unwrap();
+        stream2.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire2 = Wire::new(stream2);
+        wire2.2 = true;
+        let mut shell_active = true;
+        let mut line = String::new();
+        while wire2.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            line.clear();
+            if request["method"] != "session.methods" && wire2.empty_state(&request) {
+                continue;
+            }
+            match request["method"].as_str().unwrap() {
+                "hello" => wire2.reply(
+                    &request,
+                    json!({
+                        "instanceId": "same-server",
+                        "serverVersion": env!("CARGO_PKG_VERSION"),
+                        "protocolVersion": 4,
+                        "daemonProfile": {"kind": "product"},
+                        "features": features,
+                    }),
+                ),
+                "session.attach" => wire2.reply(&request, attach_record(&request)),
+                "session.methods" => wire2.reply(&request, methods.clone()),
+                "session.context.usage" => wire2.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": -32601,
+                        "message": "Unknown method: session.context.usage",
+                        "data": {"appError": "unknown_method"}
+                    }
+                })),
+                "session.history" => {
+                    wire2.reply(
+                        &request,
+                        json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+                    );
+                }
+                "account.providers" => wire2.reply(&request, json!([])),
+                "shell.list" => {
+                    let runs = if shell_active {
+                        json!([{
+                            "runId": run_id,
+                            "branchId": "main",
+                            "mode": "record",
+                            "command": "sleep 60",
+                            "startedAt": 1
+                        }])
+                    } else {
+                        json!([])
+                    };
+                    wire2.reply(&request, json!({"runs": runs}));
+                }
+                "shell.stop" => {
+                    assert_eq!(request["params"]["runId"], run_id);
+                    shell_active = false;
+                    let marker = "<dim-shell-input kind=\"command\" status=\"stopped\" truncated=\"false\">\n$ sleep 60\nstopped-output\n</dim-shell-input>";
+                    wire2.notice(
+                        "session.event",
+                        json!({
+                            "sessionId": "session",
+                            "branchId": "main",
+                            "event": {
+                                "id": "shell-9",
+                                "sequence": 9,
+                                "create_at": 1,
+                                "type": "input",
+                                "name": "message",
+                                "data": {
+                                    "blocks": [{"type": "raw", "text": marker}],
+                                    "mode": "append"
+                                }
+                            }
+                        }),
+                    );
+                    wire2.reply(&request, json!({"stopped": true}));
+                    let _ = stopped_tx.send(());
+                }
+                "session.detach" => {
+                    wire2.reply(&request, json!({}));
+                    break;
+                }
+                _ => wire2.reply(&request, json!({})),
+            }
+        }
+    });
+
+    let mut command = home.command();
+    sized(&mut command, 120, 36);
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("test / model");
+    terminal.write(b"!sleep 60\r");
+    terminal.until("running step 1");
+    drop_first.send(()).unwrap();
+    terminal.until("Reconnected to App Server.");
+    assert!(
+        !terminal.transcript.contains("App Server connection closed"),
+        "same-instance reconnect must not fail an active daemon shell: {}",
+        terminal.transcript
+    );
+    terminal.until("Ctrl+C to interrupt");
+    terminal.write(b"\x03");
+    stopped_rx.recv_timeout(PATIENCE).unwrap();
+    terminal.until("stopped-output");
+    assert!(
+        !terminal.transcript.contains("App Server connection closed"),
+        "stopping a restored shell must not emit a connection closed error: {}",
+        terminal.transcript
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn tui_reconnect_budget_expiry_reports_latest_reconnect_error() {
+    let home = Home::new();
+    let path = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (release, wait_release) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let (stream1, _) = listener.accept().unwrap();
+        stream1.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire1 = Wire::new(stream1);
+        wire1.2 = true;
+        let hello = wire1.read("hello");
+        wire1.reply(
+            &hello,
+            json!({
+                "instanceId": "server",
+                "serverVersion": env!("CARGO_PKG_VERSION"),
+                "protocolVersion": 4,
+                "daemonProfile": {"kind": "product"},
+                "features": [
+                    "session.create",
+                    "session.history",
+                    "session.history.latestTurn",
+                    "session.input.pending.blockPresence",
+                    "session.methods",
+                    "provider.list"
+                ]
+            }),
+        );
+        let attach = wire1.read("session.attach");
+        wire1.reply(&attach, attach_record(&attach));
+        let history = wire1.read("session.history");
+        wire1.reply(
+            &history,
+            json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+        );
+        wire1.no_context();
+        let providers = wire1.read("account.providers");
+        wire1.reply(&providers, json!([]));
+        wait_release.recv_timeout(PATIENCE).unwrap();
+        drop(wire1);
+
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + PATIENCE;
+        while Instant::now() < deadline && done_rx.try_recv().is_err() {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+                    let mut wire = Wire::new(stream);
+                    let hello = wire.read("hello");
+                    wire.send(json!({
+                        "jsonrpc": "2.0",
+                        "id": hello["id"],
+                        "error": {
+                            "code": -32000,
+                            "message": "The App Server is reloading",
+                            "data": {"appError": "service_reloading"}
+                        }
+                    }));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+    });
+    let mut command = home.command();
+    command.env("DIM_TEST_RECONNECT_TIMEOUT_MS", "500");
+    sized(&mut command, 100, 36);
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("test / model");
+    release.send(()).unwrap();
+    terminal.until("Reconnecting to App Server…");
+    terminal.until("The App Server is reloading");
+    assert!(
+        !terminal.transcript.contains("App Server connection closed"),
+        "budget expiry should report the latest reconnect error: {}",
+        terminal.transcript
+    );
+    let _ = done_tx.send(());
+    terminal.write(b"\x04");
+    terminal.wait();
+    daemon.join().unwrap();
+}

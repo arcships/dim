@@ -761,6 +761,9 @@ impl AgentIndex {
     pub(crate) fn selects_models(&self) -> bool {
         self.selects_models
     }
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stopping.is_cancelled()
+    }
     pub(crate) fn provider_service(&self) -> Option<Arc<ProviderService>> {
         self.selects_models
             .then(|| self.ctx.get()?.get::<ProviderService>())

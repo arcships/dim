@@ -64,6 +64,15 @@ pub(crate) fn is_reconnectable_error(error: &crate::Error) -> bool {
             .is_some_and(is_shutdown_rpc_error)
 }
 
+pub(crate) fn is_endpoint_unavailable(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+        )
+    })
+}
+
 pub(crate) async fn reconnect_client(
     config: &ConnectionConfig,
     features: &[&str],

@@ -1270,7 +1270,15 @@ impl Connection {
             _ = cancel.cancelled() => return,
             result = session.closed() => result,
         };
-        if crate::control::is_shutdown_requested(&self.hub.control) {
+        if crate::control::is_shutdown_requested(&self.hub.control)
+            && self
+                .hub
+                .ctx
+                .get::<crate::agents::AgentIndex>()
+                .is_some_and(|index| index.is_stopping())
+            && cleanup.is_ok()
+            && session.failure().is_none()
+        {
             return;
         }
         let branches: Vec<_> = if version == 1 {

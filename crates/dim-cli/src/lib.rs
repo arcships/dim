@@ -303,17 +303,45 @@ fn flush_history_for_update() {
 
 const UPDATE_DRAFT_ENV: &str = "DIMCODE_UPDATE_DRAFT";
 
-fn take_update_draft(home: &std::path::Path) -> Option<String> {
-    let raw = std::env::var_os(UPDATE_DRAFT_ENV)?;
+fn unlink_candidate_inside_home(canonical_home: &std::path::Path, path: &std::path::Path) {
+    let Some(name) = path.file_name() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        std::path::Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(canonical_parent) = std::fs::canonicalize(parent) else {
+        return;
+    };
+    if canonical_parent.starts_with(canonical_home) {
+        let _ = std::fs::remove_file(canonical_parent.join(name));
+    }
+}
+
+fn take_update_draft_path(home: &std::path::Path, raw: &std::ffi::OsStr) -> Option<String> {
     let path = std::path::PathBuf::from(raw);
     let home = std::fs::canonicalize(home).ok()?;
-    let canonical = std::fs::canonicalize(&path).ok()?;
-    if !canonical.starts_with(&home) {
+    let Ok(canonical) = std::fs::canonicalize(&path) else {
+        unlink_candidate_inside_home(&home, &path);
+        return None;
+    };
+    if canonical == home || !canonical.starts_with(&home) {
+        unlink_candidate_inside_home(&home, &path);
         return None;
     }
     let content = std::fs::read_to_string(&canonical).ok();
     let _ = std::fs::remove_file(&canonical);
     content.filter(|text| !text.is_empty())
+}
+
+fn take_update_draft(home: &std::path::Path) -> Option<String> {
+    let raw = std::env::var_os(UPDATE_DRAFT_ENV)?;
+    take_update_draft_path(home, &raw)
 }
 
 #[cfg(unix)]
@@ -328,7 +356,10 @@ fn write_update_draft(home: &std::path::Path, draft: &str) -> Option<std::path::
         .mode(0o600)
         .open(&path)
         .ok()?;
-    file.write_all(draft.as_bytes()).ok()?;
+    if file.write_all(draft.as_bytes()).is_err() {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
     Some(path)
 }
 
@@ -1406,5 +1437,53 @@ mod upgrade_line_tests {
             let line = store_upgrade_progress_line(Locale::En, stage, Default::default());
             assert!(!line.contains('{'), "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod update_draft_tests {
+    use super::take_update_draft_path;
+
+    #[test]
+    fn consumes_valid_draft_inside_home_and_unlinks_it() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let draft = home.join("update-draft.txt");
+        std::fs::write(&draft, "hello draft").unwrap();
+        assert_eq!(
+            take_update_draft_path(&home, draft.as_os_str()).as_deref(),
+            Some("hello draft")
+        );
+        assert!(!draft.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unlinks_escaped_or_dangling_symlinks_in_home_without_deleting_outside_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let home = dir.path().join("home");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside = outside_dir.join("secret.txt");
+        std::fs::write(&outside, "keep me").unwrap();
+
+        let escaped = home.join("escaped-draft.txt");
+        symlink(&outside, &escaped).unwrap();
+        assert_eq!(take_update_draft_path(&home, escaped.as_os_str()), None);
+        assert!(escaped.symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
+
+        let dangling = home.join("dangling-draft.txt");
+        symlink(outside_dir.join("missing.txt"), &dangling).unwrap();
+        assert_eq!(take_update_draft_path(&home, dangling.as_os_str()), None);
+        assert!(dangling.symlink_metadata().is_err());
+
+        assert_eq!(take_update_draft_path(&home, outside.as_os_str()), None);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "keep me");
     }
 }

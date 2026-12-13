@@ -1303,3 +1303,110 @@ async fn drain_shutdown_aborts_when_requester_disconnects_and_leaves_daemon_open
         ShutdownReason::Graceful
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn faulted_session_still_emits_session_closed_after_shutdown_is_requested() {
+    let faulted_entered = Arc::new(tokio::sync::Notify::new());
+    let faulted_release = Arc::new(tokio::sync::Notify::new());
+    let gate_entered = Arc::new(tokio::sync::Notify::new());
+    let gate_release = Arc::new(tokio::sync::Notify::new());
+    let session_count = Arc::new(AtomicUsize::new(0));
+    struct CloseGate {
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl rutis::host::DynPlugin for CloseGate {
+        fn name(&self) -> &str {
+            "test.session-close-gate"
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                ctx.effect(move || async move {
+                    entered.notify_waiters();
+                    release.notified().await;
+                    Ok(())
+                })?;
+                Ok(rutis::host::Effect::Done)
+            })
+        }
+    }
+
+    let (server, agent) = launch_with(Arc::new(MockTools), ServerConfig::default(), {
+        let faulted_entered = faulted_entered.clone();
+        let faulted_release = faulted_release.clone();
+        let gate_entered = gate_entered.clone();
+        let gate_release = gate_release.clone();
+        let session_count = session_count.clone();
+        move |builder| {
+            let faulted_entered = faulted_entered.clone();
+            let faulted_release = faulted_release.clone();
+            let gate_entered = gate_entered.clone();
+            let gate_release = gate_release.clone();
+            let session_count = session_count.clone();
+            builder.feature(dim_agent_runtime::Feature::new("CloseGate").session(
+                "CloseGate",
+                move |_| {
+                    let index = session_count.fetch_add(1, Ordering::SeqCst);
+                    let (entered, release) = if index == 0 {
+                        (faulted_entered.clone(), faulted_release.clone())
+                    } else {
+                        (gate_entered.clone(), gate_release.clone())
+                    };
+                    Ok(Box::new(CloseGate { entered, release }))
+                },
+            ));
+        }
+    })
+    .await;
+
+    let mut viewer = Client::new_version(&server, false, 3).await;
+    let created = viewer.rpc("session.create", create(json!([]))).await;
+    assert_ok(&created);
+    let sid_faulted = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &viewer
+            .rpc("session.attach", json!({"sessionId": sid_faulted}))
+            .await,
+    );
+
+    let gate_agent = viewer.rpc("agent.create", json!({})).await;
+    assert_ok(&gate_agent);
+    let mut gate_params = create(json!([]));
+    gate_params["agentId"] = gate_agent["result"]["agentId"].clone();
+    let created_gate = viewer.rpc("session.create", gate_params).await;
+    assert_ok(&created_gate);
+
+    let entered_faulted = faulted_entered.notified();
+    agent
+        .routed_session(&sid_faulted)
+        .unwrap()
+        .scope()
+        .report_fault(dim_agent_runtime::SessionFault::from(
+            dim_agent_runtime::AgentError::fault("test", "faulted during drain"),
+        ));
+    settled("faulted session entered close", entered_faulted).await;
+
+    let entered_gate = gate_entered.notified();
+    let mut stopper = Client::new_version(&server, false, 3).await;
+    let shutdown_id = stopper
+        .send(
+            "daemon.shutdown",
+            json!({"drain": true, "drainTimeoutMs": 5000}),
+        )
+        .await;
+    settled("shutdown entered settle_all gate", entered_gate).await;
+
+    faulted_release.notify_waiters();
+    let closed = settled("session.closed notice", viewer.notice("session.closed")).await;
+    assert_eq!(closed["params"]["sessionId"], sid_faulted);
+    assert_eq!(closed["params"]["reason"], "Session failed");
+
+    gate_release.notify_waiters();
+    assert_ok(&stopper.response(shutdown_id).await);
+    assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
+}

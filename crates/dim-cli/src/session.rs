@@ -207,45 +207,53 @@ async fn reconnect_line(
                 if tokio::time::Instant::now() >= deadline {
                     return Err(last_error);
                 }
-                if let Ok(mut fresh) = crate::client::reconnect_client(&config, &[]).await {
-                    let same_instance = fresh.instance_id() == old_instance;
-                    let restored: Result<()> = async {
-                        attach(&mut fresh, session_id, display.json).await?;
-                        let summaries = !display.json
-                            && fresh.offers("session.history.display")
-                            && fresh.offers("session.history.detail");
-                        display.cursor = read_history_mode(
-                            &mut fresh,
-                            session_id,
-                            conversation,
-                            display.cursor,
-                            &mut |value| display.event(serde_json::from_value(value)?, true),
-                            summaries,
-                        )
-                        .await?;
-                        if same_instance {
-                            questions.reconnect(&mut fresh, session_id, conversation).await?;
-                        } else {
-                            *questions = Questions::default();
-                        }
-                        Ok(())
-                    }
-                    .await;
-                    match restored {
-                        Ok(()) => {
-                            *client = fresh;
-                            display.record(if same_instance {
-                                "[reconnected] App Server connection restored."
+                match crate::client::reconnect_client(&config, &[]).await {
+                    Ok(mut fresh) => {
+                        let same_instance = fresh.instance_id() == old_instance;
+                        let restored: Result<()> = async {
+                            attach(&mut fresh, session_id, display.json).await?;
+                            let summaries = !display.json
+                                && fresh.offers("session.history.display")
+                                && fresh.offers("session.history.detail");
+                            display.cursor = read_history_mode(
+                                &mut fresh,
+                                session_id,
+                                conversation,
+                                display.cursor,
+                                &mut |value| display.event(serde_json::from_value(value)?, true),
+                                summaries,
+                            )
+                            .await?;
+                            if same_instance {
+                                questions.reconnect(&mut fresh, session_id, conversation).await?;
                             } else {
-                                "[reconnected] App Server restarted; previous turn interrupted. Continue below."
-                            })?;
-                            return Ok(LineReconnect::Restored { same_instance });
+                                *questions = Questions::default();
+                            }
+                            Ok(())
                         }
-                        Err(error) if crate::client::is_reconnectable_error(&error) => {
+                        .await;
+                        match restored {
+                            Ok(()) => {
+                                *client = fresh;
+                                display.record(if same_instance {
+                                    "[reconnected] App Server connection restored."
+                                } else {
+                                    "[reconnected] App Server restarted; previous turn interrupted. Continue below."
+                                })?;
+                                return Ok(LineReconnect::Restored { same_instance });
+                            }
+                            Err(error) if crate::client::is_reconnectable_error(&error) => {
+                                last_error = error;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(error) if crate::client::is_reconnectable_error(&error) => {
+                        if !crate::client::is_endpoint_unavailable(&error) {
                             last_error = error;
                         }
-                        Err(error) => return Err(error),
                     }
+                    Err(error) => return Err(error),
                 }
                 delay = (delay * 2).min(crate::client::RECONNECT_MAX_DELAY);
                 next_attempt = tokio::time::Instant::now() + delay;
