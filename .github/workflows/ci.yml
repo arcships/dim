@@ -84,6 +84,30 @@ jobs:
           $script = Join-Path $env:RUNNER_TEMP 'ci-clear-git-lock.ps1'
           Invoke-WebRequest -UseBasicParsing -ErrorAction Stop -Uri "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/$env:GITHUB_WORKFLOW_SHA/scripts/ci-clear-git-lock.ps1" -OutFile $script
           & $script
+      - &wait-for-github
+        name: Wait for github.com:443 to accept connections
+        shell: powershell
+        run: |
+          $deadline = (Get-Date).AddMinutes(5)
+          $attempt = 0
+          while ($true) {
+            $attempt++
+            $client = New-Object System.Net.Sockets.TcpClient
+            $watch = [System.Diagnostics.Stopwatch]::StartNew()
+            $outcome = 'connect timed out after 15000ms'
+            try {
+              $connected = $client.ConnectAsync('github.com', 443).Wait(15000)
+              if ($connected -and $client.Connected) { $outcome = "connected in $($watch.ElapsedMilliseconds)ms" }
+            } catch { $outcome = "connect failed: $($_.Exception.Message)" }
+            finally { $client.Dispose() }
+            Write-Host "attempt $attempt at $(Get-Date -Format o): github.com:443 $outcome; HTTPS_PROXY=$env:HTTPS_PROXY ALL_PROXY=$env:ALL_PROXY"
+            if ($outcome -like 'connected*') { break }
+            if ((Get-Date) -gt $deadline) {
+              Write-Error "github.com:443 stayed unreachable for 5 minutes across $attempt attempts; this runner cannot reach GitHub"
+              exit 1
+            }
+            Start-Sleep -Seconds 15
+          }
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -130,6 +154,7 @@ jobs:
       RUSTC_WRAPPER: ""
     steps:
       - *clear-windows-git-lock
+      - *wait-for-github
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
@@ -201,6 +226,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - *clear-windows-git-lock
+      - *wait-for-github
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
