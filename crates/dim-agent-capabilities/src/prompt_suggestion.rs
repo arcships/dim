@@ -32,7 +32,6 @@ pub const SOURCE: &str = "prompt-suggestion";
 pub const NAMESPACE: &str = "session.suggestion";
 pub const NOTICE_SOURCE: &str = "PromptSuggestion";
 const DEADLINE: Duration = Duration::from_secs(30);
-const UNUSED_LIMIT: u32 = 20;
 const REQUEST_ID: &str = "requestId";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -40,15 +39,21 @@ const REQUEST_ID: &str = "requestId";
 pub struct PromptSuggestionConfig {
     pub enabled: bool,
     pub max_chars: u32,
+    #[serde(default = "default_max_unused")]
+    pub max_unused: u32,
 }
 fn default_max_chars() -> u32 {
     80
+}
+fn default_max_unused() -> u32 {
+    20
 }
 impl Default for PromptSuggestionConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             max_chars: default_max_chars(),
+            max_unused: default_max_unused(),
         }
     }
 }
@@ -977,7 +982,7 @@ impl Part {
         {
             return Decision::Shared;
         }
-        if state.unused >= UNUSED_LIMIT {
+        if state.unused >= settings.max_unused.clamp(1, 200) {
             return Decision::Refused("throttled");
         }
         if let Some(reason) = self.refuse(state, turn_id) {

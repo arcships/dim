@@ -1466,6 +1466,42 @@ async fn the_reader_keeps_a_reply_the_same_however_it_is_chunked() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_max_unused_setting_throttles_after_one_unused_offer() {
+    let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
+    let (mut client, id) = create(&fixture, true).await;
+    submit(&mut client, &id, "add a test").await;
+    let turn = latest_turn(&mut client, &id).await;
+    configure(&mut client, json!({"enabled":true,"maxUnused":1})).await;
+
+    assert_eq!(
+        suggest(&mut client, &id, &turn).await,
+        json!({"accepted": true})
+    );
+    suggestion_notice(&mut client, "offer").await;
+    respond(&mut client, &id, &turn, "dismiss").await;
+    suggestion_notice(&mut client, "cleared").await;
+
+    assert_eq!(
+        suggest(&mut client, &id, &turn).await,
+        json!({"accepted": false, "reason": "throttled"})
+    );
+    assert_eq!(
+        fixture.model.suggestions().len(),
+        1,
+        "no request while throttled"
+    );
+
+    configure(&mut client, json!({"enabled":false,"maxUnused":1})).await;
+    configure(&mut client, json!({"enabled":true,"maxUnused":1})).await;
+    assert_eq!(
+        suggest(&mut client, &id, &turn).await,
+        json!({"accepted": true})
+    );
+    suggestion_notice(&mut client, "offer").await;
+    fixture.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn twenty_unused_offers_stop_offering_until_an_accept() {
     let fixture = serve_fixture(Reply::Text("run the tests".into())).await;
     let (mut client, id) = create(&fixture, true).await;
@@ -1626,12 +1662,14 @@ async fn the_settings_source_is_user_only_and_range_checked() {
     assert_ok(&read);
     assert_eq!(
         read["result"]["document"],
-        json!({"enabled": false, "maxChars": 80})
+        json!({"enabled": false, "maxChars": 80, "maxUnused": 20})
     );
     let revision = read["result"]["revision"].clone();
     for document in [
         json!({"enabled":true,"maxChars":5}),
         json!({"enabled":true,"maxChars":201}),
+        json!({"enabled":true,"maxUnused":0}),
+        json!({"enabled":true,"maxUnused":201}),
         json!({"enabled":true,"unknown":true}),
     ] {
         let refused = client

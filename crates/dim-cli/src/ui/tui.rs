@@ -2427,6 +2427,7 @@ impl App {
             expected_revision: setting.revision,
             enabled: !setting.document.enabled,
             max_chars: setting.document.max_chars,
+            max_unused: setting.document.max_unused,
         });
     }
 
@@ -15813,6 +15814,7 @@ mod tests {
             document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig {
                 enabled: false,
                 max_chars: 80,
+                max_unused: 20,
             },
         })));
         let row = |app: &mut App| {
@@ -15840,6 +15842,7 @@ mod tests {
                 expected_revision,
                 enabled: true,
                 max_chars: 80,
+                max_unused: 20,
             }) if expected_revision == "r1"
         ));
         app.apply(Update::SuggestionSetting(Ok(SuggestionSetting {
@@ -15847,6 +15850,7 @@ mod tests {
             document: dim_agent_capabilities::prompt_suggestion::PromptSuggestionConfig {
                 enabled: true,
                 max_chars: 80,
+                max_unused: 20,
             },
         })));
         assert!(row(&mut app).starts_with("on"));

@@ -2633,6 +2633,7 @@ impl Worker {
                 expected_revision,
                 enabled,
                 max_chars,
+                max_unused,
             } => {
                 let result = self
                     .client
@@ -2642,7 +2643,7 @@ impl Worker {
                             "source": "prompt-suggestion",
                             "scope": "user",
                             "expectedRevision": expected_revision,
-                            "document": {"enabled": enabled, "maxChars": max_chars},
+                            "document": {"enabled": enabled, "maxChars": max_chars, "maxUnused": max_unused},
                         }),
                     )
                     .await
@@ -7046,6 +7047,12 @@ mod tests {
         assert_eq!(setting.revision, "r1");
         assert!(setting.document.enabled);
         assert_eq!(setting.document.max_chars, 120);
+        assert_eq!(setting.document.max_unused, 20);
+        let with_limit = suggestion_setting(
+            json!({"revision":"r2","document":{"enabled":true,"maxChars":120,"maxUnused":30}}),
+        )
+        .unwrap();
+        assert_eq!(with_limit.document.max_unused, 30);
     }
 
     #[test]

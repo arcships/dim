@@ -333,6 +333,7 @@ pub enum Command {
         expected_revision: String,
         enabled: bool,
         max_chars: u32,
+        max_unused: u32,
     },
     ReadCompactionSetting,
     SaveCompactionSetting {

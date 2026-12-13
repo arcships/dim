@@ -77,6 +77,12 @@ impl DynPlugin for PromptSuggestionSettingsPlugin {
                                 "minimum": 10,
                                 "maximum": 200,
                                 "default": 80
+                            },
+                            "maxUnused": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "maximum": 200,
+                                "default": 20
                             }
                         }
                     }),

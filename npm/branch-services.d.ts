@@ -1241,6 +1241,7 @@ export interface PromptSources {
 export type PromptSuggestionConfig = {
   enabled: boolean
   maxChars: number
+  maxUnused?: number
 }
 
 export type PromptSuggestionSettingsError = { code: "failed"; message: string } | { code: "cancelled"; message: string }
