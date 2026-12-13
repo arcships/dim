@@ -349,6 +349,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "활성 세션",
         "new-session draft" => "새 세션 초안",
         "Tool approvals: {title} ({target})" => "도구 승인: {title} ({target})",
+        "Reconnecting to App Server…" => "App Server에 다시 연결하는 중…",
+        "Reconnecting to App Server… draft kept" => "App Server에 다시 연결하는 중… 초안 보존됨",
+        "Reconnected to App Server." => "App Server에 다시 연결되었습니다.",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "App Server에 다시 연결되었습니다. 이전 턴이 중단되었습니다. 아래에서 계속하세요."
+        }
         "Disconnected · draft kept" => "연결 끊김 · 초안 보존됨",
         "The App Server closed this interface: {reason}" => "App Server가 화면을 닫음: {reason}",
         "Disconnected; draft kept. Exit and resume this Session." => {

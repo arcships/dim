@@ -335,6 +335,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "目前工作階段",
         "new-session draft" => "新工作階段草稿",
         "Tool approvals: {title} ({target})" => "工具核准：{title}（{target}）",
+        "Reconnecting to App Server…" => "正在重新連線至 App Server…",
+        "Reconnecting to App Server… draft kept" => "正在重新連線至 App Server… 草稿已保留",
+        "Reconnected to App Server." => "已重新連線至 App Server。",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "已重新連線至 App Server；上一輪已中斷，可在下方繼續對話。"
+        }
         "Disconnected · draft kept" => "連線已中斷 · 草稿已保留",
         "The App Server closed this interface: {reason}" => "App Server 已關閉此介面：{reason}",
         "Disconnected; draft kept. Exit and resume this Session." => {

@@ -365,6 +365,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "sesi aktif",
         "new-session draft" => "draf sesi baru",
         "Tool approvals: {title} ({target})" => "Persetujuan tool: {title} ({target})",
+        "Reconnecting to App Server…" => "Menyambungkan ulang ke App Server…",
+        "Reconnecting to App Server… draft kept" => {
+            "Menyambungkan ulang ke App Server… draf disimpan"
+        }
+        "Reconnected to App Server." => "Tersambung ulang ke App Server.",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "Tersambung ulang ke App Server; giliran sebelumnya terganggu. Lanjutkan di bawah."
+        }
         "Disconnected · draft kept" => "Terputus · draf disimpan",
         "The App Server closed this interface: {reason}" => {
             "App Server menutup antarmuka ini: {reason}"

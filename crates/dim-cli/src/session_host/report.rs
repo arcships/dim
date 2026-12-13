@@ -320,13 +320,7 @@ mod tests {
             Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
                 .unwrap();
         let (updates, receiver) = std::sync::mpsc::channel();
-        let mut worker = Worker::new(
-            options,
-            client,
-            updates,
-            rutis::Ctx::root().unwrap(),
-            tokio::sync::oneshot::channel().0,
-        );
+        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
         worker.session_id = "attached".into();
         assert!(
             worker

@@ -88,6 +88,12 @@ pub(super) struct SavedDraft {
     saved_shell: Option<Shell>,
 }
 
+impl SavedDraft {
+    pub(super) fn text(&self) -> &str {
+        self.area.text()
+    }
+}
+
 pub struct Composer {
     area: TextArea,
     state: TextAreaState,

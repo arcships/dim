@@ -367,6 +367,12 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "アクティブセッション",
         "new-session draft" => "新規セッション下書き",
         "Tool approvals: {title} ({target})" => "ツール承認：{title}（{target}）",
+        "Reconnecting to App Server…" => "App Server に再接続中…",
+        "Reconnecting to App Server… draft kept" => "App Server に再接続中… 下書きを保持しました",
+        "Reconnected to App Server." => "App Server に再接続しました。",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "App Server に再接続しました。前のターンは中断されました。以下から続けてください。"
+        }
         "Disconnected · draft kept" => "切断 · 下書き保持",
         "The App Server closed this interface: {reason}" => {
             "App Server が画面を閉じました：{reason}"

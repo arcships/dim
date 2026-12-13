@@ -972,6 +972,14 @@ impl Projection {
         });
     }
 
+    pub fn clear_approvals(&mut self) {
+        self.approvals.clear();
+    }
+
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
     pub fn snapshot(&self) -> ViewSnapshot {
         let mut pending: Vec<_> = self.user_queue().collect();
         pending.sort_by_key(|input| (!input.applied, input.sequence));

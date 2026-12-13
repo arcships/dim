@@ -503,6 +503,11 @@ impl Worker {
         if !request.current || request.session_id != self.session_id {
             return Ok(());
         }
+        if let Err(error) = &result
+            && client::is_shutdown_rpc_error(error)
+        {
+            return Err(Box::new(result.unwrap_err()));
+        }
         if let ReadStage::ToolOrigin {
             request_id,
             call_id,

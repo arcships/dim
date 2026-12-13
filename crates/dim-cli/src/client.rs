@@ -33,6 +33,71 @@ pub use dim_client::{
     Client, ConnectionConfig, DaemonProfile, Message, RequestTooLarge, RpcError, Server, app_error,
 };
 
+pub(crate) const RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(250);
+pub(crate) const RECONNECT_MAX_DELAY: Duration = Duration::from_secs(2);
+const RECONNECT_BUDGET: Duration = Duration::from_secs(60);
+
+pub(crate) fn reconnect_budget() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(millis) = std::env::var_os("DIM_TEST_RECONNECT_TIMEOUT_MS")
+        .and_then(|value| value.to_str().and_then(|value| value.parse().ok()))
+    {
+        return Duration::from_millis(millis);
+    }
+    RECONNECT_BUDGET
+}
+
+pub(crate) fn is_shutdown_rpc_error(error: &dim_client::RpcError) -> bool {
+    error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("appError"))
+        .and_then(serde_json::Value::as_str)
+        == Some("daemon_draining")
+        || (error.code == -32603 && error.message == "Server is shutting down")
+}
+
+pub(crate) fn is_reconnectable_error(error: &crate::Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some()
+        || error
+            .downcast_ref::<dim_client::RpcError>()
+            .is_some_and(is_shutdown_rpc_error)
+}
+
+pub(crate) async fn reconnect_client(
+    config: &ConnectionConfig,
+    features: &[&str],
+) -> Result<Client> {
+    let mut config = config.clone();
+    loop {
+        let mut client = Client::open(&config, false).await?;
+        let id = client.greet_with_features(features).await?;
+        let greeting = match client
+            .response(id)
+            .await
+            .and_then(|reply| client.complete_hello(reply))
+        {
+            Err(error) if hello_invalid_params(&error) => {
+                let id = client.greet_without_features().await?;
+                client
+                    .response(id)
+                    .await
+                    .and_then(|reply| client.complete_hello(reply))
+            }
+            other => other,
+        };
+        match greeting {
+            Ok(_) => return Ok(client),
+            Err(error)
+                if protocol_refused(&error) && config.protocol_version > CLIENT_PROTOCOL_FLOOR =>
+            {
+                config.protocol_version -= 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub fn server(options: &Options) -> Result<Server> {
     let Some(path) = &options.server else {
         return Ok(Server {

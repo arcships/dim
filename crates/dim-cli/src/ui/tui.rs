@@ -157,6 +157,7 @@ pub fn is_interactive() -> bool {
 pub struct UpdateRequest {
     pub fullscreen: bool,
     pub session_id: Option<String>,
+    pub draft: Option<String>,
 }
 
 pub fn run(
@@ -271,6 +272,13 @@ fn run_terminal(
     );
     app.fullscreen = full.is_some();
     app.initial = surroundings.initial;
+    if let Some(draft) = surroundings.draft {
+        if surroundings.resume.is_some() {
+            app.startup_draft = Some(draft);
+        } else {
+            app.composer.set_draft(&draft);
+        }
+    }
     app.awaiting_window = surroundings.resume.is_some();
     if surroundings.resume.is_some() {
         app.switches.begin(SwitchKind::Resumed);
@@ -953,9 +961,21 @@ fn run_terminal(
     };
     let resume =
         (app.session_active() && !app.session_id.is_empty()).then_some(app.session_id.as_str());
-    let request = app.update_requested.then(|| UpdateRequest {
-        fullscreen: app.fullscreen,
-        session_id: (!app.session_id.is_empty()).then(|| app.session_id.clone()),
+    let request = app.update_requested.then(|| {
+        let draft = if !app.composer.is_empty() {
+            Some(app.composer.text().to_owned())
+        } else {
+            app.palette_stash
+                .as_ref()
+                .map(SavedDraft::text)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        UpdateRequest {
+            fullscreen: app.fullscreen,
+            session_id: (!app.session_id.is_empty()).then(|| app.session_id.clone()),
+            draft,
+        }
     });
     if request.is_some() {
         bytes.extend(b"\r\n");
@@ -1379,6 +1399,7 @@ struct App {
     label: Option<ModelLabel>,
     failure: Option<String>,
     failure_resumable: bool,
+    reconnecting: bool,
     exit_code: Option<i32>,
     failure_committed: bool,
     planner: StreamPlanner,
@@ -1476,6 +1497,7 @@ struct App {
     update_requested: bool,
     line_draft: Option<LineDraft>,
     fork_draft: Option<String>,
+    startup_draft: Option<String>,
     management_edits: Vec<ManagementDraft>,
     management_named: Option<(Area, ManagementAction, Option<String>)>,
     suggestion: Option<Suggestion>,
@@ -1778,6 +1800,7 @@ impl App {
             label: None,
             failure: None,
             failure_resumable: true,
+            reconnecting: false,
             exit_code: None,
             failure_committed: false,
             planner: StreamPlanner::new(),
@@ -1875,6 +1898,7 @@ impl App {
             update_requested: false,
             line_draft: None,
             fork_draft: None,
+            startup_draft: None,
             management_edits: Vec::new(),
             management_named: None,
             suggestion: None,
@@ -2124,7 +2148,9 @@ impl App {
     }
 
     fn running(&self) -> bool {
-        self.failure.is_none() && self.snapshot.as_ref().is_some_and(|s| s.running)
+        self.failure.is_none()
+            && !self.reconnecting
+            && self.snapshot.as_ref().is_some_and(|s| s.running)
     }
 
     fn poll_interval(&self) -> Duration {
@@ -3613,6 +3639,36 @@ impl App {
             Update::DaemonCapabilities { can_drain } => {
                 self.daemon_can_drain = can_drain;
             }
+            Update::Reconnecting => {
+                for pending in self.deliveries.values_mut() {
+                    pending.in_flight = false;
+                }
+                self.retain_preparing_draft();
+                self.reconnecting = true;
+                self.run_started = None;
+            }
+            Update::Reconnected {
+                same_instance,
+                interrupted,
+            } => {
+                self.reconnecting = false;
+                self.failure = None;
+                self.failure_committed = false;
+                if !same_instance {
+                    self.shell = None;
+                    self.answered.clear();
+                    if matches!(self.prompt, Some(Prompt::Permission(_) | Prompt::Ask(_))) {
+                        self.prompt = None;
+                    }
+                    self.question_stash = None;
+                }
+                self.set_notice(t(if interrupted {
+                    "Reconnected to App Server; previous turn interrupted. Continue below."
+                } else {
+                    "Reconnected to App Server."
+                }));
+                self.sync_prompt();
+            }
             Update::Upgrade(offer) => {
                 self.upgrade = Some(UpgradeDialog::new(offer));
                 self.reopen_upgrade();
@@ -3678,6 +3734,7 @@ impl App {
                     .remove(&(branch_id.clone(), request_id.clone()));
             }
             Update::Failed(message) => {
+                self.reconnecting = false;
                 for pending in self.deliveries.values_mut() {
                     pending.in_flight = false;
                 }
@@ -3969,6 +4026,21 @@ impl App {
             if matches!(panel.key(key), Effect::Close) {
                 self.prompt = None;
                 self.sync_prompt();
+            }
+            return Outcome::Continue;
+        }
+        if self.reconnecting {
+            let command = (key.code == KeyCode::Enter && self.composer.command_entry())
+                .then(|| self.composer.text().trim());
+            if (ctrl && matches!(key.code, KeyCode::Char('c' | 'd'))) || command == Some("/exit") {
+                return Outcome::Exit(130);
+            }
+            if key.code == KeyCode::Enter {
+                self.set_notice(t("Reconnecting to App Server… draft kept"));
+            } else if key.code == KeyCode::Esc {
+                self.prompt = None;
+            } else if self.prompt.is_none() {
+                self.composer.handle_key(key);
             }
             return Outcome::Continue;
         }
@@ -4425,7 +4497,7 @@ impl App {
         for image in &initial.images {
             let _ = self.composer.attach_image(image.clone());
         }
-        if self.failure.is_some() {
+        if self.failure.is_some() || self.reconnecting {
             return Outcome::Continue;
         }
         let outcome = self.composer.submit();
@@ -8705,6 +8777,10 @@ impl App {
             && kind == SwitchKind::Forked
         {
             self.composer.set_draft(&text);
+        } else if let Some(text) = self.startup_draft.take()
+            && kind == SwitchKind::Resumed
+        {
+            self.composer.set_draft(&text);
         }
         self.card_blocks.clear();
         self.message_blocks.clear();
@@ -9771,6 +9847,7 @@ impl App {
     fn slot(&self) -> Option<String> {
         match &self.notice {
             Some((text, _)) => Some(text.clone()),
+            None if self.reconnecting => Some(t("Reconnecting to App Server…").to_owned()),
             None if self.failure.is_some() => Some(t("Disconnected · draft kept").to_owned()),
             None => match &self.snapshot {
                 Some(s) if !s.questions.is_empty() => Some(t("answer required").to_owned()),
@@ -10004,7 +10081,7 @@ impl App {
     }
 
     fn replaced_notice(&self, cols: usize) -> Vec<String> {
-        if self.notice.is_none() && self.failure.is_none() {
+        if self.notice.is_none() && self.failure.is_none() && !self.reconnecting {
             return Vec::new();
         }
         let Some(text) = self.slot() else {
@@ -14349,6 +14426,102 @@ mod tests {
                 "the 32-column notice keeps its whole text (fullscreen: {fullscreen}):\n{}",
                 narrow.join("\n")
             );
+        }
+    }
+
+    #[test]
+    fn reconnecting_keeps_draft_and_reconnected_distinguishes_instance_identity() {
+        use crate::ui::render::panel::strip_escapes;
+        for fullscreen in [false, true] {
+            let (mut app, _home) = status_app("local", "fixture-model", Some("high"));
+            app.fullscreen = fullscreen;
+            app.set_draft("draft before drop");
+            app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                approvals: vec![crate::model::view::ApprovalView {
+                    member: None,
+                    request_id: "r1".into(),
+                    branch_id: "main".into(),
+                    reason: "shell command".into(),
+                    tool_name: "exec".into(),
+                    tool_input: serde_json::Value::Null,
+                    always: None,
+                }],
+                ..ViewSnapshot::default()
+            })));
+            assert!(matches!(app.prompt, Some(Prompt::Permission(_))));
+
+            app.apply(Update::Reconnecting);
+            assert_eq!(app.composer.text(), "draft before drop");
+            let reconnecting_frame: Vec<String> = app
+                .frame((100, 24))
+                .live
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect();
+            assert!(
+                reconnecting_frame
+                    .iter()
+                    .any(|row| row.contains("Reconnecting to App Server…")),
+                "fullscreen: {fullscreen}\n{}",
+                reconnecting_frame.join("\n")
+            );
+            press(&mut app, KeyCode::Enter);
+            assert_eq!(app.composer.text(), "draft before drop");
+            let draft_kept_frame: Vec<String> = app
+                .frame((100, 24))
+                .live
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect();
+            assert!(
+                draft_kept_frame
+                    .iter()
+                    .any(|row| row.contains("Reconnecting to App Server… draft kept")),
+                "fullscreen: {fullscreen}\n{}",
+                draft_kept_frame.join("\n")
+            );
+
+            app.apply(Update::Reconnected {
+                same_instance: true,
+                interrupted: false,
+            });
+            assert!(matches!(app.prompt, Some(Prompt::Permission(_))));
+            assert_eq!(app.composer.text(), "draft before drop");
+
+            app.apply(Update::Reconnecting);
+            app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+                session_id: "s1".into(),
+                ..ViewSnapshot::default()
+            })));
+            app.apply(Update::Reconnected {
+                same_instance: false,
+                interrupted: true,
+            });
+            assert!(app.prompt.is_none());
+            assert_eq!(app.composer.text(), "draft before drop");
+            let interrupted_frame: Vec<String> = app
+                .frame((100, 24))
+                .live
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect();
+            assert!(
+                interrupted_frame.iter().any(|row| {
+                    row.contains(
+                        "Reconnected to App Server; previous turn interrupted. Continue below.",
+                    )
+                }),
+                "fullscreen: {fullscreen}\n{}",
+                interrupted_frame.join("\n")
+            );
+
+            app.apply(Update::Reconnecting);
+            let outcome = app.handle(InputEvent::Key(crate::ui::terminal::KeyEvent::new(
+                KeyCode::Char('c'),
+                Modifiers::CTRL,
+            )));
+            assert!(matches!(outcome, Outcome::Exit(130)));
         }
     }
 

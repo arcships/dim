@@ -1117,3 +1117,102 @@ async fn forced_shutdown_cuts_an_active_drain_short_without_deadlocking() {
         ShutdownReason::Forced
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_shutdown_and_drain_do_not_emit_session_closed_to_attached_clients() {
+    for params in [json!({}), json!({"drain": true, "drainTimeoutMs": 5000})] {
+        let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
+        let mut viewer = Client::new_version(&server, false, 3).await;
+        let created = viewer.rpc("session.create", create(json!([]))).await;
+        assert_ok(&created);
+        let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        assert_ok(
+            &viewer
+                .rpc("session.attach", json!({"sessionId": sid}))
+                .await,
+        );
+        let mut stopper = Client::new_version(&server, false, 3).await;
+        let reply = stopper.rpc("daemon.shutdown", params.clone()).await;
+        assert_ok(&reply);
+        assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
+        let mut received = std::mem::take(&mut viewer.notices);
+        if let Transport::Unix(stream) = &mut viewer.transport {
+            loop {
+                let mut line = String::new();
+                match tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut line))
+                    .await
+                    .expect("attached viewer must reach EOF on daemon shutdown")
+                    .unwrap()
+                {
+                    0 => break,
+                    _ => received.push(serde_json::from_str(&line).unwrap()),
+                }
+            }
+        }
+        assert!(
+            !received
+                .iter()
+                .any(|frame| frame["method"] == "session.closed"),
+            "daemon.shutdown {params} must not emit session.closed to attached clients: {received:?}"
+        );
+    }
+
+    for (wait_ms, drain_ms) in [(200_u64, 5_000_u64), (60_000_u64, 150_u64)] {
+        let server = launch(Arc::new(MockTools), ServerConfig::default()).await;
+        let mut viewer = Client::new_version(&server, false, 3).await;
+        let created = viewer.rpc("session.create", create(json!(["wait"]))).await;
+        assert_ok(&created);
+        let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+        assert_ok(
+            &viewer
+                .rpc("session.attach", json!({"sessionId": sid}))
+                .await,
+        );
+        assert_ok(
+            &viewer
+                .rpc(
+                    "session.submit",
+                    json!({"sessionId": sid, "branchId": "main", "text": format!("tool:wait {{\"millis\":{wait_ms},\"text\":\"finished\"}}")}),
+                )
+                .await,
+        );
+        let mut drainer = Client::new_version(&server, false, 3).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let listed = drainer.rpc("session.summaries", json!({})).await;
+            if listed["result"][0]["running"] == json!(true) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{listed}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let drain_id = drainer
+            .send(
+                "daemon.shutdown",
+                json!({"drain": true, "drainTimeoutMs": drain_ms}),
+            )
+            .await;
+        assert_ok(&drainer.response(drain_id).await);
+        assert_eq!(server.join().await.unwrap(), ShutdownReason::Graceful);
+        let mut received = std::mem::take(&mut viewer.notices);
+        if let Transport::Unix(stream) = &mut viewer.transport {
+            loop {
+                let mut line = String::new();
+                match tokio::time::timeout(Duration::from_secs(5), stream.read_line(&mut line))
+                    .await
+                    .expect("attached viewer must reach EOF after drained shutdown")
+                    .unwrap()
+                {
+                    0 => break,
+                    _ => received.push(serde_json::from_str(&line).unwrap()),
+                }
+            }
+        }
+        assert!(
+            !received
+                .iter()
+                .any(|frame| frame["method"] == "session.closed"),
+            "drained daemon.shutdown (wait={wait_ms}, drain={drain_ms}) must not emit session.closed: {received:?}"
+        );
+    }
+}

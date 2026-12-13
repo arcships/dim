@@ -170,6 +170,90 @@ fn shell_result(value: Value, run_id: &str, display: &mut Display) -> Result<()>
     Ok(())
 }
 
+enum LineReconnect {
+    Restored,
+    Interrupted,
+}
+
+async fn reconnect_line(
+    client: &mut Client,
+    session_id: &str,
+    conversation: &str,
+    display: &mut Display,
+    questions: &mut Questions,
+    interrupts: &mut Interrupts,
+    cause: crate::Error,
+) -> Result<LineReconnect> {
+    display.close_reply()?;
+    display.finish_text()?;
+    let old_instance = client.instance_id().to_owned();
+    let config = client.connection_config().clone();
+    display.record("[reconnecting] App Server connection lost; reconnecting...")?;
+    let budget = crate::client::reconnect_budget();
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut delay = crate::client::RECONNECT_INITIAL_DELAY.min(budget);
+    let mut next_attempt = tokio::time::Instant::now() + delay;
+    let mut last_error = cause;
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(last_error);
+        }
+        let wake = next_attempt.min(deadline);
+        tokio::select! {
+            biased;
+            _ = interrupts.recv() => return Ok(LineReconnect::Interrupted),
+            () = tokio::time::sleep_until(wake) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(last_error);
+                }
+                if let Ok(mut fresh) = crate::client::reconnect_client(&config, &[]).await {
+                    let same_instance = fresh.instance_id() == old_instance;
+                    let restored: Result<()> = async {
+                        attach(&mut fresh, session_id, display.json).await?;
+                        let summaries = !display.json
+                            && fresh.offers("session.history.display")
+                            && fresh.offers("session.history.detail");
+                        display.cursor = read_history_mode(
+                            &mut fresh,
+                            session_id,
+                            conversation,
+                            display.cursor,
+                            &mut |value| display.event(serde_json::from_value(value)?, true),
+                            summaries,
+                        )
+                        .await?;
+                        if same_instance {
+                            questions.start(&mut fresh, session_id, conversation).await?;
+                        } else {
+                            *questions = Questions::default();
+                        }
+                        Ok(())
+                    }
+                    .await;
+                    match restored {
+                        Ok(()) => {
+                            *client = fresh;
+                            display.failed = false;
+                            display.record(if same_instance {
+                                "[reconnected] App Server connection restored."
+                            } else {
+                                "[reconnected] App Server restarted; previous turn interrupted. Continue below."
+                            })?;
+                            return Ok(LineReconnect::Restored);
+                        }
+                        Err(error) if crate::client::is_reconnectable_error(&error) => {
+                            last_error = error;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                delay = (delay * 2).min(crate::client::RECONNECT_MAX_DELAY);
+                next_attempt = tokio::time::Instant::now() + delay;
+            }
+        }
+    }
+}
+
 async fn attach(client: &mut Client, session_id: &str, json: bool) -> Result<Attached> {
     #[derive(serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -385,7 +469,7 @@ pub async fn chat(
         questions.start(client, &session_id, &conversation).await?;
         display.failed = false;
         display.muted = false;
-        let mut code = wait_turn(
+        let mut code = match wait_turn(
             client,
             &session_id,
             &conversation,
@@ -396,7 +480,27 @@ pub async fn chat(
             &mut questions,
             None,
         )
-        .await?;
+        .await
+        {
+            Ok(code) => code,
+            Err(error) if interactive && crate::client::is_reconnectable_error(&error) => {
+                match reconnect_line(
+                    client,
+                    &session_id,
+                    &conversation,
+                    &mut display,
+                    &mut questions,
+                    &mut interrupts,
+                    error,
+                )
+                .await?
+                {
+                    LineReconnect::Restored => 0,
+                    LineReconnect::Interrupted => return Ok(130),
+                }
+            }
+            Err(error) => return Err(error),
+        };
         if code != 0 || interactive && input.is_none() {
             return Ok(code);
         }
@@ -685,6 +789,25 @@ pub async fn chat(
                 Err(error) if error.is::<RequestTooLarge>() => {
                     notice = Some(format!("{error}. Draft retained"));
                     continue;
+                }
+                Err(error) if crate::client::is_reconnectable_error(&error) => {
+                    match reconnect_line(
+                        client,
+                        &session_id,
+                        &conversation,
+                        &mut display,
+                        &mut questions,
+                        &mut interrupts,
+                        error,
+                    )
+                    .await?
+                    {
+                        LineReconnect::Restored => {
+                            notice = Some("Reconnected to App Server.".to_owned());
+                            continue;
+                        }
+                        LineReconnect::Interrupted => return Ok(130),
+                    }
                 }
                 Err(error) => return Err(error),
             };

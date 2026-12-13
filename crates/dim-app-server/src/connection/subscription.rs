@@ -1270,6 +1270,9 @@ impl Connection {
             _ = cancel.cancelled() => return,
             result = session.closed() => result,
         };
+        if crate::control::is_shutdown_requested(&self.hub.control) {
+            return;
+        }
         let branches: Vec<_> = if version == 1 {
             vec![ROOT_BRANCH_ID.to_owned()]
         } else {

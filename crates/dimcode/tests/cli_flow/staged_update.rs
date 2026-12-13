@@ -1456,6 +1456,149 @@ printf 'Updated launcher started\n'
         assert_tui_update_case("cancelled");
     }
 
+    #[test]
+    fn update_now_drains_daemon_and_hands_over_composer_draft() {
+        let Some(platform) = target_platform() else {
+            return;
+        };
+        let version = next_version();
+        let installed = Installed::new(CURRENT, &["dima"]);
+        installed.mock_npm();
+        installed.release();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let registry = format!("http://{}", listener.local_addr().unwrap());
+        let reply = json!({ "alpha": version }).to_string();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = String::new();
+                BufReader::new(&stream).read_line(&mut request).unwrap();
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        let home = Home::new();
+        let socket = home.0.join("rust/daemon.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+        let daemon = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            let mut wire = Wire::new(stream);
+            let features = [
+                "daemon.shutdown.completed",
+                "daemon.shutdown.ifIdle",
+                "daemon.shutdown.drain",
+            ];
+            wire.hello(&features);
+            let attach = wire.read("session.attach");
+            wire.reply(&attach, attach_record(&attach));
+            wire.notice(
+                "session.state",
+                json!({"sessionId":"session","branchId":"main","running":false,"stopping":false}),
+            );
+            let history = wire.read("session.history");
+            wire.reply(
+                &history,
+                json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+            );
+            wire.no_context();
+            let providers = loop {
+                let request = wire.read_any();
+                if request["method"] == "account.providers" {
+                    break request;
+                }
+                wire.send(json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                    "code":-32601,"message":"Unknown method",
+                    "data":{"appError":"unknown_method"}}}));
+            };
+            wire.reply(&providers, json!([]));
+            while let Some(request) = wire.trailing_request() {
+                let request: Value = serde_json::from_str(&request).unwrap();
+                assert_ne!(request["method"], "daemon.shutdown", "{request}");
+                wire.reply(&request, json!({}));
+            }
+            let (stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(HANG_GUARD)).unwrap();
+            let mut wire = Wire::new(stream);
+            wire.hello(&features);
+            let shutdown = wire.read("daemon.shutdown");
+            assert_eq!(
+                shutdown["params"],
+                json!({"drain": true, "drainTimeoutMs": 30_000})
+            );
+            wire.reply(&shutdown, json!({}));
+        });
+        let launcher = format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then printf 'dimcode {version}\n'; exit 0; fi
+printf '%s\n' "$@" > "$UPDATE_RESTART"
+if [ -n "$DIMCODE_UPDATE_DRAFT" ] && [ -f "$DIMCODE_UPDATE_DRAFT" ]; then
+  cat "$DIMCODE_UPDATE_DRAFT" > "$UPDATE_DRAFT_SEEN"
+fi
+printf 'Updated launcher started\n'
+"#
+        );
+        let marker = home.0.join("restart");
+        let draft_seen = home.0.join("draft-seen");
+        let mut command = Command::new(&installed.updater);
+        command
+            .args([
+                "--home",
+                home.0.to_str().unwrap(),
+                "tui",
+                "--resume",
+                "session",
+            ])
+            .env_remove("DIMCODE_DISABLE_AUTOUPDATE")
+            .env_remove("DIMCODE_AUTOUPDATE")
+            .env_remove("DIMCODE_UPDATE_CHECK")
+            .env("DIM_TEST_RELEASE_BUILD", "1")
+            .env("DIM_TEST_UPDATE_TIMEOUT_MS", "60000")
+            .env("DIMCODE_NPM_PACKAGE", "dimcode-alpha")
+            .env("DIMCODE_NPM_REGISTRY", &registry)
+            .env("NO_PROXY", "127.0.0.1")
+            .env("UPDATE_RESTART", &marker)
+            .env("UPDATE_DRAFT_SEEN", &draft_seen)
+            .env("UPDATE_PLATFORM_PACKAGE", format!("dimcode-{platform}"))
+            .env("UPDATE_VERSION", &version)
+            .env("UPDATE_ARGS", installed.home.0.join("install-args"))
+            .env("UPDATE_GATE", installed.home.0.join("gate"))
+            .env("UPDATE_WAITING", installed.home.0.join("waiting"))
+            .env(
+                "UPDATE_PACKAGE_JSON",
+                package_json(&version, &[("dima", "bin/dimcode.mjs")]),
+            )
+            .env("UPDATE_BINS", "dima=bin/dimcode.mjs")
+            .env("UPDATE_COMMAND", &launcher);
+        sized(&mut command, 100, 30);
+        let mut terminal = Terminal::launch_tui(command);
+        terminal.until_plain("Update now");
+        terminal.write(b"\t\t\r");
+        terminal.until_plain("Ask anything");
+        terminal.write(b"draft across update");
+        terminal.until_plain("draft across update");
+        terminal.write(b"\x10");
+        terminal.until_plain("Commands");
+        terminal.write(b"update\r");
+        terminal.until_plain("Update now");
+        terminal.write(b"\r");
+        let status = terminal.wait();
+        daemon.join().unwrap();
+        let output = strip_ansi(&terminal.transcript);
+        assert!(status.success(), "{output}");
+        assert!(output.contains("Updated launcher started"), "{output}");
+        assert_eq!(installed.installed(), version);
+        assert_eq!(
+            fs::read_to_string(&draft_seen).unwrap_or_default(),
+            "draft across update",
+            "self-restart must hand the composer draft to the updated launcher"
+        );
+    }
+
     fn assert_history_lock_update(released: bool) {
         let Some(platform) = target_platform() else {
             return;

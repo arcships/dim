@@ -162,10 +162,8 @@ const USAGE_MISSING: &str = "This account plugin does not report usage";
 const QUEUE_LEFT: &str = "That message has already left the queue.";
 
 pub struct SessionHost {
-    leaf_closed: std::cell::RefCell<tokio::sync::oneshot::Receiver<()>>,
     root: rutis::Ctx,
     runtime: tokio::runtime::Handle,
-    remote: bool,
     commands: UnboundedSender<Command>,
     updates: mpsc::Receiver<Update>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -176,17 +174,7 @@ impl SessionPort for SessionHost {
         let _ = self.commands.send(command);
     }
     fn drain(&self) -> Vec<Update> {
-        let mut updates: Vec<_> = self.updates.try_iter().collect();
-        if self.leaf_closed.borrow_mut().try_recv().is_ok() {
-            if self.remote {
-                updates.push(Update::Failed("Remote interface disconnected".into()));
-            } else {
-                updates.push(Update::Shutdown {
-                    reason: "Interface closed".into(),
-                });
-            }
-        }
-        updates
+        self.updates.try_iter().collect()
     }
     fn shutdown(self: Box<Self>) {
         SessionHost::shutdown(*self);
@@ -209,8 +197,6 @@ impl SessionHost {
         let runtime = tokio::runtime::Handle::current();
         let root = rutis::Ctx::root_with_sink(runtime.clone(), std::sync::Arc::new(|_| {}));
         let ctx = root.clone();
-        let (leaf_end, leaf_closed) = tokio::sync::oneshot::channel();
-        let remote = options.endpoint.is_some();
         let (commands, command_rx) = unbounded_channel();
         let (update_tx, updates) = mpsc::channel();
         let thread = std::thread::Builder::new()
@@ -227,16 +213,12 @@ impl SessionHost {
                         return;
                     }
                 };
-                runtime.block_on(run(
-                    options, client, notice, command_rx, update_tx, ctx, leaf_end,
-                ));
+                runtime.block_on(run(options, client, notice, command_rx, update_tx, ctx));
             })
             .expect("spawn session thread");
         Self {
             root,
             runtime,
-            remote,
-            leaf_closed: std::cell::RefCell::new(leaf_closed),
             commands,
             updates,
             thread: Some(thread),
@@ -296,9 +278,11 @@ struct Worker {
     client: Client,
     updates: mpsc::Sender<Update>,
     ctx: rutis::Ctx,
-    leaf_end: Option<tokio::sync::oneshot::Sender<()>>,
+    leaf_node: Option<rutis::host::FiberView>,
+    leaf_closed: Option<tokio::sync::oneshot::Receiver<()>>,
     ui_identity: Option<crate::leaf::Opened>,
     session_id: String,
+    shutdown_interrupted: bool,
     session_title: Option<String>,
     title_revision: u64,
     session_cwd: Option<String>,
@@ -514,7 +498,6 @@ async fn run(
     mut commands: UnboundedReceiver<Command>,
     updates: mpsc::Sender<Update>,
     ctx: rutis::Ctx,
-    leaf_end: tokio::sync::oneshot::Sender<()>,
 ) {
     if let Some(notice) = notice {
         let _ = updates.send(Update::Notice(notice));
@@ -535,7 +518,7 @@ async fn run(
         && options.server.is_none()
         && client.offers("daemon.shutdown.drain");
     let _ = updates.send(Update::DaemonCapabilities { can_drain });
-    let mut worker = Worker::new(options, client, updates.clone(), ctx, leaf_end);
+    let mut worker = Worker::new(options, client, updates.clone(), ctx);
     worker.send(Update::Permissions(Ok(dim_agent_types::PermissionPolicy {
         preset: worker
             .options
@@ -553,12 +536,30 @@ async fn run(
     let mut preparation = tokio::task::JoinSet::new();
     loop {
         if let Err(error) = worker.poll_member().await {
-            worker.send(Update::Failed(error.to_string()));
-            break;
+            match worker
+                .recover_or_fail(error, &mut commands, &mut preparation)
+                .await
+            {
+                ReconnectOutcome::Restored => continue,
+                ReconnectOutcome::Exited => break,
+                ReconnectOutcome::Failed(error) => {
+                    worker.send(Update::Failed(error.to_string()));
+                    break;
+                }
+            }
         }
         if let Err(error) = worker.poll_task_history().await {
-            worker.send(Update::Failed(error.to_string()));
-            break;
+            match worker
+                .recover_or_fail(error, &mut commands, &mut preparation)
+                .await
+            {
+                ReconnectOutcome::Restored => continue,
+                ReconnectOutcome::Exited => break,
+                ReconnectOutcome::Failed(error) => {
+                    worker.send(Update::Failed(error.to_string()));
+                    break;
+                }
+            }
         }
         worker.poll_task_stops().await;
         worker.poll_workflow().await;
@@ -585,6 +586,35 @@ async fn run(
                     )
                     && let Err(error) = worker.start_session().await
                 {
+                    if client::is_reconnectable_error(&error) {
+                        let lost_command = match command {
+                            Command::SubmitDraft { parts, preparation: None, .. } => {
+                                Some(Update::DraftNotSent {
+                                    parts,
+                                    message: "Reconnecting to App Server".into(),
+                                })
+                            }
+                            Command::ShellRun { run_id, .. } => Some(Update::ShellDone {
+                                run_id,
+                                result: Err("Reconnecting to App Server".into()),
+                            }),
+                            _ => Some(Update::SubmitNotSent("Reconnecting to App Server".into())),
+                        };
+                        if let Some(update) = lost_command {
+                            worker.send(update);
+                        }
+                        match worker
+                            .recover_or_fail(error, &mut commands, &mut preparation)
+                            .await
+                        {
+                            ReconnectOutcome::Restored => continue,
+                            ReconnectOutcome::Exited => break,
+                            ReconnectOutcome::Failed(error) => {
+                                worker.send(Update::Failed(error.to_string()));
+                                break;
+                            }
+                        }
+                    }
                     if !worker.session_id.is_empty() {
                         worker.send(Update::StartupFailed {
                             message: error.to_string(),
@@ -661,8 +691,17 @@ async fn run(
                         }
                     });
                 } else if let Err(error) = worker.command(command).await {
-                    let _ = updates.send(Update::Failed(error.to_string()));
-                    break;
+                    match worker
+                        .recover_or_fail(error, &mut commands, &mut preparation)
+                        .await
+                    {
+                        ReconnectOutcome::Restored => continue,
+                        ReconnectOutcome::Exited => break,
+                        ReconnectOutcome::Failed(error) => {
+                            let _ = updates.send(Update::Failed(error.to_string()));
+                            break;
+                        }
+                    }
                 }
             }
             Some(result) = preparation.join_next(), if !preparation.is_empty() => {
@@ -675,24 +714,113 @@ async fn run(
                 let message = match message {
                     Ok(message) => message,
                     Err(error) => {
-                        let _ = updates.send(Update::Failed(error.to_string()));
-                        break;
+                        match worker
+                            .recover_or_fail(error, &mut commands, &mut preparation)
+                            .await
+                        {
+                            ReconnectOutcome::Restored => continue,
+                            ReconnectOutcome::Exited => break,
+                            ReconnectOutcome::Failed(error) => {
+                                let _ = updates.send(Update::Failed(error.to_string()));
+                                break;
+                            }
+                        }
                     }
                 };
                 if let Err(error) = worker.message(message).await {
-                    let _ = updates.send(Update::Failed(error.to_string()));
-                    break;
+                    match worker
+                        .recover_or_fail(error, &mut commands, &mut preparation)
+                        .await
+                    {
+                        ReconnectOutcome::Restored => continue,
+                        ReconnectOutcome::Exited => break,
+                        ReconnectOutcome::Failed(error) => {
+                            let _ = updates.send(Update::Failed(error.to_string()));
+                            break;
+                        }
+                    }
                 }
             }
             Some(callback) = worker.mcp_callbacks.1.recv() => worker.mcp_callback(callback).await,
             Some(callback) = worker.login_callbacks.1.recv() => {
                 worker.login_callback(callback).await
             },
+            leaf = async {
+                match &mut worker.leaf_closed {
+                    Some(receiver) => receiver.await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                worker.leaf_closed = None;
+                worker.ui_identity = None;
+                if leaf.is_ok() {
+                    let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                    let mut closed = false;
+                    let mut reconnect = None;
+                    loop {
+                        match tokio::time::timeout_at(deadline, worker.client.next()).await {
+                            Ok(Ok(message)) => {
+                                let is_shutdown = matches!(
+                                    &message,
+                                    Message::Notice { method, .. } if method == "ui.shutdown"
+                                );
+                                if let Err(error) = worker.message(message).await {
+                                    reconnect = Some(error);
+                                    break;
+                                }
+                                if is_shutdown {
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            Ok(Err(error)) => {
+                                reconnect = Some(error);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some(error) = reconnect {
+                        match worker
+                            .recover_or_fail(error, &mut commands, &mut preparation)
+                            .await
+                        {
+                            ReconnectOutcome::Restored => continue,
+                            ReconnectOutcome::Exited => break,
+                            ReconnectOutcome::Failed(error) => {
+                                let _ = updates.send(Update::Failed(error.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                    if !closed {
+                        if worker.options.endpoint.is_some() {
+                            let _ = updates.send(Update::Failed(
+                                "Remote interface disconnected".into(),
+                            ));
+                        } else {
+                            let _ = updates.send(Update::Shutdown {
+                                reason: "Interface closed".into(),
+                            });
+                        }
+                        break;
+                    }
+                }
+            }
             _ = tokio::time::sleep_until(output_poll.unwrap_or_else(tokio::time::Instant::now)),
                 if output_poll.is_some() => {
                     if let Err(error) = worker.poll_task_output().await {
-                        worker.send(Update::Failed(error.to_string()));
-                        break;
+                        match worker
+                            .recover_or_fail(error, &mut commands, &mut preparation)
+                            .await
+                        {
+                            ReconnectOutcome::Restored => continue,
+                            ReconnectOutcome::Exited => break,
+                            ReconnectOutcome::Failed(error) => {
+                                worker.send(Update::Failed(error.to_string()));
+                                break;
+                            }
+                        }
                     }
                 },
             _ = tokio::time::sleep_until(login_poll.unwrap_or_else(tokio::time::Instant::now)),
@@ -705,6 +833,19 @@ async fn run(
                 if worker.publish_at.is_some() => worker.publish(),
         }
     }
+}
+
+enum ReconnectOutcome {
+    Restored,
+    Exited,
+    Failed(crate::Error),
+}
+
+#[derive(Default)]
+struct CatchUp {
+    through: u64,
+    turn_completed: bool,
+    turn_interrupted: bool,
 }
 
 #[derive(Deserialize)]
@@ -877,16 +1018,17 @@ impl Worker {
         client: Client,
         updates: mpsc::Sender<Update>,
         ctx: rutis::Ctx,
-        leaf_end: tokio::sync::oneshot::Sender<()>,
     ) -> Self {
         Self {
             options,
             client,
             updates,
             ctx,
-            leaf_end: Some(leaf_end),
+            leaf_node: None,
+            leaf_closed: None,
             ui_identity: None,
             session_id: String::new(),
+            shutdown_interrupted: false,
             session_title: None,
             title_revision: 0,
             session_cwd: None,
@@ -1242,6 +1384,7 @@ impl Worker {
         self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
         self.title_revision = attached.title_revision;
         self.session_id = session_id.clone();
+        self.shutdown_interrupted = false;
         self.model_session = Some(session_id.clone());
         self.unreadable_line = None;
         self.methods.clear();
@@ -1541,6 +1684,400 @@ impl Worker {
             }
             Message::Response { .. } => true,
         });
+    }
+
+    async fn recover_or_fail(
+        &mut self,
+        cause: crate::Error,
+        commands: &mut UnboundedReceiver<Command>,
+        preparation: &mut tokio::task::JoinSet<Update>,
+    ) -> ReconnectOutcome {
+        if !client::is_reconnectable_error(&cause) {
+            return ReconnectOutcome::Failed(cause);
+        }
+        let was_running = !self.session_id.is_empty()
+            && (self.projection.running()
+                || self.lines.values().any(|line| line.projection.running()));
+        let was_interrupted = std::mem::take(&mut self.shutdown_interrupted);
+        let old_instance = self.client.instance_id().to_owned();
+        let config = self.client.connection_config().clone();
+        preparation.abort_all();
+        self.leaf_closed = None;
+        self.ui_identity = None;
+        self.ui_id = None;
+        if let Some(node) = self.leaf_node.take() {
+            let _ = node.dispose().await;
+        }
+        self.send(Update::Reconnecting);
+        let budget = client::reconnect_budget();
+        let deadline = Instant::now() + budget;
+        let mut delay = client::RECONNECT_INITIAL_DELAY.min(budget);
+        let mut next_attempt = Instant::now() + delay;
+        let mut last_error = cause;
+        loop {
+            if Instant::now() >= deadline {
+                return ReconnectOutcome::Failed(last_error);
+            }
+            let wake = next_attempt.min(deadline);
+            tokio::select! {
+                biased;
+                command = commands.recv() => {
+                    let Some(command) = command else {
+                        return ReconnectOutcome::Exited;
+                    };
+                    match command {
+                        Command::SubmitDraft { parts, .. } => {
+                            self.send(Update::DraftNotSent {
+                                parts,
+                                message: "Reconnecting to App Server".into(),
+                            });
+                        }
+                        Command::Submit { .. } => {
+                            self.send(Update::SubmitNotSent("Reconnecting to App Server".into()));
+                        }
+                        Command::ShellRun { run_id, .. } => {
+                            self.send(Update::ShellDone {
+                                run_id,
+                                result: Err("Reconnecting to App Server".into()),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                () = tokio::time::sleep_until(wake) => {
+                    if Instant::now() >= deadline {
+                        return ReconnectOutcome::Failed(last_error);
+                    }
+                    if let Ok(fresh) = client::reconnect_client(
+                        &config,
+                        &[dim_agent_types::SESSION_LAGGED_FEATURE],
+                    )
+                    .await
+                    {
+                        self.client = fresh;
+                        match self
+                            .restore_after_reconnect(&old_instance, was_running, was_interrupted)
+                            .await
+                        {
+                            Ok(()) => return ReconnectOutcome::Restored,
+                            Err(error) if client::is_reconnectable_error(&error) => {
+                                last_error = error;
+                            }
+                            Err(error) => return ReconnectOutcome::Failed(error),
+                        }
+                    }
+                    delay = (delay * 2).min(client::RECONNECT_MAX_DELAY);
+                    next_attempt = Instant::now() + delay;
+                }
+            }
+        }
+    }
+
+    async fn restore_after_reconnect(
+        &mut self,
+        old_instance: &str,
+        was_running: bool,
+        was_interrupted: bool,
+    ) -> crate::Result<()> {
+        let same_instance = self.client.instance_id() == old_instance;
+        self.opening_reads.clear();
+        self.catalog_request = None;
+        self.task_history_request = None;
+        self.context_request = None;
+        self.output_request = None;
+        self.repository_request = None;
+        self.account_read = None;
+        self.account_expiration_request = None;
+        self.compact_requests.clear();
+        self.question_responses.clear();
+        self.approval_details.clear();
+        self.shell_stops.clear();
+        if let Some((_, run_id)) = self.shell.take() {
+            self.send(Update::ShellDone {
+                run_id,
+                result: Err("App Server connection closed".into()),
+            });
+        }
+        self.mcp_attempt = None;
+        self.login = None;
+        self.methods.clear();
+        let can_drain = self.options.endpoint.is_none()
+            && self.options.server.is_none()
+            && self.client.offers("daemon.shutdown.drain");
+        self.send(Update::DaemonCapabilities { can_drain });
+        if self.session_id.is_empty() {
+            if self.client.offers("session.model.preview") {
+                let _ = self
+                    .preview_model(Instant::now() + STARTUP_PREVIEW_BUDGET)
+                    .await;
+            }
+            self.read_skills().await;
+            self.send(Update::Reconnected {
+                same_instance,
+                interrupted: false,
+            });
+            return Ok(());
+        }
+        let caught = self.reattach_after_reconnect(same_instance).await?;
+        self.register_ui().await?;
+        self.read_skills().await;
+        while let Some(notice) = self.client.next_buffered() {
+            if let Err(error) = self.message(notice).await
+                && client::is_reconnectable_error(&error)
+            {
+                return Err(error);
+            }
+        }
+        self.context_stale = true;
+        self.publish();
+        self.send(Update::Reconnected {
+            same_instance,
+            interrupted: !same_instance
+                && (was_interrupted
+                    || caught.turn_interrupted
+                    || (was_running && !caught.turn_completed)),
+        });
+        Ok(())
+    }
+
+    async fn reattach_after_reconnect(&mut self, same_instance: bool) -> crate::Result<CatchUp> {
+        if self.cursors.is_empty() {
+            self.resync_session().await?;
+            return Ok(CatchUp::default());
+        }
+        let session_id = self.session_id.clone();
+        let mut params = json!({"sessionId": session_id});
+        if self
+            .client
+            .supports(&["session.history.display", "session.history.detail"])
+        {
+            params["display"] = json!(true);
+        }
+        let attached: Attached = self.client.typed("session.attach", params).await?;
+        self.projection.clear_approvals();
+        for line in self.lines.values_mut() {
+            line.projection.clear_approvals();
+        }
+        let configuration = attached.configuration();
+        self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
+        self.title_revision = attached.title_revision;
+        self.session_cwd = attached.cwd;
+        self.model_session = Some(session_id.clone());
+        self.default_branch = attached
+            .default_branch
+            .as_ref()
+            .map(|cursor| cursor.branch_id.clone())
+            .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+        if let Some(configuration) = configuration {
+            self.line_configurations.insert(
+                ROOT_BRANCH_ID.into(),
+                LineConfiguration {
+                    sequence: 0,
+                    configuration: configuration.clone(),
+                },
+            );
+            self.model = Some(configuration);
+        }
+        let offered = self.suggestion_offered().await;
+        self.suggestion_methods = Some(offered);
+        self.send(Update::SuggestionMethods(offered));
+        if self.client.supports(&["session.branches"]) {
+            let directory: dim_client::wire::BranchDirectory = self
+                .client
+                .typed("session.branches", json!({"sessionId": session_id}))
+                .await?;
+            if attached.default_branch.is_none() {
+                self.default_branch = directory
+                    .default_branch_id
+                    .unwrap_or_else(|| ROOT_BRANCH_ID.into());
+            }
+            for entry in directory.branches {
+                self.projection.directory(&entry);
+                if entry.state == "ended" {
+                    let history = self.task_history.entry(entry.branch_id).or_default();
+                    history.ended = true;
+                    history.done = true;
+                } else {
+                    self.discover_branch(&entry.branch_id);
+                }
+            }
+        }
+        let mut branches: Vec<String> = self.cursors.keys().cloned().collect();
+        for branch in [
+            Some(&self.focus),
+            Some(&self.default_branch),
+            self.side.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !branches.iter().any(|existing| existing == branch) {
+                branches.push(branch.clone());
+            }
+        }
+        let mut summary = CatchUp::default();
+        for branch in branches {
+            let last_seq = self.cursors.get(&branch).copied().unwrap_or(0);
+            if last_seq == 0 {
+                self.discover_branch(&branch);
+                continue;
+            }
+            let caught = match self.catch_up_branch(&session_id, &branch, last_seq).await {
+                Ok(caught) => caught,
+                Err(error) if client::is_reconnectable_error(&error) => return Err(error),
+                Err(_) => {
+                    self.resync_session().await?;
+                    return Ok(CatchUp::default());
+                }
+            };
+            summary.turn_completed |= caught.turn_completed;
+            summary.turn_interrupted |= caught.turn_interrupted;
+            self.refresh_branch_inventory(&session_id, &branch, caught.through, same_instance)
+                .await?;
+            if !same_instance && branch == self.default_branch && attached.turn_id.is_none() {
+                if let Some(history) = self.task_history.get_mut(&branch) {
+                    history.running = Some(false);
+                }
+                if let Some(transcript) =
+                    transcript_mut(&mut self.projection, &mut self.lines, &branch)
+                {
+                    transcript.set_running(false);
+                }
+            }
+        }
+        if self.client.supports(&permission::PRESET_METHODS)
+            && let Ok(id) = self
+                .client
+                .send(
+                    "session.permission.get",
+                    json!({"sessionId": session_id, "branchId": self.default_branch}),
+                )
+                .await
+        {
+            self.opening_reads.push((
+                id,
+                OpeningRead::Permissions {
+                    line: self.default_branch.clone(),
+                    generation: self.moves,
+                },
+            ));
+        }
+        self.reset_loops();
+        self.changed();
+        Ok(summary)
+    }
+
+    async fn catch_up_branch(
+        &mut self,
+        session_id: &str,
+        branch: &str,
+        start_after: u64,
+    ) -> crate::Result<CatchUp> {
+        let display = self
+            .client
+            .supports(&["session.history.display", "session.history.detail"]);
+        let mut after = start_after;
+        let mut fixed_through = None;
+        let mut turn_completed = false;
+        let mut turn_interrupted = false;
+        loop {
+            let mut params = json!({
+                "sessionId": session_id,
+                "branchId": branch,
+                "after": after,
+                "limit": 200,
+            });
+            if let Some(through) = fixed_through {
+                params["through"] = json!(through);
+            }
+            let page: dim_client::wire::History = if display {
+                self.client
+                    .typed::<dim_client::wire::DisplayPage>("session.history.display", params)
+                    .await?
+                    .into()
+            } else {
+                self.client.typed("session.history", params).await?
+            };
+            let next = page.next(after, fixed_through)?;
+            fixed_through = Some(page.through);
+            for value in page.events {
+                let event: Event = serde_json::from_value(value)?;
+                if let EventContent::TurnEnd(data) = &event.content {
+                    match data.outcome {
+                        dim_agent_types::TurnOutcome::Completed { .. } => turn_completed = true,
+                        dim_agent_types::TurnOutcome::Cancelled { .. }
+                        | dim_agent_types::TurnOutcome::Failed { .. } => turn_interrupted = true,
+                    }
+                }
+                self.replay(branch, event);
+            }
+            match next {
+                Some(cursor) => after = cursor,
+                None => {
+                    return Ok(CatchUp {
+                        through: page.through,
+                        turn_completed,
+                        turn_interrupted,
+                    });
+                }
+            }
+        }
+    }
+
+    async fn refresh_branch_inventory(
+        &mut self,
+        session_id: &str,
+        branch: &str,
+        through: u64,
+        same_instance: bool,
+    ) -> crate::Result<()> {
+        self.projection.clear_inventory(branch);
+        if let Some(line) = self.lines.get_mut(branch) {
+            line.projection.clear_inventory(branch);
+        }
+        for &method in &inventory::METHODS {
+            if !same_instance && method == "session.question.pending" {
+                continue;
+            }
+            if !self.methods.contains(method) {
+                continue;
+            }
+            if matches!(
+                method,
+                "session.exec.finished" | "session.collaboration.finished"
+            ) {
+                continue;
+            }
+            let mut cursor: Option<Value> = None;
+            loop {
+                let mut params = json!({"sessionId": session_id, "branchId": branch});
+                if method == "session.input.pending" {
+                    if !self
+                        .client
+                        .supports(&["session.input.pending.blockPresence"])
+                    {
+                        break;
+                    }
+                    params["includeBlockPresence"] = json!(true);
+                }
+                if method != "session.goal.get" {
+                    params["through"] = json!(through);
+                }
+                if let Some(after) = &cursor {
+                    params["after"] = after.clone();
+                }
+                let value = match self.client.rpc(method, params).await {
+                    Ok(value) => value,
+                    Err(error) if client::is_reconnectable_error(&error) => return Err(error),
+                    Err(_) => break,
+                };
+                match self.apply_inventory(branch, through, method, value) {
+                    Ok(Some(next)) => cursor = Some(next),
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn resync_session(&mut self) -> crate::Result<()> {
@@ -3505,6 +4042,10 @@ impl Worker {
             ui_id: String,
         }
         if self.ui_identity.is_none() && self.client.offers("ui.leaf.2") {
+            if let Some(node) = self.leaf_node.take() {
+                let _ = node.dispose().await;
+            }
+            self.leaf_closed = None;
             let leaf = crate::leaf::Leaf::bind(&self.options)?;
             #[derive(serde::Serialize)]
             #[serde(rename_all = "camelCase")]
@@ -3524,14 +4065,15 @@ impl Worker {
                 )
                 .await?,
             })?;
-            let end = self
-                .leaf_end
-                .take()
-                .ok_or("UI leaf has already been started")?;
+            let (end, closed) = tokio::sync::oneshot::channel();
             let node = self.ctx.plugin(leaf.node(end));
             (&node).await.map_err(crate::plugin_error)?;
             match self.client.typed("ui.open", params).await {
-                Ok(opened) => self.ui_identity = Some(opened),
+                Ok(opened) => {
+                    self.ui_identity = Some(opened);
+                    self.leaf_node = Some(node);
+                    self.leaf_closed = Some(closed);
+                }
                 Err(error) => {
                     node.dispose().await?;
                     return Err(error);
@@ -3617,6 +4159,23 @@ impl Worker {
                         && matches!(notice.event.content, EventContent::ModelEnd(_))
                     {
                         self.context_stale = true;
+                    }
+                    match &notice.event.content {
+                        EventContent::TurnStart(_) => {
+                            self.shutdown_interrupted = false;
+                        }
+                        EventContent::TurnEnd(data) => match &data.outcome {
+                            dim_agent_types::TurnOutcome::Cancelled { reason }
+                                if reason == "timeline closed" =>
+                            {
+                                self.shutdown_interrupted = true;
+                            }
+                            dim_agent_types::TurnOutcome::Completed { .. } => {
+                                self.shutdown_interrupted = false;
+                            }
+                            _ => {}
+                        },
+                        _ => {}
                     }
                     let completed = match &notice.event.content {
                         EventContent::TurnEnd(data)
@@ -6794,13 +7353,7 @@ async fn test_worker_answering(
     .await
     .unwrap();
     let (updates, receiver) = mpsc::channel();
-    let worker = Worker::new(
-        options,
-        client,
-        updates,
-        rutis::Ctx::root().unwrap(),
-        tokio::sync::oneshot::channel().0,
-    );
+    let worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
     (worker, receiver, sent)
 }
 
@@ -6930,13 +7483,7 @@ async fn test_worker_compaction(
     .await
     .unwrap();
     let (updates, receiver) = mpsc::channel();
-    let worker = Worker::new(
-        options,
-        client,
-        updates,
-        rutis::Ctx::root().unwrap(),
-        tokio::sync::oneshot::channel().0,
-    );
+    let worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
     (worker, receiver, sent)
 }
 
@@ -7740,13 +8287,7 @@ mod tests {
             Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
                 .unwrap();
         let (updates, receiver) = mpsc::channel();
-        let mut worker = Worker::new(
-            options,
-            client,
-            updates,
-            rutis::Ctx::root().unwrap(),
-            tokio::sync::oneshot::channel().0,
-        );
+        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
         let snapshot = || {
             receiver
                 .try_iter()
@@ -7848,13 +8389,7 @@ mod tests {
             Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
                 .unwrap();
         let (updates, receiver) = mpsc::channel();
-        let mut worker = Worker::new(
-            options,
-            client,
-            updates,
-            rutis::Ctx::root().unwrap(),
-            tokio::sync::oneshot::channel().0,
-        );
+        let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
         let reply = json!({
             "event": {"id": "in-1", "sequence": 1, "create_at": 1000, "type": "input",
                 "name": "message", "data": {}},

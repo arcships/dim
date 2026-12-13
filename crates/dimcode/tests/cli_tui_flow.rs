@@ -4275,6 +4275,7 @@ fn tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit() {
         wait_release.recv_timeout(PATIENCE).unwrap();
     });
     let mut command = home.command();
+    command.env("DIM_TEST_RECONNECT_TIMEOUT_MS", "500");
     sized(&mut command, 100, 36);
     let mut terminal = Terminal::resume_tui(command);
     terminal.until("test / model");
@@ -4282,6 +4283,7 @@ fn tui_stays_up_when_the_daemon_leaves_and_restores_the_terminal_on_exit() {
     terminal.until("keep this draft");
     release.send(()).unwrap();
     daemon.join().unwrap();
+    terminal.until("Reconnecting to App Server…");
     terminal.until("Error: App Server connection closed");
     let mut attributes = std::mem::MaybeUninit::<libc::termios>::uninit();
     assert_eq!(
@@ -8828,5 +8830,584 @@ fn tui_keeps_a_page_that_starts_inside_a_block_literal() {
     );
     home.kill(&terminal);
     terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn tui_reconnects_to_restarted_daemon_catches_up_incrementally_and_preserves_draft() {
+    let home = Home::new();
+    let path = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (send_approval, wait_send_approval) = std::sync::mpsc::channel();
+    let (drop_first, wait_drop_first) = std::sync::mpsc::channel();
+    let (resubmitted_tx, resubmitted_rx) = std::sync::mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let features = json!([
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.methods",
+            "provider.list"
+        ]);
+        let (stream1, _) = listener.accept().unwrap();
+        stream1
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut wire1 = Wire::new(stream1);
+        wire1.2 = true;
+        let mut approval_sent = false;
+        let mut line = String::new();
+        loop {
+            if !approval_sent && wait_send_approval.try_recv().is_ok() {
+                wire1.notice(
+                    "session.event",
+                    json!({
+                        "sessionId": "session",
+                        "branchId": "main",
+                        "event": {
+                            "id": "ts1",
+                            "sequence": 9,
+                            "create_at": 2,
+                            "type": "turn",
+                            "name": "start",
+                            "data": {"turn_id": "t1"}
+                        }
+                    }),
+                );
+                wire1.notice(
+                    "approval.request",
+                    json!({
+                        "sessionId": "session",
+                        "branchId": "main",
+                        "requestId": "stale-req",
+                        "reason": "stale before restart",
+                        "call": {
+                            "name": "exec",
+                            "input": {"command": "echo hi"}
+                        }
+                    }),
+                );
+                approval_sent = true;
+            }
+            if wait_drop_first.try_recv().is_ok() {
+                break;
+            }
+            line.clear();
+            match wire1.0.read_line(&mut line) {
+                Ok(0) => panic!("CLI closed connection 1 before drop_first"),
+                Ok(_) => {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    if wire1.empty_state(&request) {
+                        continue;
+                    }
+                    match request["method"].as_str().unwrap() {
+                        "hello" => wire1.reply(
+                            &request,
+                            json!({
+                                "instanceId": "server-1",
+                                "serverVersion": env!("CARGO_PKG_VERSION"),
+                                "protocolVersion": 4,
+                                "daemonProfile": {"kind": "product"},
+                                "features": features,
+                            }),
+                        ),
+                        "session.attach" => wire1.reply(&request, attach_record(&request)),
+                        "session.context.usage" => wire1.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": {
+                                "code": -32601,
+                                "message": "Unknown method: session.context.usage",
+                                "data": {"appError": "unknown_method"}
+                            }
+                        })),
+                        "session.history" => wire1.reply(
+                            &request,
+                            json!({
+                                "events": [],
+                                "through": 8,
+                                "nextAfter": 8,
+                                "done": true
+                            }),
+                        ),
+                        "account.providers" => wire1.reply(&request, json!([])),
+                        _ => wire1.reply(&request, json!({})),
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        drop(wire1);
+
+        let (stream2, _) = listener.accept().unwrap();
+        stream2.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire2 = Wire::new(stream2);
+        wire2.2 = true;
+        let mut saw_incremental_after = false;
+        let mut line = String::new();
+        while wire2.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            line.clear();
+            if wire2.empty_state(&request) {
+                continue;
+            }
+            match request["method"].as_str().unwrap() {
+                "hello" => wire2.reply(
+                    &request,
+                    json!({
+                        "instanceId": "server-2",
+                        "serverVersion": env!("CARGO_PKG_VERSION"),
+                        "protocolVersion": 4,
+                        "daemonProfile": {"kind": "product"},
+                        "features": features,
+                    }),
+                ),
+                "session.attach" => wire2.reply(&request, attach_record(&request)),
+                "session.context.usage" => wire2.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": -32601,
+                        "message": "Unknown method: session.context.usage",
+                        "data": {"appError": "unknown_method"}
+                    }
+                })),
+                "session.history" => {
+                    assert_eq!(
+                        request["params"]["after"],
+                        json!(9),
+                        "reconnect must catch up incrementally after sequence 9: {request}"
+                    );
+                    saw_incremental_after = true;
+                    wire2.reply(
+                        &request,
+                        json!({
+                            "events": [
+                                {
+                                    "id": "te1",
+                                    "sequence": 10,
+                                    "create_at": 3,
+                                    "type": "turn",
+                                    "name": "end",
+                                    "data": {
+                                        "turn_id": "t1",
+                                        "status": "cancelled",
+                                        "reason": "interrupted"
+                                    }
+                                }
+                            ],
+                            "through": 10,
+                            "nextAfter": 10,
+                            "done": true
+                        }),
+                    );
+                }
+                "account.providers" => wire2.reply(&request, json!([])),
+                "session.submit" => {
+                    assert_eq!(request["params"]["text"], "continue after restart");
+                    wire2.reply(&request, json!({"event": {}}));
+                    resubmitted_tx.send(()).unwrap();
+                }
+                "session.detach" => {
+                    wire2.reply(&request, json!({}));
+                    break;
+                }
+                _ => wire2.reply(&request, json!({})),
+            }
+        }
+        assert!(saw_incremental_after);
+    });
+
+    let mut command = home.command();
+    sized(&mut command, 140, 36);
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("test / model");
+    terminal.write(b"continue after restart");
+    terminal.until("continue after restart");
+    send_approval.send(()).unwrap();
+    terminal.until("stale before restart");
+    drop_first.send(()).unwrap();
+    terminal.until("Reconnected to App Server; previous turn interrupted.");
+    terminal.write(b"\r");
+    resubmitted_rx.recv_timeout(PATIENCE).unwrap();
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn tui_same_instance_reconnect_restores_live_approval() {
+    let home = Home::new();
+    let path = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (drop_first, wait_drop_first) = std::sync::mpsc::channel();
+    let (approved_tx, approved_rx) = std::sync::mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let features = json!([
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.methods",
+            "provider.list"
+        ]);
+        let (stream1, _) = listener.accept().unwrap();
+        stream1
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut wire1 = Wire::new(stream1);
+        wire1.2 = true;
+        let mut approval_sent = false;
+        let mut line = String::new();
+        loop {
+            if wait_drop_first.try_recv().is_ok() {
+                break;
+            }
+            line.clear();
+            match wire1.0.read_line(&mut line) {
+                Ok(0) => panic!("CLI closed connection 1 before drop_first"),
+                Ok(_) => {
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    if wire1.empty_state(&request) {
+                        continue;
+                    }
+                    match request["method"].as_str().unwrap() {
+                        "hello" => wire1.reply(
+                            &request,
+                            json!({
+                                "instanceId": "same-server",
+                                "serverVersion": env!("CARGO_PKG_VERSION"),
+                                "protocolVersion": 4,
+                                "daemonProfile": {"kind": "product"},
+                                "features": features,
+                            }),
+                        ),
+                        "session.attach" => wire1.reply(&request, attach_record(&request)),
+                        "session.context.usage" => wire1.send(json!({
+                            "jsonrpc": "2.0",
+                            "id": request["id"],
+                            "error": {
+                                "code": -32601,
+                                "message": "Unknown method: session.context.usage",
+                                "data": {"appError": "unknown_method"}
+                            }
+                        })),
+                        "session.history" => {
+                            wire1.reply(
+                                &request,
+                                json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+                            );
+                            if !approval_sent {
+                                approval_sent = true;
+                                wire1.notice(
+                                    "approval.request",
+                                    json!({
+                                        "sessionId": "session",
+                                        "branchId": "main",
+                                        "requestId": "req-live",
+                                        "reason": "run build check",
+                                        "call": {
+                                            "name": "exec",
+                                            "input": {"command": "cargo check"}
+                                        }
+                                    }),
+                                );
+                            }
+                        }
+                        "account.providers" => wire1.reply(&request, json!([])),
+                        _ => wire1.reply(&request, json!({})),
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(error) => panic!("{error}"),
+            }
+        }
+        drop(wire1);
+
+        let (stream2, _) = listener.accept().unwrap();
+        stream2.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire2 = Wire::new(stream2);
+        wire2.2 = true;
+        let mut line = String::new();
+        while wire2.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            line.clear();
+            if wire2.empty_state(&request) {
+                continue;
+            }
+            match request["method"].as_str().unwrap() {
+                "hello" => wire2.reply(
+                    &request,
+                    json!({
+                        "instanceId": "same-server",
+                        "serverVersion": env!("CARGO_PKG_VERSION"),
+                        "protocolVersion": 4,
+                        "daemonProfile": {"kind": "product"},
+                        "features": features,
+                    }),
+                ),
+                "session.attach" => {
+                    wire2.reply(&request, attach_record(&request));
+                    wire2.notice(
+                        "approval.request",
+                        json!({
+                            "sessionId": "session",
+                            "branchId": "main",
+                            "requestId": "req-live",
+                            "reason": "run build check",
+                            "call": {
+                                "name": "exec",
+                                "input": {"command": "cargo check"}
+                            }
+                        }),
+                    );
+                }
+                "session.context.usage" => wire2.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": -32601,
+                        "message": "Unknown method: session.context.usage",
+                        "data": {"appError": "unknown_method"}
+                    }
+                })),
+                "session.history" => {
+                    assert_eq!(request["params"]["after"], json!(8));
+                    wire2.reply(
+                        &request,
+                        json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+                    );
+                }
+                "account.providers" => wire2.reply(&request, json!([])),
+                "approval.respond" => {
+                    assert_eq!(request["params"]["requestId"], "req-live");
+                    assert_eq!(request["params"]["decision"], "allow");
+                    wire2.reply(&request, json!({}));
+                    approved_tx.send(()).unwrap();
+                }
+                "session.detach" => {
+                    wire2.reply(&request, json!({}));
+                    break;
+                }
+                _ => wire2.reply(&request, json!({})),
+            }
+        }
+    });
+
+    let mut command = home.command();
+    sized(&mut command, 120, 36);
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("run build check");
+    drop_first.send(()).unwrap();
+    terminal.until("Reconnected to App Server.");
+    terminal.write(b"y");
+    approved_rx.recv_timeout(PATIENCE).unwrap();
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn tui_update_draft_handoff_file_restores_composer_and_unlinks_itself() {
+    let home = Home::new();
+    let draft_path = home.0.join("update-draft-test.txt");
+    fs::write(&draft_path, "draft preserved across update").unwrap();
+    fs::set_permissions(&draft_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon = home.daemon(|wire| {
+        wire.2 = true;
+        let mut line = String::new();
+        while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+            let request: Value = serde_json::from_str(&line).unwrap();
+            line.clear();
+            if wire.empty_state(&request) {
+                continue;
+            }
+            match request["method"].as_str().unwrap() {
+                "hello" => wire.reply(
+                    &request,
+                    json!({
+                        "instanceId": "server",
+                        "serverVersion": env!("CARGO_PKG_VERSION"),
+                        "protocolVersion": 4,
+                        "daemonProfile": {"kind": "product"},
+                        "features": [
+                            "session.create",
+                            "session.history",
+                            "session.history.latestTurn",
+                            "session.input.pending.blockPresence",
+                            "session.methods",
+                            "provider.list"
+                        ]
+                    }),
+                ),
+                "session.attach" => wire.reply(&request, attach_record(&request)),
+                "session.history" => wire.reply(
+                    &request,
+                    json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+                ),
+                "session.context.usage" => wire.send(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": {
+                        "code": -32601,
+                        "message": "Unknown method: session.context.usage",
+                        "data": {"appError": "unknown_method"}
+                    }
+                })),
+                "account.providers" => wire.reply(&request, json!([])),
+                "session.detach" => {
+                    wire.reply(&request, json!({}));
+                    break;
+                }
+                _ => wire.reply(&request, json!({})),
+            }
+        }
+    });
+    let mut command = home.command();
+    command.env("DIMCODE_UPDATE_DRAFT", &draft_path);
+    sized(&mut command, 100, 36);
+    let mut terminal = Terminal::resume_tui(command);
+    terminal.until("draft preserved across update");
+    assert!(
+        !draft_path.exists(),
+        "handoff file must be deleted after the restarted TUI consumes it"
+    );
+    home.kill(&terminal);
+    terminal.wait();
+    daemon.join().unwrap();
+}
+
+#[test]
+fn exec_does_not_auto_reconnect_on_transport_disconnect() {
+    let home = Home::new();
+    let path = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let second_connected = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&second_connected);
+    let daemon = thread::spawn(move || {
+        let stream1 = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        stream1.set_nonblocking(false).unwrap();
+        stream1.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire = Wire::new(stream1);
+        wire.start(false);
+        let submit = wire.read("session.submit");
+        wire.reply(&submit, json!({"event": {}}));
+        let _idle = wire.read("session.idle");
+        drop(wire);
+
+        let watch_until = Instant::now() + Duration::from_millis(800);
+        while Instant::now() < watch_until {
+            if listener.accept().is_ok() {
+                seen.store(true, Ordering::SeqCst);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+
+    let mut command = home.command();
+    command.args(["exec", "-p", "hello"]);
+    let output = command.output().unwrap();
+    daemon.join().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        !second_connected.load(Ordering::SeqCst),
+        "headless exec must not reconnect after transport disconnect"
+    );
+}
+
+#[test]
+fn line_client_auto_reconnects_after_daemon_restart() {
+    let home = Home::new();
+    let path = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon = thread::spawn(move || {
+        let (stream1, _) = listener.accept().unwrap();
+        stream1.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire1 = Wire::new(stream1);
+        wire1.start(false);
+        let submit1 = wire1.read("session.submit");
+        assert_eq!(submit1["params"]["text"], "before restart");
+        wire1.reply(&submit1, json!({"event": {}}));
+        let _idle1 = wire1.read("session.idle");
+        wire1.event(
+            24,
+            "text",
+            json!({"turn_id": "t1", "request_id": "r1", "delta": "partial reply"}),
+        );
+        drop(wire1);
+
+        let (stream2, _) = listener.accept().unwrap();
+        stream2.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire2 = Wire::new(stream2);
+        let hello2 = wire2.read("hello");
+        wire2.reply(
+            &hello2,
+            json!({
+                "instanceId": "server-2",
+                "serverVersion": env!("CARGO_PKG_VERSION"),
+                "protocolVersion": 4,
+                "daemonProfile": {"kind": "product"},
+                "features": ["session.create", "session.history"]
+            }),
+        );
+        let attach2 = wire2.read("session.attach");
+        wire2.reply(&attach2, attach_record(&attach2));
+        let history2 = wire2.read("session.history");
+        assert_eq!(history2["params"]["after"], json!(24));
+        wire2.reply(
+            &history2,
+            json!({"events": [], "through": 25, "nextAfter": 25, "done": true}),
+        );
+        let submit2 = wire2.read("session.submit");
+        assert_eq!(submit2["params"]["text"], "after restart");
+        wire2.reply(&submit2, json!({"event": {}}));
+        let idle2 = wire2.read("session.idle");
+        wire2.event(
+            26,
+            "text",
+            json!({"turn_id": "t2", "request_id": "r2", "delta": "second reply"}),
+        );
+        wire2.reply(&idle2, json!({"sequence": 27}));
+        wire2.detach();
+    });
+
+    let mut command = home.command();
+    command.args(["--no-tui"]);
+    let mut terminal = Terminal::launch(command);
+    terminal.editor();
+    terminal.write(b"before restart\n");
+    terminal.until("partial reply");
+    terminal
+        .until("[reconnected] App Server restarted; previous turn interrupted. Continue below.");
+    terminal.until("Reconnected to App Server.");
+    terminal.write(b"after restart\n");
+    terminal.until("second reply");
+    terminal.editor();
+    terminal.write(b"/exit\n");
+    assert!(terminal.wait().success());
     daemon.join().unwrap();
 }

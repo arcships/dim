@@ -153,6 +153,7 @@ async fn open_tui(
             .unwrap_or_else(|| ui::config::saved_fullscreen(&options.home)),
         initial,
         resume: options.resume.clone(),
+        draft: take_update_draft(&options.home),
     };
     let (leave, mut left) = tokio::sync::oneshot::channel();
     let (update, mut updated) = tokio::sync::oneshot::channel();
@@ -222,7 +223,13 @@ async fn update_after_tui(
     match run.outcome {
         update::OrchestratedOutcome::Updated => {
             if let Some(launcher) = run.restart_launcher {
-                match restart(&launcher, request.fullscreen, request.session_id.as_deref()) {
+                match restart(
+                    &launcher,
+                    &options.home,
+                    request.fullscreen,
+                    request.session_id.as_deref(),
+                    request.draft.as_deref(),
+                ) {
                     Ok(code) => Ok(code),
                     Err(error) => {
                         restore_daemon(run.stopped_daemon, Some(&launcher)).await;
@@ -260,22 +267,74 @@ fn flush_history_for_update() {
     }
 }
 
+const UPDATE_DRAFT_ENV: &str = "DIMCODE_UPDATE_DRAFT";
+
+fn take_update_draft(home: &std::path::Path) -> Option<String> {
+    let raw = std::env::var_os(UPDATE_DRAFT_ENV)?;
+    let path = std::path::PathBuf::from(raw);
+    let home = std::fs::canonicalize(home).ok()?;
+    let canonical = std::fs::canonicalize(&path).ok()?;
+    if !canonical.starts_with(&home) {
+        return None;
+    }
+    let content = std::fs::read_to_string(&canonical).ok();
+    let _ = std::fs::remove_file(&canonical);
+    content.filter(|text| !text.is_empty())
+}
+
 #[cfg(unix)]
-fn restart(launcher: &std::path::Path, fullscreen: bool, session: Option<&str>) -> Result<i32> {
+fn write_update_draft(home: &std::path::Path, draft: &str) -> Option<std::path::PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let _ = std::fs::create_dir_all(home);
+    let path = home.join(format!("update-draft-{}.txt", uuid::Uuid::new_v4()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .ok()?;
+    file.write_all(draft.as_bytes()).ok()?;
+    Some(path)
+}
+
+#[cfg(unix)]
+fn restart(
+    launcher: &std::path::Path,
+    home: &std::path::Path,
+    fullscreen: bool,
+    session: Option<&str>,
+    draft: Option<&str>,
+) -> Result<i32> {
     use std::os::unix::process::CommandExt;
     flush_history_for_update();
-    let error = std::process::Command::new(launcher)
-        .args(restart_args(
-            std::env::args_os().skip(1),
-            fullscreen,
-            session,
-        ))
-        .exec();
+    let mut command = std::process::Command::new(launcher);
+    command.args(restart_args(
+        std::env::args_os().skip(1),
+        fullscreen,
+        session,
+    ));
+    let draft_file = draft.and_then(|text| write_update_draft(home, text));
+    if let Some(path) = &draft_file {
+        command.env(UPDATE_DRAFT_ENV, path);
+    } else {
+        command.env_remove(UPDATE_DRAFT_ENV);
+    }
+    let error = command.exec();
+    if let Some(path) = draft_file {
+        let _ = std::fs::remove_file(path);
+    }
     Err(format!("Cannot start {}: {error}", launcher.display()).into())
 }
 
 #[cfg(not(unix))]
-fn restart(_: &std::path::Path, _: bool, _: Option<&str>) -> Result<i32> {
+fn restart(
+    _: &std::path::Path,
+    _: &std::path::Path,
+    _: bool,
+    _: Option<&str>,
+    _: Option<&str>,
+) -> Result<i32> {
     unreachable!("only a staged unix installation names a restart launcher")
 }
 

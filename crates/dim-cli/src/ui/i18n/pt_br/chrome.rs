@@ -373,6 +373,14 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "active session" => "sessão ativa",
         "new-session draft" => "rascunho de nova sessão",
         "Tool approvals: {title} ({target})" => "Aprovações de ferramentas: {title} ({target})",
+        "Reconnecting to App Server…" => "Reconectando ao App Server…",
+        "Reconnecting to App Server… draft kept" => {
+            "Reconectando ao App Server… rascunho mantido"
+        }
+        "Reconnected to App Server." => "Reconectado ao App Server.",
+        "Reconnected to App Server; previous turn interrupted. Continue below." => {
+            "Reconectado ao App Server; o turno anterior foi interrompido. Continue abaixo."
+        }
         "Disconnected · draft kept" => "Desconectado · rascunho mantido",
         "The App Server closed this interface: {reason}" => {
             "O App Server fechou esta interface: {reason}"

@@ -300,6 +300,10 @@ impl Client {
             .all(|method| self.features.iter().any(|feature| feature == method))
     }
 
+    pub fn next_buffered(&mut self) -> Option<Message> {
+        self.notices.pop_front()
+    }
+
     pub async fn next(&mut self) -> Result<Message> {
         if let Some(message) = self.notices.pop_front() {
             return Ok(message);

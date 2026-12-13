@@ -13,6 +13,7 @@ pub struct Env {
     pub fullscreen: bool,
     pub resume: Option<String>,
     pub initial: Option<Initial>,
+    pub draft: Option<String>,
 }
 
 pub(crate) fn tilde(path: &str) -> String {
