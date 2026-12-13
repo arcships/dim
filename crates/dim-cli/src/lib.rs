@@ -1446,7 +1446,7 @@ mod update_draft_tests {
 
     #[test]
     fn consumes_valid_draft_inside_home_and_unlinks_it() {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         std::fs::create_dir_all(&home).unwrap();
         let draft = home.join("update-draft.txt");
@@ -1463,7 +1463,7 @@ mod update_draft_tests {
     fn unlinks_escaped_or_dangling_symlinks_in_home_without_deleting_outside_files() {
         use std::os::unix::fs::symlink;
 
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
         let outside_dir = dir.path().join("outside");
         std::fs::create_dir_all(&home).unwrap();
