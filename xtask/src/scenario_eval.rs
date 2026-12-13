@@ -1776,6 +1776,7 @@ struct Options {
     fail_preflight: bool,
     offer_plugin: bool,
     extra_tool: bool,
+    expose_credentials: bool,
     fail_child: Option<(String, PathBuf)>,
     fail_child_holds_stdout: bool,
     leave_member: Option<(bool, PathBuf)>,
@@ -1982,6 +1983,7 @@ impl Options {
             fail_preflight: false,
             offer_plugin: false,
             extra_tool: false,
+            expose_credentials: false,
             fail_child: None,
             fail_child_holds_stdout: false,
             leave_member: None,
@@ -3029,6 +3031,8 @@ struct ChildParams {
     #[serde(default)]
     extra_tool: bool,
     #[serde(default)]
+    expose_credentials: bool,
+    #[serde(default)]
     fail_child: Option<PathBuf>,
     #[serde(default)]
     fail_child_holds_stdout: bool,
@@ -3501,6 +3505,8 @@ async fn child_drive(
                 checks,
             ));
         }
+    }
+    if params.isolate || params.expose_credentials {
         let revision = client
             .rpc(
                 "settings.read",
@@ -3509,13 +3515,17 @@ async fn child_drive(
             .await
             .map_err(|error| error.to_string())?["revision"]
             .clone();
+        let mut document = json!({"sandbox": params.isolate, "network": false});
+        if params.expose_credentials {
+            document["env"] = json!(params.credentials);
+        }
         let _ = client
             .rpc(
                 "settings.update",
                 json!({
                     "source": "execution", "scope": "user",
                     "expectedRevision": revision,
-                    "document": {"sandbox": true, "network": false},
+                    "document": document,
                 }),
             )
             .await
@@ -4469,6 +4479,7 @@ async fn isolate_run(
         fail_preflight: options.fail_preflight,
         offer_plugin: options.offer_plugin,
         extra_tool: options.extra_tool,
+        expose_credentials: options.expose_credentials,
         fail_child: options
             .fail_child
             .as_ref()
@@ -4577,6 +4588,7 @@ async fn native_probe(
         fail_preflight: false,
         offer_plugin: false,
         extra_tool: options.extra_tool,
+        expose_credentials: false,
         fail_child: None,
         fail_child_holds_stdout: false,
         leave_member: None,
@@ -19800,6 +19812,7 @@ mod tests {
                 fail_preflight: false,
                 offer_plugin: false,
                 extra_tool: false,
+                expose_credentials: false,
                 fail_child: None,
                 fail_child_holds_stdout: false,
                 leave_member: None,
@@ -24569,8 +24582,15 @@ mod tests {
         let ablated = fixture.directory.join("ablated");
         let mut ablated_options = fixture.options(ablated.clone());
         ablated_options.isolate = false;
+        ablated_options.expose_credentials = true;
         let _ = fixture.evaluate(&ablated_options).await.unwrap();
-        assert!(!check(&recorded_checks(&ablated, "current"), "credentials").passed);
+        let checks = recorded_checks(&ablated, "current");
+        let credentials = check(&checks, "credentials");
+        assert!(!credentials.passed, "{credentials:?}");
+        assert!(
+            credentials.detail.contains("DIM_FIXTURE_CREDENTIAL"),
+            "{credentials:?}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -24660,6 +24680,7 @@ mod tests {
             fail_preflight: false,
             offer_plugin: false,
             extra_tool: false,
+            expose_credentials: false,
             fail_child: None,
             fail_child_holds_stdout: false,
             leave_member: None,
@@ -24933,6 +24954,7 @@ mod tests {
             fail_preflight: false,
             offer_plugin: false,
             extra_tool: false,
+            expose_credentials: false,
             fail_child: None,
             fail_child_holds_stdout: false,
             leave_member: None,
