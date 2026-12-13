@@ -70,6 +70,30 @@ impl Questions {
         self.read(client, session_id, branch_id).await
     }
 
+    pub async fn reconnect(
+        &mut self,
+        client: &mut Client,
+        session_id: &str,
+        branch_id: &str,
+    ) -> Result<()> {
+        let mut extra: Vec<String> = self
+            .branches
+            .keys()
+            .filter(|id| id.as_str() != ROOT_BRANCH_ID && id.as_str() != branch_id)
+            .cloned()
+            .collect();
+        extra.sort();
+        *self = Self::default();
+        for id in &extra {
+            self.branches.insert(id.clone(), None);
+        }
+        self.read(client, session_id, branch_id).await?;
+        for id in extra {
+            self.read(client, session_id, &id).await?;
+        }
+        Ok(())
+    }
+
     pub fn asking(&self) -> bool {
         self.asking.is_some()
     }

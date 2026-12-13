@@ -9411,3 +9411,389 @@ fn line_client_auto_reconnects_after_daemon_restart() {
     assert!(terminal.wait().success());
     daemon.join().unwrap();
 }
+
+#[test]
+fn line_client_same_instance_reconnect_restores_live_approval() {
+    let home = Home::new();
+    let path = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (drop_first, wait_drop_first) = std::sync::mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let features = json!([
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.methods",
+            "provider.list"
+        ]);
+        let (stream1, _) = listener.accept().unwrap();
+        stream1.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire1 = Wire::new(stream1);
+        wire1.start(false);
+        let submit1 = wire1.read("session.submit");
+        assert_eq!(submit1["params"]["text"], "run check");
+        wire1.reply(&submit1, json!({"event": {}}));
+        let _idle1 = wire1.read("session.idle");
+        wire1.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-live",
+                "reason": "run build check",
+                "call": {
+                    "name": "exec",
+                    "input": {"command": "cargo check"}
+                }
+            }),
+        );
+        wait_drop_first.recv_timeout(PATIENCE).unwrap();
+        drop(wire1);
+
+        let (stream2, _) = listener.accept().unwrap();
+        stream2.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire2 = Wire::new(stream2);
+        wire2.2 = true;
+        let hello2 = wire2.read("hello");
+        wire2.reply(
+            &hello2,
+            json!({
+                "instanceId": "server",
+                "serverVersion": env!("CARGO_PKG_VERSION"),
+                "protocolVersion": 4,
+                "daemonProfile": {"kind": "product"},
+                "features": features
+            }),
+        );
+        let attach2 = wire2.read("session.attach");
+        wire2.reply(&attach2, attach_record(&attach2));
+        wire2.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-live",
+                "reason": "run build check",
+                "call": {
+                    "name": "exec",
+                    "input": {"command": "cargo check"}
+                }
+            }),
+        );
+        let history2 = wire2.read("session.history");
+        assert_eq!(history2["params"]["after"], json!(8));
+        wire2.reply(
+            &history2,
+            json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+        );
+        let idle2 = wire2.read("session.idle");
+        let respond = wire2.read("approval.respond");
+        assert_eq!(respond["params"]["requestId"], "req-live");
+        assert_eq!(respond["params"]["decision"], "allow");
+        wire2.reply(&respond, json!({}));
+        wire2.event(
+            9,
+            "text",
+            json!({"turn_id": "t1", "request_id": "r1", "delta": "after approval"}),
+        );
+        wire2.notice(
+            "session.event",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "event": {
+                    "id": "end-10",
+                    "sequence": 10,
+                    "create_at": 1,
+                    "type": "turn",
+                    "name": "end",
+                    "data": {"turn_id": "t1", "status": "completed", "reason": "end_turn"}
+                }
+            }),
+        );
+        wire2.reply(&idle2, json!({"sequence": 10}));
+        wire2.detach();
+    });
+
+    let mut command = home.command();
+    command.args(["--no-tui"]);
+    let mut terminal = Terminal::launch(command);
+    terminal.editor();
+    terminal.write(b"run check\n");
+    terminal.until("Allow once? [y/N] ");
+    drop_first.send(()).unwrap();
+    terminal.until("[reconnected] App Server connection restored.");
+    terminal.until("Allow once? [y/N] ");
+    terminal.write(b"y\n");
+    terminal.until("after approval");
+    terminal.editor();
+    terminal.write(b"/exit\n");
+    assert!(terminal.wait().success());
+    daemon.join().unwrap();
+}
+
+#[test]
+fn line_client_same_instance_reconnect_restores_live_question() {
+    let home = Home::new();
+    let path = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (drop_first, wait_drop_first) = std::sync::mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let (stream1, _) = listener.accept().unwrap();
+        stream1.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire1 = Wire::new(stream1);
+        wire1.start(false);
+        let submit1 = wire1.read("session.submit");
+        assert_eq!(submit1["params"]["text"], "ask question");
+        wire1.reply(&submit1, json!({"event": {}}));
+        let _idle1 = wire1.read("session.idle");
+        wire1.event(
+            24,
+            "tool-call",
+            json!({
+                "turn_id": "t1",
+                "request_id": "rq-1",
+                "calls": [{
+                    "id": "q-1",
+                    "name": "ask_user",
+                    "input": {
+                        "questions": [{
+                            "id": "1",
+                            "header": "Mode",
+                            "question": "Which mode?",
+                            "options": [{"label": "Fast"}, {"label": "Safe"}]
+                        }]
+                    }
+                }]
+            }),
+        );
+        wait_drop_first.recv_timeout(PATIENCE).unwrap();
+        drop(wire1);
+
+        let (stream2, _) = listener.accept().unwrap();
+        stream2.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire2 = Wire::new(stream2);
+        let hello2 = wire2.read("hello");
+        wire2.reply(
+            &hello2,
+            json!({
+                "instanceId": "server",
+                "serverVersion": env!("CARGO_PKG_VERSION"),
+                "protocolVersion": 4,
+                "daemonProfile": {"kind": "product"},
+                "features": ["session.create", "session.history"]
+            }),
+        );
+        let attach2 = wire2.read("session.attach");
+        wire2.reply(&attach2, attach_record(&attach2));
+        let history2 = wire2.read("session.history");
+        assert_eq!(history2["params"]["after"], json!(24));
+        wire2.reply(
+            &history2,
+            json!({"events": [], "through": 24, "nextAfter": 24, "done": true}),
+        );
+        let pending2 = wire2.read("session.question.pending");
+        wire2.reply(
+            &pending2,
+            json!({
+                "branchId": "main",
+                "through": 24,
+                "next": null,
+                "batches": [{
+                    "eventId": "event-24",
+                    "sequence": 24,
+                    "requestId": "rq-1",
+                    "calls": [{
+                        "id": "q-1",
+                        "name": "ask_user",
+                        "input": {
+                            "questions": [{
+                                "id": "1",
+                                "header": "Mode",
+                                "question": "Which mode?",
+                                "options": [{"label": "Fast"}, {"label": "Safe"}]
+                            }]
+                        }
+                    }]
+                }]
+            }),
+        );
+        let idle2 = wire2.read("session.idle");
+        let answer = wire2.read("session.question.respond");
+        assert_eq!(answer["params"]["answers"][0]["selected"], json!(["Safe"]));
+        wire2.reply(&answer, json!({}));
+        wire2.event(
+            25,
+            "text",
+            json!({"turn_id": "t1", "request_id": "r2", "delta": "chosen safe"}),
+        );
+        wire2.notice(
+            "session.event",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "event": {
+                    "id": "end-26",
+                    "sequence": 26,
+                    "create_at": 1,
+                    "type": "turn",
+                    "name": "end",
+                    "data": {"turn_id": "t1", "status": "completed", "reason": "end_turn"}
+                }
+            }),
+        );
+        wire2.reply(&idle2, json!({"sequence": 26}));
+        wire2.detach();
+    });
+
+    let mut command = home.command();
+    command.args(["--no-tui"]);
+    let mut terminal = Terminal::launch(command);
+    terminal.editor();
+    terminal.write(b"ask question\n");
+    terminal.until("Choose 1-2, 0 for other, empty to decline: ");
+    drop_first.send(()).unwrap();
+    terminal.until("[reconnected] App Server connection restored.");
+    terminal.until("Choose 1-2, 0 for other, empty to decline: ");
+    terminal.write(b"2\n");
+    terminal.until("[question answered]");
+    terminal.until("chosen safe");
+    terminal.editor();
+    terminal.write(b"/exit\n");
+    assert!(terminal.wait().success());
+    daemon.join().unwrap();
+}
+
+#[test]
+fn line_client_same_instance_reconnect_on_resume_waits_for_approval_and_running_turn() {
+    let home = Home::new();
+    let path = home.0.join("rust/daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let (drop_first, wait_drop_first) = std::sync::mpsc::channel();
+    let daemon = thread::spawn(move || {
+        let features = json!([
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.methods",
+            "provider.list"
+        ]);
+        let (stream1, _) = listener.accept().unwrap();
+        stream1.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire1 = Wire::new(stream1);
+        wire1.hello(&[]);
+        let attach1 = wire1.read("session.attach");
+        wire1.reply(&attach1, attach_record(&attach1));
+        let history1 = wire1.read("session.history");
+        wire1.reply(
+            &history1,
+            json!({"events": [], "through": 8, "nextAfter": 8, "done": true}),
+        );
+        wire1.no_pending_questions(8);
+        let _idle1 = wire1.read("session.idle");
+        wire1.event(
+            9,
+            "text",
+            json!({"turn_id": "t1", "request_id": "r1", "delta": "part 1 "}),
+        );
+        wire1.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-resume",
+                "reason": "resume approval",
+                "call": {
+                    "name": "exec",
+                    "input": {"command": "echo ok"}
+                }
+            }),
+        );
+        wait_drop_first.recv_timeout(PATIENCE).unwrap();
+        drop(wire1);
+
+        let (stream2, _) = listener.accept().unwrap();
+        stream2.set_read_timeout(Some(HANG_GUARD)).unwrap();
+        let mut wire2 = Wire::new(stream2);
+        wire2.2 = true;
+        let hello2 = wire2.read("hello");
+        wire2.reply(
+            &hello2,
+            json!({
+                "instanceId": "server",
+                "serverVersion": env!("CARGO_PKG_VERSION"),
+                "protocolVersion": 4,
+                "daemonProfile": {"kind": "product"},
+                "features": features
+            }),
+        );
+        let attach2 = wire2.read("session.attach");
+        wire2.reply(&attach2, attach_record(&attach2));
+        wire2.notice(
+            "approval.request",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "requestId": "req-resume",
+                "reason": "resume approval",
+                "call": {
+                    "name": "exec",
+                    "input": {"command": "echo ok"}
+                }
+            }),
+        );
+        let history2 = wire2.read("session.history");
+        assert_eq!(history2["params"]["after"], json!(9));
+        wire2.reply(
+            &history2,
+            json!({"events": [], "through": 9, "nextAfter": 9, "done": true}),
+        );
+        let idle2 = wire2.read("session.idle");
+        let respond = wire2.read("approval.respond");
+        assert_eq!(respond["params"]["requestId"], "req-resume");
+        assert_eq!(respond["params"]["decision"], "allow");
+        wire2.reply(&respond, json!({}));
+        wire2.event(
+            10,
+            "text",
+            json!({"turn_id": "t1", "request_id": "r1", "delta": "part 2"}),
+        );
+        wire2.notice(
+            "session.event",
+            json!({
+                "sessionId": "session",
+                "branchId": "main",
+                "event": {
+                    "id": "end-11",
+                    "sequence": 11,
+                    "create_at": 1,
+                    "type": "turn",
+                    "name": "end",
+                    "data": {"turn_id": "t1", "status": "completed", "reason": "end_turn"}
+                }
+            }),
+        );
+        wire2.reply(&idle2, json!({"sequence": 11}));
+        wire2.detach();
+    });
+
+    let mut command = home.command();
+    command.args(["--no-tui", "--resume", "session"]);
+    let mut terminal = Terminal::launch(command);
+    terminal.until("part 1 ");
+    terminal.until("Allow once? [y/N] ");
+    drop_first.send(()).unwrap();
+    terminal.until("[reconnected] App Server connection restored.");
+    terminal.until("Allow once? [y/N] ");
+    terminal.write(b"y\n");
+    terminal.until("part 2");
+    terminal.editor();
+    terminal.write(b"/exit\n");
+    assert!(terminal.wait().success());
+    daemon.join().unwrap();
+}

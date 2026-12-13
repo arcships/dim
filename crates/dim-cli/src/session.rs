@@ -171,7 +171,7 @@ fn shell_result(value: Value, run_id: &str, display: &mut Display) -> Result<()>
 }
 
 enum LineReconnect {
-    Restored,
+    Restored { same_instance: bool },
     Interrupted,
 }
 
@@ -186,6 +186,7 @@ async fn reconnect_line(
 ) -> Result<LineReconnect> {
     display.close_reply()?;
     display.finish_text()?;
+    display.failed = false;
     let old_instance = client.instance_id().to_owned();
     let config = client.connection_config().clone();
     display.record("[reconnecting] App Server connection lost; reconnecting...")?;
@@ -223,7 +224,7 @@ async fn reconnect_line(
                         )
                         .await?;
                         if same_instance {
-                            questions.start(&mut fresh, session_id, conversation).await?;
+                            questions.reconnect(&mut fresh, session_id, conversation).await?;
                         } else {
                             *questions = Questions::default();
                         }
@@ -233,13 +234,12 @@ async fn reconnect_line(
                     match restored {
                         Ok(()) => {
                             *client = fresh;
-                            display.failed = false;
                             display.record(if same_instance {
                                 "[reconnected] App Server connection restored."
                             } else {
                                 "[reconnected] App Server restarted; previous turn interrupted. Continue below."
                             })?;
-                            return Ok(LineReconnect::Restored);
+                            return Ok(LineReconnect::Restored { same_instance });
                         }
                         Err(error) if crate::client::is_reconnectable_error(&error) => {
                             last_error = error;
@@ -469,37 +469,44 @@ pub async fn chat(
         questions.start(client, &session_id, &conversation).await?;
         display.failed = false;
         display.muted = false;
-        let mut code = match wait_turn(
-            client,
-            &session_id,
-            &conversation,
-            None,
-            &mut display,
-            &mut input,
-            &mut interrupts,
-            &mut questions,
-            None,
-        )
-        .await
-        {
-            Ok(code) => code,
-            Err(error) if interactive && crate::client::is_reconnectable_error(&error) => {
-                match reconnect_line(
-                    client,
-                    &session_id,
-                    &conversation,
-                    &mut display,
-                    &mut questions,
-                    &mut interrupts,
-                    error,
-                )
-                .await?
-                {
-                    LineReconnect::Restored => 0,
-                    LineReconnect::Interrupted => return Ok(130),
+        let mut code = loop {
+            match wait_turn(
+                client,
+                &session_id,
+                &conversation,
+                None,
+                &mut display,
+                &mut input,
+                &mut interrupts,
+                &mut questions,
+                None,
+            )
+            .await
+            {
+                Ok(code) => break code,
+                Err(error) if interactive && crate::client::is_reconnectable_error(&error) => {
+                    match reconnect_line(
+                        client,
+                        &session_id,
+                        &conversation,
+                        &mut display,
+                        &mut questions,
+                        &mut interrupts,
+                        error,
+                    )
+                    .await?
+                    {
+                        LineReconnect::Restored {
+                            same_instance: true,
+                        } => continue,
+                        LineReconnect::Restored {
+                            same_instance: false,
+                        } => break 0,
+                        LineReconnect::Interrupted => return Ok(130),
+                    }
                 }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
         };
         if code != 0 || interactive && input.is_none() {
             return Ok(code);
@@ -763,7 +770,7 @@ pub async fn chat(
                 }
             };
             display.failed = false;
-            code = match wait_turn(
+            let mut result = wait_turn(
                 client,
                 &session_id,
                 &conversation,
@@ -774,43 +781,67 @@ pub async fn chat(
                 &mut questions,
                 Some(&mut draft),
             )
-            .await
-            {
-                Ok(code) => code,
-                Err(error) if draft.pending.is_some() => {
-                    notice = Some(if submission::refused(error.as_ref()) {
-                        draft.pending = None;
-                        tf("{reason}; draft retained", &[("reason", &error.to_string())])
-                    } else {
-                        tf("Delivery unconfirmed: {reason}. Enter to check and retry, Ctrl+C to exit", &[("reason", &error.to_string())])
-                    });
-                    continue;
-                }
-                Err(error) if error.is::<RequestTooLarge>() => {
-                    notice = Some(format!("{error}. Draft retained"));
-                    continue;
-                }
-                Err(error) if crate::client::is_reconnectable_error(&error) => {
-                    match reconnect_line(
-                        client,
-                        &session_id,
-                        &conversation,
-                        &mut display,
-                        &mut questions,
-                        &mut interrupts,
-                        error,
-                    )
-                    .await?
-                    {
-                        LineReconnect::Restored => {
-                            notice = Some("Reconnected to App Server.".to_owned());
-                            continue;
-                        }
-                        LineReconnect::Interrupted => return Ok(130),
+            .await;
+            let outcome = loop {
+                match result {
+                    Ok(code) => break Ok(Some(code)),
+                    Err(error) if draft.pending.is_some() => {
+                        notice = Some(if submission::refused(error.as_ref()) {
+                            draft.pending = None;
+                            tf("{reason}; draft retained", &[("reason", &error.to_string())])
+                        } else {
+                            tf("Delivery unconfirmed: {reason}. Enter to check and retry, Ctrl+C to exit", &[("reason", &error.to_string())])
+                        });
+                        break Ok(None);
                     }
+                    Err(error) if error.is::<RequestTooLarge>() => {
+                        notice = Some(format!("{error}. Draft retained"));
+                        break Ok(None);
+                    }
+                    Err(error) if crate::client::is_reconnectable_error(&error) => {
+                        match reconnect_line(
+                            client,
+                            &session_id,
+                            &conversation,
+                            &mut display,
+                            &mut questions,
+                            &mut interrupts,
+                            error,
+                        )
+                        .await?
+                        {
+                            LineReconnect::Restored {
+                                same_instance: true,
+                            } => {
+                                result = wait_turn(
+                                    client,
+                                    &session_id,
+                                    &conversation,
+                                    None,
+                                    &mut display,
+                                    &mut input,
+                                    &mut interrupts,
+                                    &mut questions,
+                                    None,
+                                )
+                                .await;
+                            }
+                            LineReconnect::Restored {
+                                same_instance: false,
+                            } => {
+                                notice = Some("Reconnected to App Server.".to_owned());
+                                break Ok(None);
+                            }
+                            LineReconnect::Interrupted => return Ok(130),
+                        }
+                    }
+                    Err(error) => break Err(error),
                 }
-                Err(error) => return Err(error),
+            }?;
+            let Some(returned_code) = outcome else {
+                continue;
             };
+            code = returned_code;
             if input.is_none() {
                 break;
             }
@@ -1375,8 +1406,11 @@ async fn wait_turn(
                 let written: crate::wire::SubmissionReceipt = match result {
                     Ok(written) => serde_json::from_value(written)
                         .map_err(|error| format!("Invalid submission receipt: {error}"))?,
-                    Err(error) if submission::refused(&error) ||
-                        draft.as_ref().is_some_and(|draft| draft.pending.is_some()) => {
+                    Err(error)
+                        if submission::refused(&error)
+                            || crate::client::is_shutdown_rpc_error(&error)
+                            || draft.as_ref().is_some_and(|draft| draft.pending.is_some()) =>
+                    {
                         return Err(error.into());
                     }
                     Err(error) => return Err(format!("Submission outcome could not be confirmed: {error}. The input may already be queued; resume the session instead of sending it again").into()),
