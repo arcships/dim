@@ -236,7 +236,7 @@ test('slow-test notices never count as output, whether merged or split', async (
 });
 
 test('DIM_TEST_WALL_TIMEOUT_MS ends a chatty target and must be a positive integer', async (t) => {
-  const { code, stderr } = await runTarget(t, "setInterval(() => console.log('still working'), 200);\n", { DIM_TEST_TIMEOUT_MS: '10000', DIM_TEST_WALL_TIMEOUT_MS: '1500' });
+  const { code, stderr } = await runTarget(t, "setInterval(() => console.log('still working'), 200);\n", { DIM_TEST_TIMEOUT_MS: '600', DIM_TEST_WALL_TIMEOUT_MS: '1500' });
   assert.equal(code, 124, stderr);
   assert.match(stderr, /TIMEOUT target .* after 1500ms/);
   const temporary = mkdtempSync(path.join(os.tmpdir(), 'dim wall budget '));

@@ -6760,7 +6760,7 @@ async fn readers_open_on_demand_and_only_one_stays_idle() {
         std::fs::rename(&moved, &database.0).unwrap();
         assert!(store.session_config("missing").await.unwrap().is_none());
         store.close().await.unwrap();
-        tokio::time::timeout(SETTLED, db.close())
+        tokio::time::timeout(FLOW_GUARD, db.close())
             .await
             .expect("a failed reader open must not prevent shutdown")
             .unwrap();
