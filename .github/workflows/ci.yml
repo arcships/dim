@@ -333,6 +333,22 @@ jobs:
           echo "Workspace tests: DIM_TEST_JOBS=${{ steps.concurrency.outputs.jobs }} --test-threads=${{ steps.concurrency.outputs.threads }}"
           DIM_TEST_JOBS='${{ steps.concurrency.outputs.jobs }}' node scripts/run-rust-test.mjs target/test-artifacts.jsonl --workspace "--test-threads=${{ steps.concurrency.outputs.threads }}"
           cargo test --workspace --doc --locked ${{ needs.changes.outputs.eval == 'true' && '--features xtask/eval-tests' || '' }}
+      - name: Collect macOS process and memory diagnostics after a failure
+        if: failure() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          set +e
+          echo "::group::Processes naming test homes or Dim binaries"
+          ps -axo pid,ppid,pgid,stat,rss,etime,command | grep -i -E 'dim-cli-test|dimcode|dim-test|target/debug' | grep -v grep
+          echo "::endgroup::"
+          echo "::group::Memory"
+          vm_stat
+          sysctl vm.swapusage
+          memory_pressure -Q
+          echo "::endgroup::"
+          echo "::group::Kernel kills in the last two hours"
+          log show --last 2h --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS[c] "memorystatus" OR eventMessage CONTAINS[c] "jetsam" OR eventMessage CONTAINS[c] "amfi" OR eventMessage CONTAINS[c] "killed")' | tail -n 200
+          echo "::endgroup::"
       - name: Verify debug-only CLI tests
         if: needs.changes.outputs.debug == 'true'
         shell: bash
