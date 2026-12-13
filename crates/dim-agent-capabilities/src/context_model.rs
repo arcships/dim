@@ -6,17 +6,13 @@ use tokio_util::sync::CancellationToken;
 const RESERVE_RATIO: f64 = 0.10;
 const RESERVE_MIN_TOKENS: f64 = 16_000.;
 const RESERVE_MAX_RATIO: f64 = 0.20;
-const OUTPUT_CEILING_TOKENS: u64 = 131_072;
 const ANSWER_SHARE: f64 = 0.25;
 const ANSWER_MIN_TOKENS: f64 = 4_096.;
 const BYTES_PER_TOKEN: f64 = 4.;
 const IMAGE_TOKENS: f64 = 1_600.;
 
 pub fn output_allowance(context_window: u64, declared_max_output: u64) -> u64 {
-    declared_max_output
-        .min(OUTPUT_CEILING_TOKENS)
-        .min(context_window / 2)
-        .max(1)
+    declared_max_output.min(context_window / 2).max(1)
 }
 
 pub fn answer_tokens(allowance: u64) -> u64 {
