@@ -829,6 +829,59 @@ fn print_compat_result(method: &str, result: &Value) {
                 );
             }
         }
+        "compat_plugin.enable"
+        | "compat_plugin.disable"
+        | "compat_plugin.reload"
+        | "compat_plugin.update" => {
+            if result.get("name").is_some() && result.get("format").is_some() {
+                let verb = match method {
+                    "compat_plugin.enable" => "enabled",
+                    "compat_plugin.disable" => "disabled",
+                    "compat_plugin.reload" => "reloaded",
+                    _ => "updated",
+                };
+                println!("{verb} {}", compat_list_line(result));
+            } else {
+                println!("{}", summary(method, result));
+            }
+        }
+        "compat_plugin.remove" => {
+            if result.get("removed").is_some() {
+                println!("removed {}", text(&result["removed"]));
+            } else {
+                println!("{}", summary(method, result));
+            }
+        }
+        "compat_marketplace.add" => {
+            if let Some(mkt) = result.get("marketplace") {
+                println!(
+                    "added marketplace {}  format={}  items={}  source={}",
+                    text(&mkt["name"]),
+                    text(&mkt["format"]),
+                    result["itemCount"].as_u64().unwrap_or(0),
+                    text(&mkt["source"]),
+                );
+            } else {
+                println!("{}", summary(method, result));
+            }
+        }
+        "compat_marketplace.upgrade" => {
+            let upgraded = result["upgraded"].as_array();
+            if let Some(entries) = upgraded {
+                for entry in entries {
+                    println!(
+                        "upgraded {}  items={}",
+                        text(&entry["name"]),
+                        entry["itemCount"].as_u64().unwrap_or(0),
+                    );
+                }
+            } else {
+                println!("{}", summary(method, result));
+            }
+        }
+        "compat_marketplace.remove" => {
+            println!("removed marketplace {}", text(&result["removed"]));
+        }
         "compat_marketplace.list" => {
             for mkt in result["marketplaces"].as_array().into_iter().flatten() {
                 println!(
@@ -845,22 +898,46 @@ fn print_compat_result(method: &str, result: &Value) {
         }
         "compat_marketplace.items" => {
             for item in result["items"].as_array().into_iter().flatten() {
-                let status = if item["installable"] == false {
-                    "  browse-only"
-                } else {
-                    ""
-                };
-                println!(
-                    "{}@{}  {}{}{}",
-                    text(&item["name"]),
-                    text(&item["marketplace"]),
-                    item["category"]
-                        .as_str()
-                        .map(|c| format!("[{}] ", safe(c)))
-                        .unwrap_or_default(),
-                    item["description"].as_str().map(safe).unwrap_or_default(),
-                    status,
-                );
+                let mut detail = Vec::new();
+                if let Some(category) = item["category"].as_str() {
+                    detail.push(format!("[{}]", safe(category)));
+                }
+                if let Some(description) = item["description"].as_str() {
+                    detail.push(safe(description).to_string());
+                }
+                let mut line = format!("{}@{}", text(&item["name"]), text(&item["marketplace"]));
+                if !detail.is_empty() {
+                    line.push_str("  ");
+                    line.push_str(&detail.join(" "));
+                }
+                if item["installable"] == false {
+                    line.push_str("  browse-only");
+                }
+                println!("{line}");
+            }
+        }
+        "compat_marketplace.info" => {
+            let item = result.get("item").unwrap_or(result);
+            if item.get("name").is_some() && item.get("marketplace").is_some() {
+                let mut line = format!("{}@{}", text(&item["name"]), text(&item["marketplace"]));
+                if let Some(version) = item["version"].as_str() {
+                    line.push_str(&format!("  v{}", safe(version)));
+                }
+                if let Some(category) = item["category"].as_str() {
+                    line.push_str(&format!("  [{}]", safe(category)));
+                }
+                if item["installable"] == false {
+                    line.push_str("  browse-only");
+                }
+                println!("{line}");
+                if let Some(description) = item["description"].as_str() {
+                    println!("  {}", safe(description));
+                }
+                if let Some(reason) = item["uninstallableReason"].as_str() {
+                    println!("  reason: {}", safe(reason));
+                }
+            } else {
+                println!("{}", summary(method, result));
             }
         }
         _ => println!("{}", summary(method, result)),

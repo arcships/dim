@@ -86,7 +86,7 @@ export type MarketplaceFormat = 'codex' | 'claude'
 
 export type MarketplaceItemSource =
   | { kind: 'local'; path: string }
-  | { kind: 'url'; url: string; ref?: string }
+  | { kind: 'url'; url: string; ref?: string; sha?: string }
   | { kind: 'github'; repo: string; ref?: string; sha?: string }
   | { kind: 'git-subdir'; url: string; path: string; ref?: string; sha?: string }
   | { kind: 'npm'; package: string; version?: string; registry?: string }

@@ -96,7 +96,12 @@ function parseItemSource(
     const url = optionalStr(raw, 'url')
     if (!url) return { installable: false, reason: 'url source missing url' }
     return {
-      source: { kind: 'url', url, ref: optionalStr(raw, 'ref') },
+      source: {
+        kind: 'url',
+        url,
+        ref: optionalStr(raw, 'ref'),
+        sha: optionalStr(raw, 'sha') ?? optionalStr(raw, 'commit'),
+      },
       installable: true,
     }
   }
@@ -108,7 +113,7 @@ function parseItemSource(
         kind: 'github',
         repo,
         ref: optionalStr(raw, 'ref'),
-        sha: optionalStr(raw, 'sha'),
+        sha: optionalStr(raw, 'sha') ?? optionalStr(raw, 'commit'),
       },
       installable: true,
     }
@@ -123,7 +128,7 @@ function parseItemSource(
         url,
         path: sub,
         ref: optionalStr(raw, 'ref'),
-        sha: optionalStr(raw, 'sha'),
+        sha: optionalStr(raw, 'sha') ?? optionalStr(raw, 'commit'),
       },
       installable: true,
     }
@@ -664,6 +669,7 @@ export class MarketplaceRegistry {
         ownedDir: this.ownedBundlesDir,
         source: source.url,
         ref: source.ref,
+        sha: source.sha,
         overwrite: request.overwrite,
         provenanceOverride: {
           marketplace: record.name,

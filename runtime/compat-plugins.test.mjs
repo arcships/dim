@@ -172,10 +172,27 @@ test('MCP translator applies compat transforms with per-server fault isolation',
       headers: { Authorization: 'Bearer tok' },
     })
     assert.equal(translated.warnings.length, 3)
+
+    const bareMcpPath = path.join(root, '.bare-mcp.json')
+    await writeJson(bareMcpPath, {
+      'nowledge-mem': {
+        type: 'http',
+        url: 'http://127.0.0.1:14242/mcp',
+        headers: { APP: 'DimAgent' },
+      },
+    })
+    const bareTranslated = await translateMcpConfig(bareMcpPath, root)
+    assert.ok(bareTranslated.document)
+    assert.equal(bareTranslated.warnings.length, 0)
+    assert.deepEqual(bareTranslated.document.mcpServers['nowledge-mem'], {
+      type: 'http',
+      url: 'http://127.0.0.1:14242/mcp',
+      headers: { APP: 'DimAgent' },
+    })
   })
 })
 
-test('Hooks translator substitutes placeholders, rounds float timeouts, and isolates invalid entries', async () => {
+test('Hooks translator substitutes placeholders, exports POSIX root env, rounds float timeouts, and isolates invalid entries', async () => {
   await withTempDir(async tmp => {
     const root = await fs.realpath(tmp)
     const hooksPath = path.join(root, 'hooks.json')
@@ -186,8 +203,8 @@ test('Hooks translator substitutes placeholders, rounds float timeouts, and isol
             matcher: 'exec',
             hooks: [
               {
-                command: '"${CLAUDE_PLUGIN_ROOT}/bin/check.sh"',
-                commandWindows: '"%CLAUDE_PLUGIN_ROOT%\\bin\\check.cmd" "$env:CLAUDE_PLUGIN_ROOT"',
+                command: '/bin/sh "$CLAUDE_PLUGIN_ROOT/bin/check.sh" "${CODEX_PLUGIN_ROOT}"',
+                commandWindows: '"%CLAUDE_PLUGIN_ROOT%\\bin\\check.cmd" "$env:PLUGIN_ROOT"',
                 timeout: 1.2,
                 onFailure: 'block',
               },
@@ -201,16 +218,17 @@ test('Hooks translator substitutes placeholders, rounds float timeouts, and isol
         ],
       },
     })
-    const translated = await translateHooksConfig(hooksPath, root)
-    assert.ok(translated.document)
-    assert.equal(translated.warnings.length, 1)
-    assert.deepEqual(translated.document.hooks.PreToolUse, [
+    const posixTranslated = await translateHooksConfig(hooksPath, root, { platform: 'darwin' })
+    assert.ok(posixTranslated.document)
+    assert.equal(posixTranslated.warnings.length, 1)
+    const quoted = `'${root.replaceAll("'", "'\\''")}'`
+    assert.deepEqual(posixTranslated.document.hooks.PreToolUse, [
       {
         matcher: 'exec',
         hooks: [
           {
             type: 'command',
-            command: `"${root}/bin/check.sh"`,
+            command: `export CLAUDE_PLUGIN_ROOT=${quoted} CODEX_PLUGIN_ROOT=${quoted} PLUGIN_ROOT=${quoted}; /bin/sh "${root}/bin/check.sh" "${root}"`,
             commandWindows: `"${root}\\bin\\check.cmd" "${root}"`,
             timeout: 2,
             onFailure: 'block',
@@ -218,6 +236,13 @@ test('Hooks translator substitutes placeholders, rounds float timeouts, and isol
         ],
       },
     ])
+
+    const winTranslated = await translateHooksConfig(hooksPath, root, { platform: 'win32' })
+    assert.ok(winTranslated.document)
+    assert.equal(
+      winTranslated.document.hooks.PreToolUse[0].hooks[0].command,
+      `/bin/sh "${root}/bin/check.sh" "${root}"`,
+    )
   })
 })
 
