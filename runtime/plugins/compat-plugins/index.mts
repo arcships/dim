@@ -343,9 +343,8 @@ export default Object.freeze({
       activeRegistrations.delete(name)
     }
 
-    const syncAll = async (): Promise<BundleRuntimeStatus[]> => {
-      const [activation, config] = await Promise.all([readActivation(), readConfig()])
-      const roots: DiscoveryRoot[] = [{ dir: bundlesDir, origin: 'installed', readOnly: false }]
+    const externalRoots = (config: CompatConfig): DiscoveryRoot[] => {
+      const roots: DiscoveryRoot[] = []
       if (config.scanSharedAgentsRoot) {
         roots.push({ dir: sharedAgentsDir, origin: 'shared', readOnly: true })
       }
@@ -353,7 +352,15 @@ export default Object.freeze({
         roots.push({ dir: extra, origin: 'extra', readOnly: true })
       }
 
-      const scan = await discoverBundles(roots)
+      return roots
+    }
+
+    const syncAll = async (): Promise<BundleRuntimeStatus[]> => {
+      const [activation, config] = await Promise.all([readActivation(), readConfig()])
+      const scan = await discoverBundles([
+        { dir: bundlesDir, origin: 'installed', readOnly: false },
+        ...externalRoots(config),
+      ])
       lastScanWarnings = scan.scanWarnings
       const nextDiscovered = new Map<string, DiscoveredBundle>()
       for (const bundle of scan.bundles) {
@@ -723,23 +730,14 @@ export default Object.freeze({
               if (!bundle) {
                 throw new CompatError('plugin_not_found', `no compat plugin ${JSON.stringify(name)}`)
               }
-              await withdrawBundle(name)
+              if (bundle.origin === 'installed') {
+                const external = await discoverBundles(externalRoots(await readConfig()))
+                const fallback = external.bundles.find(candidate => candidate.name === name)
+                if (fallback) await setDiscoveredEnabled(fallback.realRoot, false)
+                await withdrawBundle(name)
+              }
               await removeOwnedBundle(bundlesDir, bundle)
               await setInstalledDisabled(name, false)
-              const config = await readConfig()
-              const externalRoots: DiscoveryRoot[] = []
-              if (config.scanSharedAgentsRoot) {
-                externalRoots.push({ dir: sharedAgentsDir, origin: 'shared', readOnly: true })
-              }
-              for (const extra of config.extraRoots) {
-                externalRoots.push({ dir: extra, origin: 'extra', readOnly: true })
-              }
-              const externalScan = await discoverBundles(externalRoots)
-              for (const candidate of externalScan.bundles) {
-                if (candidate.name === name) {
-                  await setDiscoveredEnabled(candidate.realRoot, false)
-                }
-              }
               await syncAll()
               return { removed: name }
             })

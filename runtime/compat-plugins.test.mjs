@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
+import compatPlugins from './plugins/compat-plugins/index.mts'
 import { checkBundleUpdate, installBundle, removeOwnedBundle } from './plugins/compat-plugins/installer.mts'
 import { discoverBundles, readManifest } from './plugins/compat-plugins/manifest.mts'
 import { MarketplaceRegistry } from './plugins/compat-plugins/marketplace.mts'
@@ -118,6 +120,69 @@ test('discovery scans owned root ahead of read-only shared root and shadows dupl
       () => removeOwnedBundle(owned, result.bundles[1]),
       err => err.code === 'read_only_plugin',
     )
+  })
+})
+
+test('interrupted removal keeps a previously enabled shared copy inactive on restart', async () => {
+  await withTempDir(async home => {
+    const shared = path.join(home, '.agents', 'plugins', 'kit')
+    const source = path.join(home, 'source')
+    for (const dir of [shared, source]) {
+      await writeJson(path.join(dir, '.codex-plugin', 'plugin.json'), { name: 'kit' })
+    }
+    await fs.mkdir(path.join(shared, 'bin'))
+    const state = new Map()
+    let interruptAfterRemoval
+    let active = false
+    const start = async () => {
+      let dispatch
+      const services = {
+        hostPlatform: { info: async () => ({ home }) },
+        managementMethods: {
+          register(namespace, _, handler) {
+            if (namespace === 'compat_plugin') dispatch = handler
+          },
+        },
+        pluginFiles: {
+          async createDirectory({ name }) {
+            const dir = path.join(home, name)
+            await fs.mkdir(dir, { recursive: true })
+            return dir
+          },
+          async withLock({ name }, change) {
+            if (interruptAfterRemoval && !existsSync(interruptAfterRemoval)) {
+              throw new Error('interrupted after deletion')
+            }
+            const { text, value } = await change(state.get(name) ?? null)
+            if (text !== undefined) state.set(name, text)
+            return value
+          },
+        },
+        toolchainSourceHost: {
+          async registerRuntime() { active = true },
+          async withdrawRuntime() { active = false },
+        },
+      }
+      await compatPlugins.apply({ use: name => services[name] })
+      return (action, params = {}) => dispatch({ method: `compat_plugin.${action}`, params })
+    }
+    const call = await start()
+    assert.equal((await call('enable', { name: 'kit' })).value.enabled, true)
+    assert.equal(active, true)
+    assert.equal((await call('remove', { name: 'kit' })).code, 'read_only_plugin')
+    assert.equal(active, true)
+    const installed = await call('install', { source, enable: false })
+    assert.equal(installed.value.plugin.origin, 'installed')
+    assert.equal(active, false)
+    interruptAfterRemoval = installed.value.plugin.root
+    const removed = await call('remove', { name: 'kit' })
+    assert.equal(removed.message, 'interrupted after deletion')
+    interruptAfterRemoval = undefined
+    const restarted = await start()
+    const [fallback] = (await restarted('list')).value.plugins
+    assert.equal(fallback.origin, 'shared')
+    assert.equal(fallback.enabled, false)
+    assert.equal(active, false)
   })
 })
 
