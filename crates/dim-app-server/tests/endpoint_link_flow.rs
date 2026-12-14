@@ -4073,7 +4073,7 @@ async fn post_admission_cancel_before_publish_skips_publication_and_reclaims_roo
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 #[cfg(unix)]
 async fn remote_workspace_operations_and_execution_flows() {
     tracing_log();
