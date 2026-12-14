@@ -59,7 +59,8 @@ When triggered, name the conflicting premise and target layer; do **not** propos
 - **Independent verdicts vs merge gates:**
   - Record an evidence-backed verdict (`APPROVE` or `REQUEST_CHANGES`) independently once your technical review is complete; use `COMMENTED` only when your review is incomplete.
   - Never `APPROVE` while your review names or endorses an unresolved blocker. Never `REQUEST_CHANGES` for `Optional` (Expression-only) items.
-  - Open blockers, required CI (including the fork-CI maintainer path in [CONTRIBUTING.md](CONTRIBUTING.md#run-checks)), and linked-issue eligibility ([PRODUCT.md](PRODUCT.md#maintain-pr-merge-eligibility)) remain separate merge gates—one approval does not waive them.
+  - Open blockers, required CI and [linked-issue eligibility](PRODUCT.md#maintain-pr-merge-eligibility) remain separate merge gates. One approval does not waive them.
+  - Before merging, run `git log --no-use-mailmap --format=fuller <base-sha>..<head-sha>` with the PR's current SHAs. Verify that each incoming commit belongs in the PR, including commits introduced through merges. Check Author, Committer and `Co-authored-by` on each commit and inspect the final merge or squash message. Block unexpected history or violations of the [third-party patch rules](CONTRIBUTING.md#integrate-a-third-party-patch).
   - Opening a blocker carries ownership to re-review or withdraw it; if disputed or the reviewer is unavailable, an authorized maintainer may resolve or dismiss it with a recorded reason.
   - On re-review, mark prior findings resolved or withdrawn. Do not duplicate an open peer blocker on the same head; reference it unless adding a higher-layer cause or new failure path.
 - **Output:**
