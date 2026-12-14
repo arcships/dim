@@ -261,6 +261,7 @@ pub struct Code {
     pub provides: Map<String, Value>,
     pub instance_names: Map<String, Value>,
     pub config: Value,
+    pub isolated: bool,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +295,8 @@ struct CodeFile {
     instance_names: Map<String, Value>,
     #[serde(default)]
     config: Option<Value>,
+    #[serde(default)]
+    isolated: bool,
 }
 
 fn invalid(field: &str, reason: impl std::fmt::Display) -> PluginError {
@@ -344,12 +347,19 @@ impl Manifest {
                 if !entry.is_file() {
                     return Err(invalid("code.entry", "is not a file"));
                 }
+                if code.isolated && entry.extension().and_then(|e| e.to_str()) == Some("py") {
+                    return Err(invalid(
+                        "code.isolated",
+                        "is supported only for JavaScript/TypeScript plugins",
+                    ));
+                }
                 Ok(Code {
                     entry,
                     inject: code.inject,
                     provides: code.provides,
                     instance_names: code.instance_names,
                     config: code.config.unwrap_or_else(|| Value::Object(Map::new())),
+                    isolated: code.isolated,
                 })
             })
             .transpose()?;

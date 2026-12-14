@@ -3,7 +3,7 @@ use dim_agent_capabilities::{
     methods::SessionMethods, prompt_guide::GuideEntries, tool_registry::ToolRegistry,
 };
 use dim_agent_runtime::{AgentBuilder, BRANCH_GROUP, PartRegistry, SESSION_GROUP, names::name_of};
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberState, Key, PluginFactory, TypeKey};
 use rutis::{Ctx, Error};
 use rutis_bridge::{
     PeerId, Session,
@@ -14,12 +14,13 @@ use rutis_loader::resolve::Resolved;
 use rutis_loader::runtime::SessionResolver;
 use rutis_loader::{LoaderError, Resolver, ServiceCatalog};
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::BufRead,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -309,8 +310,375 @@ impl Parts {
 
 const NODE_ROW: &str = "session-node";
 const PYTHON_ROW: &str = "py";
+const ISOLATED_NODE_PREFIX: &str = "isolated-node:";
+const ISOLATED_ROW_PREFIX: &str = "iso-node-";
 
 const GREETING_TIMEOUT: Duration = Duration::from_secs(30);
+const ISOLATED_CRASH_WINDOW: Duration = Duration::from_secs(60);
+const ISOLATED_MAX_CRASHES: usize = 3;
+const ISOLATED_BACKOFFS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+pub(crate) fn isolated_node_row(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            slug.push(lower);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+    }
+    let slug = slug.trim_end_matches('-');
+    if !slug.is_empty() && slug == name {
+        return format!("{ISOLATED_ROW_PREFIX}{slug}");
+    }
+    let digest = Sha256::digest(name.as_bytes());
+    let suffix = format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    );
+    if slug.is_empty() {
+        format!("{ISOLATED_ROW_PREFIX}{suffix}")
+    } else {
+        format!("{ISOLATED_ROW_PREFIX}{slug}-{suffix}")
+    }
+}
+
+pub(crate) fn isolated_node_module(row: &str) -> String {
+    format!("{ISOLATED_NODE_PREFIX}{row}")
+}
+
+pub(crate) struct IsolatedNodeResolver;
+
+impl Resolver for IsolatedNodeResolver {
+    fn resolve<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> BoxFuture<'a, std::result::Result<Arc<Resolved>, LoaderError>> {
+        Box::pin(async move {
+            let Some(row) = name.strip_prefix(ISOLATED_NODE_PREFIX) else {
+                return Err(LoaderError::NotFound {
+                    name: name.to_owned(),
+                });
+            };
+            if !row.starts_with(ISOLATED_ROW_PREFIX) || PeerId::new(row).is_err() {
+                return Err(LoaderError::Resolve {
+                    name: name.to_owned(),
+                    message: format!("invalid isolated node runtime row {row:?}"),
+                });
+            }
+            Ok(Arc::new(Resolved::new(Arc::new(IsolatedNodeFactory {
+                row: row.to_owned(),
+            }))))
+        })
+    }
+}
+
+struct IsolatedNodeFactory {
+    row: String,
+}
+
+impl PluginFactory<Value> for IsolatedNodeFactory {
+    fn name(&self) -> &str {
+        &self.row
+    }
+
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![Key::<LaunchCommand>::dynamic("nodeRuntime").erase()]
+    }
+
+    fn validate_config(&self, _config: &Value) -> std::result::Result<(), Error> {
+        Ok(())
+    }
+
+    fn build(&self, _config: &Value) -> std::result::Result<Box<dyn DynPlugin>, Error> {
+        Ok(Box::new(IsolatedRuntimeConnection::new(self.row.clone())))
+    }
+}
+
+struct IsolatedRuntimeConnection {
+    row: String,
+    command: Key<LaunchCommand>,
+}
+
+impl IsolatedRuntimeConnection {
+    fn new(row: String) -> Self {
+        Self {
+            row,
+            command: Key::dynamic("nodeRuntime"),
+        }
+    }
+}
+
+struct MountedSession {
+    view: rutis::host::FiberView,
+    states: watch::Receiver<rutis::host::Snapshot>,
+}
+
+async fn spawn_isolated_session(
+    ctx: &Ctx,
+    row: &str,
+    command: &LaunchCommand,
+    active_processes: &Arc<Mutex<Option<Processes>>>,
+) -> std::result::Result<MountedSession, String> {
+    let processes = Processes::default();
+    *active_processes.lock().unwrap() = Some(processes.clone());
+    let id = PeerId::new(row).map_err(|error| error.to_string())?;
+    let started = tokio::select! {
+        started = command.launcher.start(&id, &command.anchor, &processes) => started,
+        () = ctx.cancelled() => return Err("unloading".into()),
+    };
+    let channel = match started {
+        Ok(channel) => channel,
+        Err(error) => {
+            processes.kill();
+            processes.ended().await;
+            return Err(error.to_string());
+        }
+    };
+    let greeted = tokio::select! {
+        greeted = rutis_bridge::pipe::greeted(channel, GREETING_TIMEOUT) => greeted,
+        () = ctx.cancelled() => {
+            processes.kill();
+            processes.ended().await;
+            return Err("unloading".into());
+        }
+    };
+    let channel = match greeted {
+        Ok(channel) => channel,
+        Err(why) => {
+            processes.kill();
+            processes.ended().await;
+            return Err(why);
+        }
+    };
+    let view = ctx.plugin(Session::new(channel));
+    let mut states = view.watch();
+    loop {
+        let snapshot = states.borrow_and_update().clone();
+        match snapshot.state {
+            FiberState::Active => return Ok(MountedSession { view, states }),
+            FiberState::Failed | FiberState::Disposed => {
+                let why = snapshot.error.map_or_else(
+                    || "the isolated runtime ended as it started".into(),
+                    |error| error.to_string(),
+                );
+                let _ = view.dispose().await;
+                processes.kill();
+                processes.ended().await;
+                return Err(why);
+            }
+            _ => {}
+        }
+        tokio::select! {
+            changed = states.changed() => if changed.is_err() {
+                let _ = view.dispose().await;
+                processes.kill();
+                processes.ended().await;
+                return Err("the isolated runtime ended as it started".into());
+            },
+            () = ctx.cancelled() => {
+                let _ = view.dispose().await;
+                processes.kill();
+                processes.ended().await;
+                return Err("unloading".into());
+            }
+        }
+    }
+}
+
+fn record_crash(crashes: &mut VecDeque<Instant>, now: Instant) -> Option<Duration> {
+    while crashes
+        .front()
+        .is_some_and(|at| now.saturating_duration_since(*at) >= ISOLATED_CRASH_WINDOW)
+    {
+        crashes.pop_front();
+    }
+    crashes.push_back(now);
+    if crashes.len() >= ISOLATED_MAX_CRASHES {
+        None
+    } else {
+        let index = (crashes.len() - 1).min(ISOLATED_BACKOFFS.len() - 1);
+        Some(ISOLATED_BACKOFFS[index])
+    }
+}
+
+impl DynPlugin for IsolatedRuntimeConnection {
+    fn name(&self) -> &str {
+        &self.row
+    }
+    fn injects(&self) -> Vec<TypeKey> {
+        vec![self.command.erase()]
+    }
+    fn apply<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, std::result::Result<Effect, Error>> {
+        Box::pin(async move {
+            let command = ctx.require_at(&self.command)?;
+            let status = Arc::new(RuntimeStatus::new());
+            status.set(RuntimeState::Starting);
+            ctx.provide_at(RuntimeStatus::key(&self.row), status.clone())?;
+            let active_processes: Arc<Mutex<Option<Processes>>> = Arc::default();
+            let watching: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+            {
+                let (active_processes, watching) = (active_processes.clone(), watching.clone());
+                ctx.effect(move || async move {
+                    if let Some(watcher) = watching.lock().unwrap().take() {
+                        watcher.abort();
+                    }
+                    let processes = active_processes.lock().unwrap().take();
+                    if let Some(processes) = processes {
+                        processes.kill();
+                        processes.ended().await;
+                    }
+                    Ok(())
+                })?;
+            }
+            let first = spawn_isolated_session(ctx, &self.row, &command, &active_processes).await;
+            if ctx.cancellation_token().is_cancelled() {
+                return Ok(Effect::Done);
+            }
+            let mut crashes = VecDeque::new();
+            let initial = match first {
+                Ok(mounted) => {
+                    status.set(RuntimeState::Ready);
+                    Some(mounted)
+                }
+                Err(why) => {
+                    match record_crash(&mut crashes, Instant::now()) {
+                        Some(delay) => {
+                            status.set(RuntimeState::Down(format!(
+                                "isolated runtime failed to start (retrying in {}s): {why}",
+                                delay.as_secs()
+                            )));
+                        }
+                        None => {
+                            status.set(RuntimeState::Down(why));
+                            return Ok(Effect::Done);
+                        }
+                    }
+                    None
+                }
+            };
+            let supervisor_ctx = ctx.clone();
+            let row = self.row.clone();
+            let supervisor_status = status.clone();
+            let supervisor_processes = active_processes.clone();
+            let unloading = ctx.cancellation_token();
+            let task = tokio::spawn(async move {
+                let mut current = initial;
+                loop {
+                    if let Some(mut mounted) = current.take() {
+                        tokio::select! {
+                            _ = mounted.states.wait_for(|snapshot| {
+                                matches!(snapshot.state, FiberState::Failed | FiberState::Disposed)
+                            }) => {}
+                            () = unloading.cancelled() => return,
+                        }
+                        if unloading.is_cancelled() {
+                            return;
+                        }
+                        let _ = mounted.view.dispose().await;
+                        let processes = supervisor_processes.lock().unwrap().take();
+                        let exit_reason = if let Some(processes) = processes {
+                            processes.kill();
+                            processes.ended().await;
+                            processes
+                                .status()
+                                .unwrap_or_else(|| "the isolated runtime exited".into())
+                        } else {
+                            "the isolated runtime exited".into()
+                        };
+                        match record_crash(&mut crashes, Instant::now()) {
+                            Some(delay) => {
+                                tracing::warn!(
+                                    runtime = %row,
+                                    delay_secs = delay.as_secs(),
+                                    reason = %exit_reason,
+                                    "isolated plugin runtime exited; restarting"
+                                );
+                                supervisor_status.set(RuntimeState::Down(format!(
+                                    "restarting in {}s after exit: {exit_reason}",
+                                    delay.as_secs()
+                                )));
+                                tokio::select! {
+                                    () = tokio::time::sleep(delay) => {}
+                                    () = unloading.cancelled() => return,
+                                }
+                            }
+                            None => {
+                                tracing::error!(
+                                    runtime = %row,
+                                    reason = %exit_reason,
+                                    "isolated plugin runtime circuit breaker open"
+                                );
+                                supervisor_status.set(RuntimeState::Down(format!(
+                                    "circuit breaker open after {ISOLATED_MAX_CRASHES} crashes in {}s: {exit_reason}",
+                                    ISOLATED_CRASH_WINDOW.as_secs()
+                                )));
+                                return;
+                            }
+                        }
+                    } else {
+                        let delay = ISOLATED_BACKOFFS[0];
+                        tokio::select! {
+                            () = tokio::time::sleep(delay) => {}
+                            () = unloading.cancelled() => return,
+                        }
+                    }
+                    if unloading.is_cancelled() {
+                        return;
+                    }
+                    supervisor_status.set(RuntimeState::Starting);
+                    match spawn_isolated_session(
+                        &supervisor_ctx,
+                        &row,
+                        &command,
+                        &supervisor_processes,
+                    )
+                    .await
+                    {
+                        Ok(mounted) => {
+                            supervisor_status.set(RuntimeState::Ready);
+                            current = Some(mounted);
+                        }
+                        Err(why) => {
+                            if unloading.is_cancelled() {
+                                return;
+                            }
+                            match record_crash(&mut crashes, Instant::now()) {
+                                Some(delay) => {
+                                    supervisor_status.set(RuntimeState::Down(format!(
+                                        "restarting in {}s after start failure: {why}",
+                                        delay.as_secs()
+                                    )));
+                                    tokio::select! {
+                                        () = tokio::time::sleep(delay) => {}
+                                        () = unloading.cancelled() => return,
+                                    }
+                                }
+                                None => {
+                                    supervisor_status.set(RuntimeState::Down(format!(
+                                        "circuit breaker open after {ISOLATED_MAX_CRASHES} crashes in {}s: {why}",
+                                        ISOLATED_CRASH_WINDOW.as_secs()
+                                    )));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            *watching.lock().unwrap() = Some(task);
+            Ok(Effect::Done)
+        })
+    }
+}
 
 impl ForeignRuntime {
     fn new(row: &'static str, command: &'static str, launcher: Launcher, anchor: PathBuf) -> Self {

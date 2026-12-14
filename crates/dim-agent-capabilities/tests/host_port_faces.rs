@@ -148,6 +148,86 @@ async fn a_runtime_whose_path_cannot_cross_is_left_out_and_the_others_still_list
     );
 }
 
+#[tokio::test]
+async fn toolchain_runtime_registration_withdraws_when_caller_ctx_disposes() {
+    use dim_agent_capabilities::toolchain::{RegisterToolchainRequest, WithdrawToolchainRequest};
+    use rutis::Plugin;
+
+    struct RegisterOnce {
+        host: Arc<ToolchainSourceHost>,
+    }
+    impl Plugin for RegisterOnce {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "RegisterOnce"
+        }
+        async fn apply(&self, ctx: &Ctx, (): ()) -> rutis::Result {
+            self.host
+                .register_runtime(
+                    ctx,
+                    RegisterToolchainRequest {
+                        plugin: "compat:kit-a".into(),
+                        bin: "/opt/compat/kit-a/bin".into(),
+                        root: "/opt/compat/kit-a".into(),
+                    },
+                )
+                .unwrap();
+            self.host
+                .register_runtime(
+                    ctx,
+                    RegisterToolchainRequest {
+                        plugin: "compat:kit-b".into(),
+                        bin: "/opt/compat/kit-b/bin".into(),
+                        root: "/opt/compat/kit-b".into(),
+                    },
+                )
+                .unwrap();
+            Ok(())
+        }
+    }
+
+    let root = Ctx::root_with(tokio::runtime::Handle::current());
+    let base = vec![InstalledToolchain {
+        bin: "/home/runtimes/node/bin".into(),
+        root: "/home/runtimes/node".into(),
+    }];
+    dim_agent_capabilities::toolchain::provide(&root, &ToolchainSourceHost::fixed(base)).unwrap();
+    let host = root.get::<ToolchainSourceHost>().unwrap();
+
+    let view = root.plugin(RegisterOnce { host: host.clone() });
+    (&view).await.unwrap();
+    let listed = host.list(dim_agent_capabilities::Empty {}).unwrap();
+    assert_eq!(listed.toolchains.len(), 3, "{:?}", listed.toolchains);
+
+    host.withdraw_runtime(
+        &root,
+        WithdrawToolchainRequest {
+            plugin: "compat:kit-a".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        host.list(dim_agent_capabilities::Empty {})
+            .unwrap()
+            .toolchains
+            .len(),
+        3,
+        "another caller ctx cannot withdraw entries owned by a different ctx"
+    );
+
+    view.dispose().await.unwrap();
+    let after = host.list(dim_agent_capabilities::Empty {}).unwrap();
+    assert_eq!(
+        after.toolchains,
+        [ToolchainView {
+            bin: "/home/runtimes/node/bin".into(),
+            root: "/home/runtimes/node".into(),
+        }],
+        "disposing caller ctx withdraws all its runtime toolchains"
+    );
+    root.shutdown().await.unwrap();
+}
+
 struct SelectableOwner;
 
 impl ProviderOperations for SelectableOwner {

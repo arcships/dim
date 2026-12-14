@@ -1595,7 +1595,9 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
     });
     let mut resolver = rutis_loader::Chain::new().with(builtins);
     if let Some((_, snapshots, _)) = &sessions {
-        resolver = resolver.with_shared(snapshots.clone());
+        resolver = resolver
+            .with(session_typescript::IsolatedNodeResolver)
+            .with_shared(snapshots.clone());
     }
     let plugin = rutis_loader::LoaderPlugin::new(
         resolver,

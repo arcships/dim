@@ -597,6 +597,31 @@ impl From<McpError> for McpFaceError {
     }
 }
 
+fn validate_plugin_registration(
+    plugin: &str,
+    dir: &str,
+    document: serde_json::Value,
+) -> crate::settings::Result<McpPluginDocument> {
+    let dir = std::path::PathBuf::from(dir);
+    McpSettings::from_value(document).and_then(|mut document| {
+        if let Some(error) = document.invalid_entries().values().next() {
+            return Err(SettingsError::Document(error.to_string()));
+        }
+        document.extra.clear();
+        let registration = McpPluginDocument {
+            dir,
+            servers: document,
+        };
+        McpPluginServers {
+            plugins: BTreeMap::from([(plugin.to_owned(), registration.clone())]),
+            extra: BTreeMap::new(),
+        }
+        .validate()
+        .and_then(|()| registration.confine())
+        .map(|()| registration)
+    })
+}
+
 #[rutis::service]
 impl McpService {
     pub async fn register(
@@ -610,24 +635,7 @@ impl McpService {
             dir,
             document,
         } = request;
-        let dir = std::path::PathBuf::from(dir);
-        let valid = McpSettings::from_value(document).and_then(|mut document| {
-            if let Some(error) = document.invalid_entries().values().next() {
-                return Err(SettingsError::Document(error.to_string()));
-            }
-            document.extra.clear();
-            let registration = McpPluginDocument {
-                dir,
-                servers: document,
-            };
-            McpPluginServers {
-                plugins: BTreeMap::from([(plugin.clone(), registration.clone())]),
-                extra: BTreeMap::new(),
-            }
-            .validate()
-            .and_then(|()| registration.confine())
-            .map(|()| registration)
-        });
+        let valid = validate_plugin_registration(&plugin, &dir, document);
         let result = match valid {
             Ok(registration) => {
                 self.set_plugin(plugin.clone(), Some(registration), &cancel)
@@ -661,6 +669,52 @@ impl McpService {
         let _cancelled = cancel.clone().drop_guard();
         self.refused.lock().unwrap().remove(&request.plugin);
         Ok(self.set_plugin(request.plugin, None, &cancel).await?)
+    }
+
+    pub async fn register_runtime(
+        &self,
+        caller: &Ctx,
+        request: RegisterMcpPlugin,
+    ) -> std::result::Result<(), McpFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        let RegisterMcpPlugin {
+            plugin,
+            dir,
+            document,
+        } = request;
+        let registration =
+            validate_plugin_registration(&plugin, &dir, document).map_err(McpError::from)?;
+        let changed = self
+            .publication
+            .register_runtime(caller, plugin, registration)?;
+        if changed {
+            let publication = self.publication.clone();
+            let _ = self
+                .run(&cancel, move |_, cancel| async move {
+                    publication.settle(&cancel).await
+                })
+                .await;
+        }
+        Ok(())
+    }
+
+    pub async fn withdraw_runtime(
+        &self,
+        caller: &Ctx,
+        request: McpPluginRequest,
+    ) -> std::result::Result<(), McpFaceError> {
+        let cancel = CancellationToken::new();
+        let _cancelled = cancel.clone().drop_guard();
+        if self.publication.withdraw_runtime(caller, &request.plugin) {
+            let publication = self.publication.clone();
+            let _ = self
+                .run(&cancel, move |_, cancel| async move {
+                    publication.settle(&cancel).await
+                })
+                .await;
+        }
+        Ok(())
     }
 
     pub async fn plugins(&self) -> std::result::Result<Vec<String>, McpFaceError> {
@@ -804,6 +858,7 @@ impl McpService {
     ) -> Result<McpCatalog> {
         self.publication.refresh();
         let credentials = self.credentials.clone();
+        let publication = self.publication.clone();
         self.run(cancel, move |settings, cancel| async move {
             let protected = credentials.variables().variables;
             let mut catalog = McpCatalog {
@@ -838,12 +893,13 @@ impl McpService {
             };
             for source in sources_in_precedence(project) {
                 let Some(scope) = source.scope() else {
-                    let plugins = crate::settings::read_typed::<McpPluginServers>(
+                    let mut plugins = crate::settings::read_typed::<McpPluginServers>(
                         &settings,
                         SettingsScope::User,
                         &cancel,
                     )
                     .await?;
+                    publication.merge_runtime_plugins(&mut plugins.document);
                     let (entries, broken) = plugins.document.into_entries();
                     for (id, error) in broken {
                         invalid.insert((source, id), error);
@@ -926,17 +982,18 @@ impl McpService {
         cancel: &CancellationToken,
     ) -> Result<McpResolvedEntry> {
         let credentials = self.credentials.clone();
+        let publication = self.publication.clone();
         self.run(cancel, move |settings, cancel| async move {
             let protected = credentials.variables().variables;
             let Some(scope) = source.scope() else {
-                let (mut entries, mut invalid) = crate::settings::read_typed::<McpPluginServers>(
+                let mut plugins = crate::settings::read_typed::<McpPluginServers>(
                     &settings,
                     SettingsScope::User,
                     &cancel,
                 )
-                .await?
-                .document
-                .into_entries();
+                .await?;
+                publication.merge_runtime_plugins(&mut plugins.document);
+                let (mut entries, mut invalid) = plugins.document.into_entries();
                 let Some(configuration) = entries.remove(&id) else {
                     return match invalid.remove(&id) {
                         Some(error) => Err(McpError::InvalidEntry(error)),
@@ -988,17 +1045,17 @@ impl McpService {
             return Err(McpError::InvalidId);
         }
         let protected = self.protected();
+        let publication = self.publication.clone();
         self.run(cancel, move |settings, cancel| async move {
             let Some(scope) = source.scope() else {
-                let configuration = match crate::settings::read_typed::<McpPluginServers>(
+                let mut plugins = crate::settings::read_typed::<McpPluginServers>(
                     &settings,
                     SettingsScope::User,
                     &cancel,
                 )
-                .await?
-                .document
-                .declared(&id)
-                {
+                .await?;
+                publication.merge_runtime_plugins(&mut plugins.document);
+                let configuration = match plugins.document.declared(&id) {
                     Ok(Some(configuration)) => configuration,
                     Ok(None) => return Err(McpError::UnknownServer),
                     Err(error) => return Err(McpError::InvalidEntry(error)),

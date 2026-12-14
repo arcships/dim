@@ -18,7 +18,7 @@ use rutis_loader::Loader;
 use serde::Serialize;
 use serde_json::json;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -144,13 +144,95 @@ enum Command {
         reply: oneshot::Sender<Result<()>>,
     },
 }
+#[derive(Default)]
+struct RuntimePlugins {
+    entries: BTreeMap<(String, String), super::config::McpPluginDocument>,
+    version: u64,
+    disposers: HashSet<rutis::host::InstanceId>,
+}
+
 pub struct Publication {
     definitions: std::sync::Mutex<HashMap<(rutis::host::InstanceId, String), Arc<McpServerPlugin>>>,
+    runtime_plugins: Arc<std::sync::Mutex<RuntimePlugins>>,
     commands: mpsc::Sender<Command>,
     released: watch::Sender<()>,
     applications: StateCell<BTreeMap<McpSource, McpApplication>>,
 }
 impl Publication {
+    pub(super) fn register_runtime(
+        &self,
+        caller: &Ctx,
+        plugin: String,
+        registration: super::config::McpPluginDocument,
+    ) -> Result<bool> {
+        let owner = caller.instance();
+        let owner_key = owner.to_string();
+        let needs_disposer = self.runtime_plugins.lock().unwrap().disposers.insert(owner);
+        if needs_disposer {
+            let runtime_plugins = self.runtime_plugins.clone();
+            let released = self.released.clone();
+            let disposer_key = owner_key.clone();
+            if caller
+                .effect(move || async move {
+                    let mut state = runtime_plugins.lock().unwrap();
+                    let before = state.entries.len();
+                    state.entries.retain(|(_, entry), _| entry != &disposer_key);
+                    let removed = state.entries.len() != before;
+                    if removed {
+                        state.version += 1;
+                    }
+                    state.disposers.remove(&owner);
+                    drop(state);
+                    if removed {
+                        released.send_replace(());
+                    }
+                    Ok(())
+                })
+                .is_err()
+            {
+                self.runtime_plugins
+                    .lock()
+                    .unwrap()
+                    .disposers
+                    .remove(&owner);
+                return Err(McpError::Closed);
+            }
+        }
+        let mut state = self.runtime_plugins.lock().unwrap();
+        let key = (plugin, owner_key);
+        if state.entries.get(&key) == Some(&registration) {
+            return Ok(false);
+        }
+        state.entries.insert(key, registration);
+        state.version += 1;
+        Ok(true)
+    }
+
+    pub(super) fn withdraw_runtime(&self, caller: &Ctx, plugin: &str) -> bool {
+        let mut state = self.runtime_plugins.lock().unwrap();
+        if state
+            .entries
+            .remove(&(plugin.to_owned(), caller.instance().to_string()))
+            .is_some()
+        {
+            state.version += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn merge_runtime_plugins(&self, document: &mut McpPluginServers) -> u64 {
+        let state = self.runtime_plugins.lock().unwrap();
+        for ((plugin, _), registration) in &state.entries {
+            document
+                .plugins
+                .entry(plugin.clone())
+                .or_insert_with(|| registration.clone());
+        }
+        state.version
+    }
+
     pub(super) fn application(&self, source: McpSource) -> McpApplication {
         self.applications.get().remove(&source).unwrap_or_default()
     }
@@ -352,6 +434,7 @@ impl DynPlugin for McpPublication {
             let (released, releases) = watch::channel(());
             let port = Arc::new(Publication {
                 definitions: Default::default(),
+                runtime_plugins: Arc::default(),
                 commands,
                 released,
                 applications: StateCell::new(BTreeMap::new()),
@@ -480,7 +563,15 @@ impl Projection {
                     cancel,
                 )
                 .await
-                .map(|snapshot| (snapshot.revision, snapshot.document.entries())),
+                .map(|mut snapshot| {
+                    let runtime_version = self.port.merge_runtime_plugins(&mut snapshot.document);
+                    let revision = if runtime_version == 0 {
+                        snapshot.revision
+                    } else {
+                        format!("{}:rt{runtime_version}", snapshot.revision)
+                    };
+                    (revision, snapshot.document.entries())
+                }),
             };
             let (revision, servers) = match read {
                 Ok(read) => read,

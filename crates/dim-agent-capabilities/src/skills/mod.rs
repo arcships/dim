@@ -6,8 +6,8 @@ mod management;
 mod session;
 
 pub use catalog::{
-    CatalogChanged, MemorySkillSettings, PluginRoot, SkillRoot, SkillsCatalog, SkillsCatalogPlugin,
-    catalog_changes,
+    CatalogChanged, MemorySkillSettings, PluginRoot, SetSkillEnabled, SkillRoot, SkillsCatalog,
+    SkillsCatalogPlugin, catalog_changes,
 };
 pub use install::selection_path;
 pub use management::{SkillsManagement, management_key};

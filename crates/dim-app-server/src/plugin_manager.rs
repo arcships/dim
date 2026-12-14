@@ -100,9 +100,16 @@ fn python_package(id: &str) -> String {
     id.replace('-', "_")
 }
 
-fn module(id: &str, dir: &Path, code: &record::Code) -> String {
+fn module(name: &str, id: &str, dir: &Path, code: &record::Code) -> String {
     if code.entry.extension().and_then(|e| e.to_str()) != Some("py") {
-        return code.entry.to_string_lossy().into_owned();
+        let entry = code.entry.to_string_lossy();
+        if code.isolated {
+            return format!(
+                "{}:{entry}",
+                crate::session_typescript::isolated_node_row(name)
+            );
+        }
+        return entry.into_owned();
     }
     let relative = code.entry.trim_prefix(dir);
     let module: Vec<_> = relative
@@ -276,6 +283,13 @@ impl State {
                     {
                         tracing::warn!(%name, %error, "Python plugin link refused");
                     }
+                    if code.isolated {
+                        let iso = crate::session_typescript::isolated_node_row(&name);
+                        rows.push(json!({
+                            "id": iso,
+                            "name": crate::session_typescript::isolated_node_module(&iso),
+                        }));
+                    }
                     let config = self.config_of(&name, &code.config);
                     rows.push(row_value(&name, id, &dir, &code, config));
                 }
@@ -440,7 +454,7 @@ fn merge(value: &mut Value, patch: &Value) {
 fn row_value(name: &str, id: &str, dir: &Path, code: &record::Code, config: Value) -> Value {
     json!({
         "id": row_id(name),
-        "name": module(id, dir, code),
+        "name": module(name, id, dir, code),
         "inject": code.inject,
         "config": config,
     })
@@ -1668,6 +1682,7 @@ impl Manager {
             Some(code) => {
                 let current = self.loader.get(&row);
                 let module = module(
+                    name,
                     own_id(name, used.as_ref().expect("in use")).expect("not a built-in"),
                     &dir,
                     code,
@@ -1680,7 +1695,12 @@ impl Manager {
                             == Some(&self.state.config_of(name, &code.config))
                 });
                 if same {
-                    if let Err(error) = self.loader.reload(&row).await {
+                    if code.isolated {
+                        let iso = crate::session_typescript::isolated_node_row(name);
+                        if let Err(error) = self.loader.reload(&iso).await {
+                            tracing::warn!(%iso, %error, "isolated plugin runtime reload refused");
+                        }
+                    } else if let Err(error) = self.loader.reload(&row).await {
                         tracing::warn!(%row, %error, "plugin reload refused");
                     }
                 } else {
@@ -1688,8 +1708,8 @@ impl Manager {
                 }
             }
         }
-        if manifest.code.is_some() {
-            outcome.status = Some(self.status(&row));
+        if let Some(code) = &manifest.code {
+            outcome.status = Some(self.code_status(name, code));
         }
         Ok(Value::Object(outcome.into_map()))
     }
@@ -2069,7 +2089,7 @@ impl Manager {
             if missing_instance_names(self.state.catalog.get().expect("set at startup"), code)
                 .is_empty()
             {
-                outcome.status = Some(self.status(&row_id(name)));
+                outcome.status = Some(self.code_status(name, code));
             } else {
                 outcome.restart_required = true;
             }
@@ -2094,6 +2114,34 @@ impl Manager {
             return json!({"status": "failed", "error": "the row is not loaded"});
         };
         status_value(&self.loader, &entry)
+    }
+
+    fn code_status(&self, name: &str, code: &record::Code) -> Value {
+        let row = row_id(name);
+        let status = self.status(&row);
+        if !code.isolated || status["status"] == "running" {
+            return status;
+        }
+        let iso = crate::session_typescript::isolated_node_row(name);
+        if let Some(runtime) = self
+            .ctx
+            .get_at(&crate::session_typescript::RuntimeStatus::key(&iso))
+            && let crate::session_typescript::RuntimeState::Down(why) = runtime.state()
+        {
+            return json!({"status": "failed", "error": why});
+        }
+        if let Some(iso_entry) = self.loader.get(&iso)
+            && !matches!(
+                iso_entry.status,
+                EntryStatus::Running(rutis::host::Snapshot {
+                    state: rutis::host::FiberState::Active,
+                    ..
+                })
+            )
+        {
+            return status_value(&self.loader, &iso_entry);
+        }
+        status
     }
 
     pub(crate) fn sources(
@@ -2216,8 +2264,8 @@ impl Manager {
                             .map(|dir| Manifest::read(&dir))
                         {
                             Some(Ok(manifest)) => {
-                                if manifest.code.is_some() {
-                                    fields.extend(object(self.status(&row_id(&name))));
+                                if let Some(code) = &manifest.code {
+                                    fields.extend(object(self.code_status(&name, code)));
                                 }
                                 let plugin = own_id(&name, used).expect("not a built-in");
                                 let refused = self.owners.refused(plugin, &manifest).await;

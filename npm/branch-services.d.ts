@@ -1523,23 +1523,36 @@ export type PluginRoot = {
   plugin: string
 }
 
+export type SkillSummary = {
+  id: string
+  name: string
+  description: string
+  userInvocable: boolean
+}
+
+export type SetSkillEnabled = {
+  id: string
+  enabled: boolean
+}
+
 export interface SkillsCatalog {
   /** @throws {SkillsFaceErrorThrown} */
   register(request: SkillRoot): Promise<import('./plugin.js').SkillIssue[]>
   /** @throws {SkillsFaceErrorThrown} */
   withdraw(request: PluginRoot): Promise<void>
   /** @throws {SkillsFaceErrorThrown} */
+  registerRuntime(request: SkillRoot): Promise<import('./plugin.js').SkillIssue[]>
+  /** @throws {SkillsFaceErrorThrown} */
+  withdrawRuntime(request: PluginRoot): Promise<void>
+  /** @throws {SkillsFaceErrorThrown} */
+  pluginSkills(request: PluginRoot): Promise<SkillSummary[]>
+  /** @throws {SkillsFaceErrorThrown} */
+  setSkillEnabled(request: SetSkillEnabled): Promise<void>
+  /** @throws {SkillsFaceErrorThrown} */
   plugins(): Promise<string[]>
   /** @throws {SkillsFaceErrorThrown} */
   issues(request: PluginRoot): Promise<import('./plugin.js').SkillIssue[]>
   instructions(): Promise<string | null>
-}
-
-export type SkillSummary = {
-  id: string
-  name: string
-  description: string
-  userInvocable: boolean
 }
 
 export interface SkillsBranch {
@@ -1862,11 +1875,25 @@ export type ToolchainSourceReply = {
   toolchains: ToolchainView[]
 }
 
-export type ToolchainSourceError = { code: "failed"; message: string }
+export type ToolchainSourceError = { code: "invalid"; message: string } | { code: "failed"; message: string }
+
+export type RegisterToolchainRequest = {
+  plugin: string
+  bin: string
+  root: string
+}
+
+export type WithdrawToolchainRequest = {
+  plugin: string
+}
 
 export interface ToolchainSourceHost {
   /** @throws {ToolchainSourceErrorThrown} */
   list(request: Empty): Promise<ToolchainSourceReply>
+  /** @throws {ToolchainSourceErrorThrown} */
+  registerRuntime(request: RegisterToolchainRequest): Promise<void>
+  /** @throws {ToolchainSourceErrorThrown} */
+  withdrawRuntime(request: WithdrawToolchainRequest): Promise<void>
 }
 
 export type WaitCallRequest = {
@@ -3031,6 +3058,10 @@ export interface HooksService {
   /** @throws {HooksFaceErrorThrown} */
   withdraw(request: HooksPluginRequest): Promise<void>
   /** @throws {HooksFaceErrorThrown} */
+  registerRuntime(request: RegisterHooksPlugin): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
+  withdrawRuntime(request: HooksPluginRequest): Promise<void>
+  /** @throws {HooksFaceErrorThrown} */
   plugins(): Promise<string[]>
   refusal(request: HooksPluginRequest): Promise<HookRefusal | null>
   /** @throws {HooksFaceErrorThrown} */
@@ -3060,6 +3091,10 @@ export interface McpService {
   register(request: RegisterMcpPlugin): Promise<void>
   /** @throws {McpFaceErrorThrown} */
   withdraw(request: McpPluginRequest): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  registerRuntime(request: RegisterMcpPlugin): Promise<void>
+  /** @throws {McpFaceErrorThrown} */
+  withdrawRuntime(request: McpPluginRequest): Promise<void>
   /** @throws {McpFaceErrorThrown} */
   plugins(): Promise<string[]>
   refusal(request: McpPluginRequest): Promise<[string, string | null] | null>
@@ -4206,7 +4241,7 @@ export type ToolErrorThrown = RustError<"ToolError", "invalid" | "duplicate" | "
 export type ToolSourcesObserveErrorThrown = RustError<"ToolSourcesObserveError", "callback", ToolSourcesObserveError>
 
 /** What a method returning `Err(ToolchainSourceError)` throws. */
-export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "failed", ToolchainSourceError>
+export type ToolchainSourceErrorThrown = RustError<"ToolchainSourceError", "invalid" | "failed", ToolchainSourceError>
 
 /** What a method returning `Err(UiExtensionsError)` throws. */
 export type UiExtensionsErrorThrown = RustError<"UiExtensionsError", "invalid_params" | "closed" | "unsupported_version" | "rejected" | "resource_gone" | "resource_unavailable", UiExtensionsError>

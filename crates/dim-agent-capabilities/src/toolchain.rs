@@ -1,7 +1,8 @@
 use rutis::Ctx;
-use rutis::host::{CtxHost, Key};
+use rutis::host::{CtxHost, InstanceId, Key};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstalledToolchain {
@@ -22,9 +23,25 @@ pub struct ToolchainSourceReply {
     pub toolchains: Vec<ToolchainView>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RegisterToolchainRequest {
+    pub plugin: String,
+    pub bin: String,
+    pub root: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WithdrawToolchainRequest {
+    pub plugin: String,
+}
+
 #[derive(Debug, serde::Serialize, thiserror::Error)]
 #[serde(tag = "code", rename_all = "snake_case")]
 pub enum ToolchainSourceError {
+    #[error("{message}")]
+    Invalid { message: String },
     #[error("{message}")]
     Failed { message: String },
 }
@@ -32,15 +49,47 @@ pub enum ToolchainSourceError {
 pub type InstalledToolchains = Arc<dyn Fn() -> Vec<InstalledToolchain> + Send + Sync>;
 
 #[derive(Clone)]
-pub struct ToolchainSourceHost(InstalledToolchains);
+pub struct ToolchainSourceHost {
+    base: InstalledToolchains,
+    runtime: Arc<Mutex<BTreeMap<(String, String), InstalledToolchain>>>,
+    disposers: Arc<Mutex<HashSet<InstanceId>>>,
+}
 
 impl ToolchainSourceHost {
     pub fn new(toolchains: InstalledToolchains) -> Self {
-        Self(toolchains)
+        Self {
+            base: toolchains,
+            runtime: Arc::default(),
+            disposers: Arc::default(),
+        }
     }
 
     pub fn fixed(toolchains: Vec<InstalledToolchain>) -> Self {
         Self::new(Arc::new(move || toolchains.clone()))
+    }
+
+    fn ensure_disposer(&self, caller: &Ctx) -> std::result::Result<(), ToolchainSourceError> {
+        let owner = caller.instance();
+        if !self.disposers.lock().unwrap().insert(owner) {
+            return Ok(());
+        }
+        let owner_key = owner.to_string();
+        let runtime = self.runtime.clone();
+        let disposers = self.disposers.clone();
+        if let Err(error) = caller.effect(move || async move {
+            runtime
+                .lock()
+                .unwrap()
+                .retain(|(_, entry), _| entry != &owner_key);
+            disposers.lock().unwrap().remove(&owner);
+            Ok(())
+        }) {
+            self.disposers.lock().unwrap().remove(&owner);
+            return Err(ToolchainSourceError::Failed {
+                message: error.to_string(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -50,8 +99,46 @@ impl ToolchainSourceHost {
         &self,
         _request: crate::port_faces::Empty,
     ) -> std::result::Result<ToolchainSourceReply, ToolchainSourceError> {
-        let toolchains = (self.0)().iter().filter_map(view).collect();
+        let mut toolchains: Vec<ToolchainView> = (self.base)().iter().filter_map(view).collect();
+        toolchains.extend(self.runtime.lock().unwrap().values().filter_map(view));
         Ok(ToolchainSourceReply { toolchains })
+    }
+
+    pub fn register_runtime(
+        &self,
+        caller: &Ctx,
+        request: RegisterToolchainRequest,
+    ) -> std::result::Result<(), ToolchainSourceError> {
+        if request.plugin.trim().is_empty() {
+            return Err(ToolchainSourceError::Invalid {
+                message: "empty plugin toolchain name".into(),
+            });
+        }
+        let bin = PathBuf::from(&request.bin);
+        let root = PathBuf::from(&request.root);
+        if !bin.is_absolute() || !root.is_absolute() {
+            return Err(ToolchainSourceError::Invalid {
+                message: "toolchain bin and root paths must be absolute".into(),
+            });
+        }
+        self.ensure_disposer(caller)?;
+        self.runtime.lock().unwrap().insert(
+            (request.plugin, caller.instance().to_string()),
+            InstalledToolchain { bin, root },
+        );
+        Ok(())
+    }
+
+    pub fn withdraw_runtime(
+        &self,
+        caller: &Ctx,
+        request: WithdrawToolchainRequest,
+    ) -> std::result::Result<(), ToolchainSourceError> {
+        self.runtime
+            .lock()
+            .unwrap()
+            .remove(&(request.plugin, caller.instance().to_string()));
+        Ok(())
     }
 }
 

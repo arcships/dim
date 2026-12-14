@@ -14,10 +14,10 @@ use crate::{
     },
 };
 use dim_agent_runtime::{Names, PartRegistry};
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use rutis::{Ctx, Error, Event};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -44,6 +44,7 @@ pub fn catalog_changes() -> &'static str {
 struct CatalogState {
     user: Option<Arc<RootSnapshot>>,
     plugins: BTreeMap<String, (PathBuf, Arc<RootSnapshot>)>,
+    runtime_plugins: BTreeMap<(String, String), (PathBuf, Arc<RootSnapshot>)>,
     projects: HashMap<PathBuf, Arc<RootSnapshot>>,
     settings: Result<SkillSettingsSnapshot, SkillsError>,
     version: CatalogVersion,
@@ -62,6 +63,13 @@ pub struct PluginRoot {
     pub plugin: String,
 }
 
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetSkillEnabled {
+    pub id: String,
+    pub enabled: bool,
+}
+
 #[derive(Clone, Copy)]
 enum ProjectRoot {
     Cached,
@@ -72,7 +80,8 @@ pub struct SkillsCatalog {
     user_root: PathBuf,
     settings: Arc<dyn SkillSettings>,
     instructions: Option<Key<crate::prompt_settings::PromptSettings>>,
-    state: tokio::sync::Mutex<CatalogState>,
+    state: Arc<tokio::sync::Mutex<CatalogState>>,
+    runtime_disposers: Arc<Mutex<HashSet<InstanceId>>>,
     reloading: tokio::sync::Mutex<()>,
     operating: tokio::sync::Mutex<()>,
     events: Ctx,
@@ -195,6 +204,14 @@ impl SkillsCatalog {
                 (SkillSource::Plugin(plugin.clone()), snapshot.clone())
             }))
             .chain(
+                state
+                    .runtime_plugins
+                    .iter()
+                    .map(|((plugin, _), (_, snapshot))| {
+                        (SkillSource::Plugin(plugin.clone()), snapshot.clone())
+                    }),
+            )
+            .chain(
                 project_root
                     .and_then(|root| state.projects.get(&root).cloned())
                     .map(|snapshot| (SkillSource::Project, snapshot)),
@@ -229,14 +246,37 @@ impl SkillsCatalog {
     }
 
     fn advance(&self, state: &mut CatalogState) -> CatalogVersion {
-        state.version += 1;
-        let changed = CatalogChanged {
-            version: state.version,
-        };
-        if let Err(error) = self.events.emit(changed) {
-            tracing::warn!(%error, "Skill catalog change was not announced");
+        advance_state(&self.events, state)
+    }
+
+    fn ensure_runtime_disposer(&self, caller: &Ctx) -> Result<(), SkillsFaceError> {
+        let owner = caller.instance();
+        if !self.runtime_disposers.lock().unwrap().insert(owner) {
+            return Ok(());
         }
-        state.version
+        let owner_key = owner.to_string();
+        let state = self.state.clone();
+        let events = self.events.clone();
+        let disposers = self.runtime_disposers.clone();
+        if caller
+            .effect(move || async move {
+                let mut locked = state.lock().await;
+                let before = locked.runtime_plugins.len();
+                locked
+                    .runtime_plugins
+                    .retain(|(_, entry), _| entry != &owner_key);
+                if locked.runtime_plugins.len() != before {
+                    advance_state(&events, &mut locked);
+                }
+                disposers.lock().unwrap().remove(&owner);
+                Ok(())
+            })
+            .is_err()
+        {
+            self.runtime_disposers.lock().unwrap().remove(&owner);
+            return Err(SkillsFaceError::Closed);
+        }
+        Ok(())
     }
 
     async fn reload_settings(&self) -> Result<(), SkillsError> {
@@ -732,6 +772,84 @@ impl SkillsCatalog {
         Ok(self.reload_settings().await?)
     }
 
+    pub async fn register_runtime(
+        &self,
+        caller: &Ctx,
+        request: SkillRoot,
+    ) -> Result<Vec<SkillIssue>, SkillsFaceError> {
+        let SkillRoot { plugin, root } = request;
+        if plugin.trim().is_empty() {
+            return Err(SkillsFaceError::SkillsUnavailable {
+                message: "empty plugin skill root name".into(),
+            });
+        }
+        let root = PathBuf::from(root);
+        if !root.is_absolute() {
+            return Err(SkillsFaceError::SkillsUnavailable {
+                message: "plugin skill root must be absolute".into(),
+            });
+        }
+        self.check_open()?;
+        self.ensure_runtime_disposer(caller)?;
+        let snapshot = Self::first_scan(root.clone(), RootKind::Plugin(plugin.clone())).await;
+        let issues = snapshot.issues.clone();
+        let mut state = self.state.lock().await;
+        state
+            .runtime_plugins
+            .insert((plugin, caller.instance().to_string()), (root, snapshot));
+        self.advance(&mut state);
+        Ok(issues)
+    }
+
+    pub async fn withdraw_runtime(
+        &self,
+        caller: &Ctx,
+        request: PluginRoot,
+    ) -> Result<(), SkillsFaceError> {
+        self.check_open()?;
+        let mut state = self.state.lock().await;
+        if state
+            .runtime_plugins
+            .remove(&(request.plugin, caller.instance().to_string()))
+            .is_some()
+        {
+            self.advance(&mut state);
+        }
+        Ok(())
+    }
+
+    pub async fn plugin_skills(
+        &self,
+        request: PluginRoot,
+    ) -> Result<Vec<super::SkillSummary>, SkillsFaceError> {
+        let view = self.query(None).await?;
+        let target = SkillSource::Plugin(request.plugin);
+        Ok(view
+            .entries
+            .into_iter()
+            .filter(|entry| entry.source == target)
+            .map(|entry| super::SkillSummary {
+                id: entry.definition.id.clone(),
+                name: entry.definition.name.clone(),
+                description: entry.definition.description.clone(),
+                user_invocable: entry.definition.user_invocable,
+            })
+            .collect())
+    }
+
+    pub async fn set_skill_enabled(&self, request: SetSkillEnabled) -> Result<(), SkillsFaceError> {
+        for attempt in 0..3 {
+            match self.set_enabled(&request.id, request.enabled, None).await {
+                Ok(_) => return Ok(()),
+                Err(SkillsError::SettingsConflict) if attempt < 2 => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(SkillsFaceError::SkillsConflict {
+            message: "Skill settings conflict".into(),
+        })
+    }
+
     pub async fn plugins(&self) -> Result<Vec<String>, SkillsFaceError> {
         self.query(None).await?;
         Ok(self.state.lock().await.plugins.keys().cloned().collect())
@@ -739,13 +857,15 @@ impl SkillsCatalog {
 
     pub async fn issues(&self, request: PluginRoot) -> Result<Vec<SkillIssue>, SkillsFaceError> {
         self.query(None).await?;
-        Ok(self
-            .state
-            .lock()
-            .await
-            .plugins
-            .get(&request.plugin)
-            .map(|(_, snapshot)| snapshot.issues.clone())
+        let state = self.state.lock().await;
+        if let Some((_, snapshot)) = state.plugins.get(&request.plugin) {
+            return Ok(snapshot.issues.clone());
+        }
+        Ok(state
+            .runtime_plugins
+            .iter()
+            .find(|((plugin, _), _)| plugin == &request.plugin)
+            .map(|(_, (_, snapshot))| snapshot.issues.clone())
             .unwrap_or_default())
     }
 
@@ -761,6 +881,17 @@ impl SkillsCatalog {
             }
         }
     }
+}
+
+fn advance_state(events: &Ctx, state: &mut CatalogState) -> CatalogVersion {
+    state.version += 1;
+    let changed = CatalogChanged {
+        version: state.version,
+    };
+    if let Err(error) = events.emit(changed) {
+        tracing::warn!(%error, "Skill catalog change was not announced");
+    }
+    state.version
 }
 
 fn unmanaged(id: &str, user_root: &Path, view: &CatalogView) -> SkillsError {
@@ -893,13 +1024,15 @@ impl SkillsCatalogPlugin {
             user_root: PathBuf::from(home).join(SKILLS_DIR),
             settings: settings.clone(),
             instructions,
-            state: tokio::sync::Mutex::new(CatalogState {
+            state: Arc::new(tokio::sync::Mutex::new(CatalogState {
                 user: None,
                 plugins: BTreeMap::new(),
+                runtime_plugins: BTreeMap::new(),
                 projects: HashMap::new(),
                 settings: initial,
                 version: 0,
-            }),
+            })),
+            runtime_disposers: Arc::default(),
             reloading: tokio::sync::Mutex::default(),
             operating: tokio::sync::Mutex::default(),
             events: ctx.clone(),

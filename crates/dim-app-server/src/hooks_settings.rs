@@ -13,10 +13,10 @@ use dim_agent_capabilities::{
 };
 use dim_agent_runtime::{AgentBuilder, Feature, Names};
 use rutis::Ctx;
-use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
+use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -111,6 +111,80 @@ struct SettingsHookSources {
     settings: Arc<Settings>,
     files: Arc<FileStorage>,
     home: Option<PathBuf>,
+    runtime_plugins: Arc<Mutex<BTreeMap<(String, String), HooksPluginDocument>>>,
+    runtime_disposers: Arc<Mutex<HashSet<InstanceId>>>,
+}
+
+impl SettingsHookSources {
+    fn register_runtime(
+        &self,
+        caller: &Ctx,
+        plugin: String,
+        registration: HooksPluginDocument,
+    ) -> std::result::Result<(), HooksFaceError> {
+        let owner = caller.instance();
+        let owner_key = owner.to_string();
+        let needs_disposer = self.runtime_disposers.lock().unwrap().insert(owner);
+        if needs_disposer {
+            let runtime_plugins = self.runtime_plugins.clone();
+            let runtime_disposers = self.runtime_disposers.clone();
+            let disposer_key = owner_key.clone();
+            if caller
+                .effect(move || async move {
+                    runtime_plugins
+                        .lock()
+                        .unwrap()
+                        .retain(|(_, entry), _| entry != &disposer_key);
+                    runtime_disposers.lock().unwrap().remove(&owner);
+                    Ok(())
+                })
+                .is_err()
+            {
+                self.runtime_disposers.lock().unwrap().remove(&owner);
+                return Err(HooksFaceError::Closed {
+                    message: "caller context is closed".into(),
+                });
+            }
+        }
+        self.runtime_plugins
+            .lock()
+            .unwrap()
+            .insert((plugin, owner_key), registration);
+        Ok(())
+    }
+
+    fn withdraw_runtime(&self, caller: &Ctx, plugin: &str) {
+        self.runtime_plugins
+            .lock()
+            .unwrap()
+            .remove(&(plugin.to_owned(), caller.instance().to_string()));
+    }
+
+    fn merge_runtime_sources(&self, sources: &mut Vec<HookSourceSnapshot>) {
+        let existing: BTreeSet<String> = sources
+            .iter()
+            .filter_map(|source| match &source.id {
+                HookSourceId::Plugin(plugin) => Some(plugin.clone()),
+                _ => None,
+            })
+            .collect();
+        let runtime = self.runtime_plugins.lock().unwrap();
+        for ((plugin, _), registration) in runtime.iter() {
+            if existing.contains(plugin) {
+                continue;
+            }
+            sources.push(HookSourceSnapshot {
+                id: HookSourceId::Plugin(plugin.clone()),
+                path: Some(registration.dir.clone()),
+                enabled: true,
+                state: HookSourceState::Ok,
+                document: Some(HooksDocument {
+                    hooks: registration.hooks.clone(),
+                    disable_all_hooks: false,
+                }),
+            });
+        }
+    }
 }
 
 fn user_source(revision: &str, document: HooksDocument) -> HookSourceSnapshot {
@@ -168,6 +242,7 @@ impl ReadHookSources for SettingsHookSources {
                 sources.push(self.project(root, &projects.document, &cancel).await?);
             }
             sources.extend(plugin_sources(plugins.document));
+            self.merge_runtime_sources(&mut sources);
             Ok(HookSourcesSnapshot { sources })
         })
     }
@@ -191,6 +266,7 @@ impl SettingsHookSources {
             self.project(root, &projects.document, cancel).await?,
         ];
         sources.extend(plugin_sources(plugins.document.clone()));
+        self.merge_runtime_sources(&mut sources);
         Ok(HookSourcesSnapshot { sources })
     }
 
@@ -509,6 +585,28 @@ pub struct HookSourcesRequest {
     pub cwd: String,
 }
 
+fn validate_hooks_plugin(
+    plugin: &str,
+    dir: &str,
+    document: serde_json::Value,
+) -> crate::settings::Result<HooksPluginDocument> {
+    let dir = PathBuf::from(dir);
+    serde_json::from_value::<HooksDocument>(document)
+        .map_err(|_| SettingsError::Invalid("invalid hook document"))
+        .and_then(|document| {
+            let registration = HooksPluginDocument {
+                dir,
+                hooks: document.hooks,
+            };
+            HooksPlugins {
+                plugins: BTreeMap::from([(plugin.to_owned(), registration.clone())]),
+                extra: BTreeMap::new(),
+            }
+            .validate()
+            .map(|()| registration)
+        })
+}
+
 #[rutis::service]
 impl HooksService {
     pub async fn register(
@@ -522,21 +620,7 @@ impl HooksService {
             dir,
             document,
         } = request;
-        let dir = PathBuf::from(dir);
-        let registration = serde_json::from_value::<HooksDocument>(document)
-            .map_err(|_| SettingsError::Invalid("invalid hook document"))
-            .and_then(|document| {
-                let registration = HooksPluginDocument {
-                    dir,
-                    hooks: document.hooks,
-                };
-                HooksPlugins {
-                    plugins: BTreeMap::from([(plugin.clone(), registration.clone())]),
-                    extra: BTreeMap::new(),
-                }
-                .validate()
-                .map(|()| registration)
-            });
+        let registration = validate_hooks_plugin(&plugin, &dir, document);
         let result = match registration {
             Ok(registration) => {
                 self.set_plugin(plugin.clone(), Some(registration), &cancel)
@@ -569,6 +653,29 @@ impl HooksService {
         let _cancelled = cancel.clone().drop_guard();
         self.refused.lock().unwrap().remove(&request.plugin);
         Ok(self.set_plugin(request.plugin, None, &cancel).await?)
+    }
+
+    pub fn register_runtime(
+        &self,
+        caller: &Ctx,
+        request: RegisterHooksPlugin,
+    ) -> std::result::Result<(), HooksFaceError> {
+        let RegisterHooksPlugin {
+            plugin,
+            dir,
+            document,
+        } = request;
+        let registration = validate_hooks_plugin(&plugin, &dir, document)?;
+        self.reader.register_runtime(caller, plugin, registration)
+    }
+
+    pub fn withdraw_runtime(
+        &self,
+        caller: &Ctx,
+        request: HooksPluginRequest,
+    ) -> std::result::Result<(), HooksFaceError> {
+        self.reader.withdraw_runtime(caller, &request.plugin);
+        Ok(())
     }
 
     pub async fn plugins(&self) -> std::result::Result<Vec<String>, HooksFaceError> {
@@ -684,6 +791,8 @@ impl DynPlugin for HooksSettingsPlugin {
                 settings: settings.clone(),
                 files: files.clone(),
                 home: self.product_home.clone(),
+                runtime_plugins: Arc::default(),
+                runtime_disposers: Arc::default(),
             });
             ctx.provide_as::<HooksService>(Arc::new(HooksService {
                 settings: settings.clone(),
@@ -768,6 +877,7 @@ impl DynPlugin for HooksSettingsPlugin {
                                             user.document.clone(),
                                         )];
                                         sources.extend(plugin_sources(plugins.document));
+                                        reader.merge_runtime_sources(&mut sources);
                                         HookSourcesSnapshot { sources }
                                     }
                                 };
@@ -911,6 +1021,8 @@ mod tests {
             settings: settings.clone(),
             files,
             home: Some(home.clone()),
+            runtime_plugins: Arc::default(),
+            runtime_disposers: Arc::default(),
         };
         let snapshot = sources.sources(&project, cancel.clone()).await.unwrap();
         assert_eq!(
