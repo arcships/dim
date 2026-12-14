@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 use std::{num::NonZeroU64, path::PathBuf, sync::Arc};
 use uuid::Uuid;
 
+const EXPECTED_POSTGRES_FORMAT: i32 = 6;
+
 fn event(sequence: u64, end: u64, id: String, delta: &str) -> StoredEvent {
     StoredEvent {
         event: Arc::new(AgentEvent {
@@ -91,8 +93,13 @@ async fn timeline_round_trip_fixed_tail_query_and_reopen_match_sqlite() {
         session_id: Uuid::new_v4().to_string(),
         branch_id: "main".into(),
     };
+    let mut anchor = event(1, 2, Uuid::now_v7().to_string(), "alpha");
+    Arc::make_mut(&mut anchor.event).kind = EventKind::InputMessage(InputMessageData {
+        submission_id: Some("original-input".into()),
+        ..InputMessageData::text("alpha", Some(InputMode::Queue))
+    });
     let rows = [
-        event(1, 2, Uuid::now_v7().to_string(), "alpha"),
+        anchor,
         event(2, 2, "event-2".into(), "beta"),
         event(3, 3, "historical-Δ".into(), "needle"),
         event(4, 4, Uuid::new_v4().to_string(), "alpha"),
@@ -445,7 +452,7 @@ async fn previous_formats_convert_payloads_and_traces_atomically() {
             .query_one("SELECT version FROM dim_store_format", &[])
             .await
             .unwrap();
-        assert_eq!(state.get::<_, i32>(0), 5);
+        assert_eq!(state.get::<_, i32>(0), EXPECTED_POSTGRES_FORMAT);
         pg.shutdown().await.unwrap();
         client
             .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -586,7 +593,7 @@ async fn cli_checks_import_target_and_local_binding_before_upgrading_postgres() 
             .await
             .unwrap()
             .get::<_, i32>(0),
-        5
+        EXPECTED_POSTGRES_FORMAT
     );
     assert_eq!(std::fs::read(&marker).unwrap(), bound);
     client
@@ -1935,7 +1942,7 @@ async fn correlated_and_partitioned_text_queries_match_stores_and_bound_reads() 
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
-async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_references() {
+async fn postgres_upgrades_format_4_as_pure_marker_and_persists_input_references() {
     let url_file = PathBuf::from(
         std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
     );
@@ -1943,7 +1950,7 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
         .expect("read DIM_TEST_POSTGRES_URL_FILE")
         .trim()
         .to_owned();
-    let schema = format!("dim_v4_v5_{}", Uuid::new_v4().simple());
+    let schema = format!("dim_v4_marker_{}", Uuid::new_v4().simple());
     let (observer, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -1966,7 +1973,7 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
         .await
         .unwrap()
         .get(0);
-    assert_eq!(version, 5);
+    assert_eq!(version, EXPECTED_POSTGRES_FORMAT);
     drop(first);
 
     observer
@@ -1986,7 +1993,7 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
         .await
         .unwrap()
         .get(0);
-    assert_eq!(after, 5);
+    assert_eq!(after, EXPECTED_POSTGRES_FORMAT);
 
     let pg = PostgresTimelineStore::new(upgraded.clone());
     pg.create_session("s1", &SessionConfig::default())
@@ -2035,7 +2042,10 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
                 }],
             },
             &query(None),
-            None,
+            Some(&QueryPage {
+                limit: NonZeroU64::MIN,
+                after: None,
+            }),
         )
         .await
         .unwrap();
@@ -2419,18 +2429,22 @@ async fn postgres_upgrades_format_4_to_5_as_pure_marker_and_persists_input_refer
 
     pg.shutdown().await.unwrap();
 
+    let future = EXPECTED_POSTGRES_FORMAT + 1;
     observer
         .execute(
-            &format!("UPDATE {schema}.dim_store_format SET version = 6 WHERE singleton"),
-            &[],
+            &format!("UPDATE {schema}.dim_store_format SET version = $1 WHERE singleton"),
+            &[&future],
         )
         .await
         .unwrap();
     let refused = PostgresStorage::open(&scoped)
         .await
         .err()
-        .expect("v6 must be rejected");
-    assert!(refused.to_string().contains("v6"), "{refused}");
+        .expect("a future format must be rejected");
+    assert!(
+        refused.to_string().contains(&format!("v{future}")),
+        "{refused}"
+    );
 
     observer
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
