@@ -4779,6 +4779,10 @@ async fn node_isolated_plugin_crash_recovery_and_compat_plugins_flow() {
                     "http_headers": {"X-Kit": "shared"},
                     "oauth_resource": "https://example.com/resource"
                 },
+                "shared_stdio": {
+                    "command": "node",
+                    "args": ["${CLAUDE_PLUGIN_ROOT}/bin/shared-tool"]
+                },
                 "bad_conflict": {
                     "url": "https://example.com/conflict",
                     "headers": {"A": "1"},
@@ -4962,13 +4966,25 @@ export default Object.freeze({{
             .any(|s| s["name"] == "shared-skill"),
         "{skills_cat}"
     );
+    assert_eq!(
+        shared_entry["errors"].as_array().unwrap().len(),
+        0,
+        "{shared_entry}"
+    );
     let mcp_cat = call(&mut client, "mcp.catalog", json!({})).await;
+    let mcp_servers = mcp_cat["result"]["servers"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{mcp_cat}"));
     assert!(
-        mcp_cat["result"]["servers"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{mcp_cat}"))
+        mcp_servers
             .iter()
             .any(|s| s["id"] == "compat:shared-kit:shared_http"),
+        "{mcp_cat}"
+    );
+    assert!(
+        mcp_servers
+            .iter()
+            .any(|s| s["id"] == "compat:shared-kit:shared_stdio"),
         "{mcp_cat}"
     );
     let hooks_cat = call(&mut client, "hooks.catalog", json!({})).await;

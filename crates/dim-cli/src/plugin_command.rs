@@ -13,6 +13,7 @@ const USAGE: &str = "Use plugin list | install <path|git-url|owner/repo|item@mar
 const MARKETPLACE_USAGE: &str = "Use plugin marketplace add <path|git-url|owner/repo> [--name N] [--ref R] | list | upgrade [name] | remove <name> | items [marketplace] [--query Q] [--category C] | info <item@marketplace> | install <item@marketplace> [--skill S ...] [--overwrite] [--no-enable]";
 
 const COMPAT_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const COMPAT_NODE_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 const COMPAT_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 fn is_catalog_segment(value: &str) -> bool {
@@ -589,6 +590,7 @@ async fn ensure_compat_ready(client: &mut Client) -> Result<()> {
         .as_array()
         .and_then(|items| items.iter().find(|item| item["name"] == "compat-plugins"));
 
+    let mut installing_node = false;
     if let Some(entry) = entry {
         if entry["off"] == true {
             return Err(
@@ -609,10 +611,16 @@ async fn ensure_compat_ready(client: &mut Client) -> Result<()> {
         if waiting_for_node {
             eprintln!("Installing Node runtime for compat-plugins...");
             let _ = send_rpc(client, "runtime.install", json!({"name": "node"})).await?;
+            installing_node = true;
         }
     }
 
-    let deadline = Instant::now() + COMPAT_READY_TIMEOUT;
+    let timeout = if installing_node {
+        COMPAT_NODE_INSTALL_TIMEOUT
+    } else {
+        COMPAT_READY_TIMEOUT
+    };
+    let deadline = Instant::now() + timeout;
     loop {
         match send_rpc(client, "compat_plugin.list", json!({})).await {
             Ok(_) => return Ok(()),
@@ -623,7 +631,23 @@ async fn ensure_compat_ready(client: &mut Client) -> Result<()> {
                         .into(),
                 );
             }
-            Err(_) => tokio::time::sleep(COMPAT_POLL_INTERVAL).await,
+            Err(_) => {
+                if installing_node
+                    && let Ok(runtimes) = send_rpc(client, "runtime.list", json!({})).await
+                    && let Some(node) = runtimes
+                        .as_array()
+                        .and_then(|items| items.iter().find(|item| item["name"] == "node"))
+                    && node["status"] == "failed"
+                {
+                    let reason = node["reason"].as_str().unwrap_or("unknown error");
+                    return Err(format!(
+                        "Node runtime installation failed for compat-plugins: {}",
+                        safe(reason)
+                    )
+                    .into());
+                }
+                tokio::time::sleep(COMPAT_POLL_INTERVAL).await;
+            }
         }
     }
 }

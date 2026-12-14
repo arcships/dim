@@ -205,7 +205,6 @@ export async function translateMcpConfig(
         out.env = env.map
       }
 
-      let resolvedCwd = bundleRealRoot
       if (entry.cwd !== undefined && entry.cwd !== null) {
         if (typeof entry.cwd !== 'string' || entry.cwd.trim().length === 0) {
           warnings.push(`MCP server ${id}: cwd must be a non-empty string`)
@@ -224,9 +223,11 @@ export async function translateMcpConfig(
           warnings.push(`MCP server ${id}: cwd escapes plugin directory: ${entry.cwd}`)
           continue
         }
-        resolvedCwd = realCwd
+        const relativeCwd = path.relative(bundleRealRoot, realCwd)
+        if (relativeCwd.length > 0) {
+          out.cwd = relativeCwd.split(path.sep).join('/')
+        }
       }
-      out.cwd = resolvedCwd
     } else {
       if (typeof entry.url !== 'string' || entry.url.trim().length === 0) {
         warnings.push(`MCP server ${id}: remote server requires a non-empty url`)

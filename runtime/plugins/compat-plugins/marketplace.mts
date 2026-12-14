@@ -331,6 +331,25 @@ async function synthesizeLooseSkillBundle(options: {
   return outDir
 }
 
+async function normalizeLocalMarketplaceSource(rawSource: string): Promise<string> {
+  const trimmed = rawSource.trim()
+  if (trimmed.length === 0 || isGitUrl(trimmed) || trimmed.includes('://')) {
+    return rawSource
+  }
+  const resolved = path.resolve(trimmed)
+  if ((await statKind(resolved)) !== 'file') {
+    return rawSource
+  }
+  const normalized = resolved.split(path.sep).join('/')
+  if (normalized.endsWith('/.agents/plugins/marketplace.json')) {
+    return path.dirname(path.dirname(path.dirname(resolved)))
+  }
+  if (normalized.endsWith('/.claude-plugin/marketplace.json')) {
+    return path.dirname(path.dirname(resolved))
+  }
+  return rawSource
+}
+
 export class MarketplaceRegistry {
   private readonly store: MarketplaceStore
   private readonly marketplacesDir: string
@@ -351,7 +370,8 @@ export class MarketplaceRegistry {
     itemCount: number
   }> {
     await fs.mkdir(this.marketplacesDir, { recursive: true })
-    const parsed = await parseInstallSource(request.source, { ref: request.ref })
+    const normalizedSource = await normalizeLocalMarketplaceSource(request.source)
+    const parsed = await parseInstallSource(normalizedSource, { ref: request.ref })
     const token = crypto.randomBytes(6).toString('hex')
     const stagingDir = path.join(this.marketplacesDir, `.installing-mkt-${token}`)
 

@@ -164,7 +164,7 @@ test('MCP translator applies compat transforms with per-server fault isolation',
       command: `${root}/bin/tool`,
       args: ['--root', root],
       env: { PLUGIN_DIR: root },
-      cwd: sub,
+      cwd: 'srv',
     })
     assert.deepEqual(translated.document.mcpServers.httpInferred, {
       type: 'http',
@@ -338,7 +338,9 @@ test('MarketplaceRegistry parses Codex/Claude catalogs, synthesizes loose skills
       ownedBundlesDir: ownedDir,
     })
 
-    const added = await registry.add({ source: mktDir })
+    const added = await registry.add({
+      source: path.join(mktDir, '.claude-plugin', 'marketplace.json'),
+    })
     assert.equal(added.marketplace.name, 'acme')
     assert.equal(added.itemCount, 3)
 
