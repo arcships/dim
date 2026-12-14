@@ -1088,6 +1088,7 @@ pub fn decode(bytes: &[u8]) -> Result<Request, (Option<RequestId>, RpcError)> {
                         user: input.user,
                         mode: Some(InputMode::Queue),
                         web_search: None,
+                        references: Vec::new(),
                     },
                     Some(input.identity),
                 )

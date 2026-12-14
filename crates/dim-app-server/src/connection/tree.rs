@@ -658,6 +658,7 @@ impl Connection {
                             self.protocol_version(),
                             self.mcp_identity(),
                             self.web_search_input(),
+                            self.thread_ref_input(),
                         )
                     } else {
                         read
