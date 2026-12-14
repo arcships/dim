@@ -923,7 +923,6 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
         ..input("test:withdraw-delayed", "delayed")
     };
     let delayed = session.input(guarded.clone(), "main").await.unwrap();
-    let before = timeline.sequence();
     assert!(matches!(
         queue
             .withdraw(InputWithdrawData {
@@ -934,7 +933,16 @@ async fn plain_withdrawal_waits_for_publication_without_missing_its_wakeup() {
             .await,
         Err(AgentError::InputBlocked(_))
     ));
-    assert_eq!(timeline.sequence(), before, "no withdrawal to replay");
+    let history = branch_events(&session, "main", delayed.sequence..)
+        .await
+        .unwrap();
+    assert!(
+        !history.iter().any(|event| matches!(
+            &event.kind,
+            EventKind::InputWithdraw(data) if data.input_id == delayed.id
+        )),
+        "recovery must not replay a rejected withdrawal"
+    );
     assert_eq!(session.input(guarded, "main").await.unwrap().id, delayed.id);
     assert!(
         queue
