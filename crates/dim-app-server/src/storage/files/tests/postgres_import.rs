@@ -965,15 +965,16 @@ async fn postgres_upgrades_a_format_one_store_and_keeps_titled_lines() {
     );
     timeline.shutdown().await.unwrap();
     let client = reopened.client().await.unwrap();
+    let future = POSTGRES_FORMAT + 1;
     client
-        .batch_execute("UPDATE dim_store_format SET version=6")
+        .execute("UPDATE dim_store_format SET version=$1", &[&future])
         .await
         .unwrap();
     let error = PostgresStorage::open(&url)
         .await
         .err()
-        .expect("format 6 must be refused");
-    assert!(error.to_string().contains("v6"));
+        .expect("a future format must be refused");
+    assert!(error.to_string().contains(&format!("v{future}")));
     assert!(error.to_string().contains("supported formats"));
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -1164,22 +1165,23 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
     timeline.shutdown().await.unwrap();
     drop(timeline);
     let client = reopened.client().await.unwrap();
+    let future = POSTGRES_FORMAT + 1;
     client
-        .batch_execute("UPDATE dim_store_format SET version=6")
+        .execute("UPDATE dim_store_format SET version=$1", &[&future])
         .await
         .unwrap();
     let error = PostgresStorage::open(&url)
         .await
         .err()
-        .expect("format 6 must be refused");
+        .expect("a future format must be refused");
     assert!(
         matches!(&error, dim_agent_runtime::AgentError::Storage(_)),
         "{error:?}"
     );
     assert!(
-        error
-            .to_string()
-            .contains("unsupported PostgreSQL Session store format v6"),
+        error.to_string().contains(&format!(
+            "unsupported PostgreSQL Session store format v{future}"
+        )),
         "{error}"
     );
     client
