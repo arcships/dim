@@ -20,24 +20,43 @@ export interface TranslationResult<T> {
 const HOOK_ROOT_VAR_RE =
   /\$\{(?:CLAUDE_PLUGIN_ROOT|CODEX_PLUGIN_ROOT|PLUGIN_ROOT)\}|\$env:(?:CLAUDE_PLUGIN_ROOT|CODEX_PLUGIN_ROOT|PLUGIN_ROOT)|%(?:CLAUDE_PLUGIN_ROOT|CODEX_PLUGIN_ROOT|PLUGIN_ROOT)%|\$(?:CLAUDE_PLUGIN_ROOT|CODEX_PLUGIN_ROOT|PLUGIN_ROOT)(?![A-Za-z0-9_])/g
 
+const HOOK_DATA_VAR_RE =
+  /\$\{CLAUDE_PLUGIN_DATA\}|\$env:CLAUDE_PLUGIN_DATA|%CLAUDE_PLUGIN_DATA%|\$CLAUDE_PLUGIN_DATA(?![A-Za-z0-9_])/g
+
 function posixShellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`
 }
 
-function substitutePluginRoot(text: string, bundleRoot: string): string {
-  return text
+function substitutePluginVars(text: string, bundleRoot: string, dataDir?: string): string {
+  let out = text
     .replaceAll('${CLAUDE_PLUGIN_ROOT}', bundleRoot)
     .replaceAll('${CODEX_PLUGIN_ROOT}', bundleRoot)
     .replaceAll('${PLUGIN_ROOT}', bundleRoot)
+  if (dataDir) {
+    out = out.replaceAll('${CLAUDE_PLUGIN_DATA}', dataDir)
+  }
+  return out
 }
 
-function substituteHookCommand(text: string, bundleRoot: string): string {
-  return text.replace(HOOK_ROOT_VAR_RE, () => bundleRoot)
+function substituteWindowsHookCommand(text: string, bundleRoot: string, dataDir?: string): string {
+  let out = text.replace(HOOK_ROOT_VAR_RE, () => bundleRoot)
+  if (dataDir) {
+    out = out.replace(HOOK_DATA_VAR_RE, () => dataDir)
+  }
+  return out
 }
 
-function wrapPosixPluginRootEnv(command: string, bundleRoot: string): string {
-  const quoted = posixShellQuote(bundleRoot)
-  return `export CLAUDE_PLUGIN_ROOT=${quoted} CODEX_PLUGIN_ROOT=${quoted} PLUGIN_ROOT=${quoted}; ${command}`
+function wrapPosixPluginEnv(command: string, bundleRoot: string, dataDir?: string): string {
+  const quotedRoot = posixShellQuote(bundleRoot)
+  const assignments = [
+    `CLAUDE_PLUGIN_ROOT=${quotedRoot}`,
+    `CODEX_PLUGIN_ROOT=${quotedRoot}`,
+    `PLUGIN_ROOT=${quotedRoot}`,
+  ]
+  if (dataDir) {
+    assignments.push(`CLAUDE_PLUGIN_DATA=${posixShellQuote(dataDir)}`)
+  }
+  return `export ${assignments.join(' ')}; ${command}`
 }
 
 function isAbsoluteHttpUrl(raw: string): boolean {
@@ -79,6 +98,7 @@ function normalizeTimeoutMs(raw: unknown): { value?: number; error?: string } {
 export async function translateMcpConfig(
   mcpPath: string,
   bundleRealRoot: string,
+  pluginDataDir?: string,
 ): Promise<TranslationResult<{ mcpServers: Record<string, Record<string, unknown>> }>> {
   const warnings: string[] = []
   let raw: unknown
@@ -186,17 +206,19 @@ export async function translateMcpConfig(
         warnings.push(`MCP server ${id}: stdio server requires a non-empty command`)
         continue
       }
-      out.command = substitutePluginRoot(entry.command, bundleRealRoot)
+      out.command = substitutePluginVars(entry.command, bundleRealRoot, pluginDataDir)
 
       if (entry.args !== undefined && entry.args !== null) {
         if (!Array.isArray(entry.args) || !entry.args.every(a => typeof a === 'string')) {
           warnings.push(`MCP server ${id}: args must be an array of strings`)
           continue
         }
-        out.args = entry.args.map(a => substitutePluginRoot(a, bundleRealRoot))
+        out.args = entry.args.map(a => substitutePluginVars(a, bundleRealRoot, pluginDataDir))
       }
 
-      const env = stringMap(entry.env, 'env', text => substitutePluginRoot(text, bundleRealRoot))
+      const env = stringMap(entry.env, 'env', text =>
+        substitutePluginVars(text, bundleRealRoot, pluginDataDir),
+      )
       if (env.error) {
         warnings.push(`MCP server ${id}: ${env.error}`)
         continue
@@ -210,7 +232,7 @@ export async function translateMcpConfig(
           warnings.push(`MCP server ${id}: cwd must be a non-empty string`)
           continue
         }
-        const substituted = substitutePluginRoot(entry.cwd.trim(), bundleRealRoot)
+        const substituted = substitutePluginVars(entry.cwd.trim(), bundleRealRoot)
         const candidate = path.isAbsolute(substituted)
           ? path.resolve(substituted)
           : path.resolve(bundleRealRoot, substituted)
@@ -274,9 +296,10 @@ export async function translateMcpConfig(
 export async function translateHooksConfig(
   hooksPath: string,
   bundleRealRoot: string,
-  options?: { platform?: NodeJS.Platform },
+  options?: { platform?: NodeJS.Platform; dataDir?: string },
 ): Promise<TranslationResult<{ hooks: Record<string, Array<Record<string, unknown>>> }>> {
   const platform = options?.platform ?? process.platform
+  const dataDir = options?.dataDir
   const warnings: string[] = []
   let raw: unknown
   try {
@@ -329,14 +352,17 @@ export async function translateHooksConfig(
         }
         const translated: Record<string, unknown> = { type: kind }
         if (typeof handler.command === 'string') {
-          const substituted = substituteHookCommand(handler.command, bundleRealRoot)
           translated.command =
             platform === 'win32'
-              ? substituted
-              : wrapPosixPluginRootEnv(substituted, bundleRealRoot)
+              ? substituteWindowsHookCommand(handler.command, bundleRealRoot, dataDir)
+              : wrapPosixPluginEnv(handler.command, bundleRealRoot, dataDir)
         }
         if (typeof handler.commandWindows === 'string') {
-          translated.commandWindows = substituteHookCommand(handler.commandWindows, bundleRealRoot)
+          translated.commandWindows = substituteWindowsHookCommand(
+            handler.commandWindows,
+            bundleRealRoot,
+            dataDir,
+          )
         }
         if (handler.timeout !== undefined && handler.timeout !== null) {
           if (typeof handler.timeout !== 'number' || !Number.isFinite(handler.timeout) || handler.timeout <= 0) {

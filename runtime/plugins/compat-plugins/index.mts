@@ -22,15 +22,15 @@ import { MarketplaceRegistry, type MarketplaceStore } from './marketplace.mts'
 import { translateHooksConfig, translateMcpConfig } from './translate.mts'
 import {
   CompatError,
+  type ActivationState,
   type BundleRuntimeStatus,
   type CompatConfig,
-  type DisabledState,
   type DiscoveredBundle,
   type MarketplaceRegistryState,
 } from './types.mts'
 
 const STATE_PREFIX = 'compat-plugins'
-const DISABLED_FILE = `${STATE_PREFIX}/state/disabled.json`
+const ACTIVATION_FILE = `${STATE_PREFIX}/state/disabled.json`
 const MARKETPLACES_FILE = `${STATE_PREFIX}/state/marketplaces.json`
 const CONFIG_FILE = `${STATE_PREFIX}/state/config.json`
 
@@ -45,20 +45,38 @@ function defaultConfig(): CompatConfig {
   }
 }
 
-function parseDisabledState(text: string | null): DisabledState {
-  if (!text) return { version: 1, disabled: [] }
+function parseActivationState(text: string | null): ActivationState {
+  if (!text) return { version: 1, disabled: [], enabledDiscovered: [] }
   try {
     const parsed = JSON.parse(text)
-    if (isRecord(parsed) && Array.isArray(parsed.disabled)) {
+    if (isRecord(parsed)) {
+      const disabled = Array.isArray(parsed.disabled)
+        ? parsed.disabled.filter((item): item is string => typeof item === 'string')
+        : []
+      const enabledDiscovered = Array.isArray(parsed.enabledDiscovered)
+        ? parsed.enabledDiscovered.filter((item): item is string => typeof item === 'string')
+        : []
       return {
         version: 1,
-        disabled: parsed.disabled.filter((item): item is string => typeof item === 'string'),
+        disabled,
+        enabledDiscovered,
       }
     }
   } catch {
-    return { version: 1, disabled: [] }
+    return { version: 1, disabled: [], enabledDiscovered: [] }
   }
-  return { version: 1, disabled: [] }
+  return { version: 1, disabled: [], enabledDiscovered: [] }
+}
+
+function isBundleEnabled(
+  bundle: DiscoveredBundle,
+  disabled: ReadonlySet<string>,
+  enabledDiscovered: ReadonlySet<string>,
+): boolean {
+  if (bundle.origin === 'installed') {
+    return !disabled.has(bundle.name)
+  }
+  return enabledDiscovered.has(bundle.realRoot)
 }
 
 function parseMarketplaceState(text: string | null): MarketplaceRegistryState {
@@ -202,6 +220,7 @@ export default Object.freeze({
     const info = await hostPlatform.info()
     const bundlesDir = await pluginFiles.createDirectory({ name: `${STATE_PREFIX}/bundles` })
     const marketplacesDir = await pluginFiles.createDirectory({ name: `${STATE_PREFIX}/marketplaces` })
+    await pluginFiles.createDirectory({ name: `${STATE_PREFIX}/data` })
     await pluginFiles.createDirectory({ name: `${STATE_PREFIX}/state` })
     const sharedAgentsDir = path.join(info.home, '.agents', 'plugins')
 
@@ -215,24 +234,54 @@ export default Object.freeze({
       return next
     }
 
-    const readDisabled = async (): Promise<Set<string>> => {
-      const list = (await pluginFiles.withLock({ name: DISABLED_FILE }, current => ({
-        value: parseDisabledState(current).disabled,
-      }))) as string[]
-      return new Set(Array.isArray(list) ? list : [])
+    const readActivation = async (): Promise<{
+      disabled: Set<string>
+      enabledDiscovered: Set<string>
+    }> => {
+      const state = (await pluginFiles.withLock({ name: ACTIVATION_FILE }, current => ({
+        value: parseActivationState(current) as unknown as BridgeJsonValue,
+      }))) as unknown as ActivationState
+      return {
+        disabled: new Set(Array.isArray(state?.disabled) ? state.disabled : []),
+        enabledDiscovered: new Set(
+          Array.isArray(state?.enabledDiscovered) ? state.enabledDiscovered : [],
+        ),
+      }
     }
 
-    const setDisabled = async (name: string, disabled: boolean): Promise<void> => {
-      await pluginFiles.withLock({ name: DISABLED_FILE }, current => {
-        const state = parseDisabledState(current)
+    const setInstalledDisabled = async (name: string, disabled: boolean): Promise<void> => {
+      await pluginFiles.withLock({ name: ACTIVATION_FILE }, current => {
+        const state = parseActivationState(current)
         const set = new Set(state.disabled)
         if (disabled) {
           set.add(name)
         } else {
           set.delete(name)
         }
-        const next: DisabledState = { version: 1, disabled: [...set].sort() }
-        return { text: `${JSON.stringify(next, null, 2)}\n`, value: next.disabled }
+        const next: ActivationState = {
+          version: 1,
+          disabled: [...set].sort(),
+          enabledDiscovered: [...new Set(state.enabledDiscovered)].sort(),
+        }
+        return { text: `${JSON.stringify(next, null, 2)}\n`, value: null }
+      })
+    }
+
+    const setDiscoveredEnabled = async (realRoot: string, enabled: boolean): Promise<void> => {
+      await pluginFiles.withLock({ name: ACTIVATION_FILE }, current => {
+        const state = parseActivationState(current)
+        const set = new Set(state.enabledDiscovered)
+        if (enabled) {
+          set.add(realRoot)
+        } else {
+          set.delete(realRoot)
+        }
+        const next: ActivationState = {
+          version: 1,
+          disabled: [...new Set(state.disabled)].sort(),
+          enabledDiscovered: [...set].sort(),
+        }
+        return { text: `${JSON.stringify(next, null, 2)}\n`, value: null }
       })
     }
 
@@ -295,7 +344,7 @@ export default Object.freeze({
     }
 
     const syncAll = async (): Promise<BundleRuntimeStatus[]> => {
-      const [disabled, config] = await Promise.all([readDisabled(), readConfig()])
+      const [activation, config] = await Promise.all([readActivation(), readConfig()])
       const roots: DiscoveryRoot[] = [{ dir: bundlesDir, origin: 'installed', readOnly: false }]
       if (config.scanSharedAgentsRoot) {
         roots.push({ dir: sharedAgentsDir, origin: 'shared', readOnly: true })
@@ -312,20 +361,27 @@ export default Object.freeze({
       }
 
       for (const existingName of [...activeRegistrations.keys()]) {
-        if (!nextDiscovered.has(existingName) || disabled.has(existingName)) {
+        const nextBundle = nextDiscovered.get(existingName)
+        if (
+          !nextBundle ||
+          !isBundleEnabled(nextBundle, activation.disabled, activation.enabledDiscovered)
+        ) {
           await withdrawBundle(existingName)
         }
       }
 
       const nextStatuses = new Map<string, BundleRuntimeStatus>()
       for (const bundle of scan.bundles) {
-        const enabled = !disabled.has(bundle.name)
+        const enabled = isBundleEnabled(bundle, activation.disabled, activation.enabledDiscovered)
         const warnings = [...bundle.warnings]
         const errors: string[] = []
         const key = pluginKey(bundle.name)
         const reg: ActiveRegistration = { skills: false, mcp: false, hooks: false, bin: false }
 
         if (enabled) {
+          const pluginDataDir = await pluginFiles.createDirectory({
+            name: `${STATE_PREFIX}/data/${bundle.name}`,
+          })
           if (bundle.skillsDir) {
             try {
               const issues = await skillsCatalog.registerRuntime({
@@ -344,7 +400,11 @@ export default Object.freeze({
           }
 
           if (bundle.mcpPath) {
-            const translated = await translateMcpConfig(bundle.mcpPath, bundle.realRoot)
+            const translated = await translateMcpConfig(
+              bundle.mcpPath,
+              bundle.realRoot,
+              pluginDataDir,
+            )
             warnings.push(...translated.warnings)
             if (translated.document) {
               try {
@@ -365,7 +425,11 @@ export default Object.freeze({
           }
 
           if (bundle.hooksPath) {
-            const translated = await translateHooksConfig(bundle.hooksPath, bundle.realRoot)
+            const translated = await translateHooksConfig(
+              bundle.hooksPath,
+              bundle.realRoot,
+              { dataDir: pluginDataDir },
+            )
             warnings.push(...translated.warnings)
             if (translated.document) {
               try {
@@ -517,7 +581,7 @@ export default Object.freeze({
                 subdir,
                 overwrite,
               })
-              await setDisabled(installed.name, !enable)
+              await setInstalledDisabled(installed.name, !enable)
               await syncAll()
               const skillSelection =
                 enable && selectedSkills && selectedSkills.length > 0
@@ -534,10 +598,15 @@ export default Object.freeze({
             const name = requiredString(params, 'name')
             const result = await runExclusive(async () => {
               await syncAll()
-              if (!discovered.has(name)) {
+              const bundle = discovered.get(name)
+              if (!bundle) {
                 throw new CompatError('plugin_not_found', `no compat plugin ${JSON.stringify(name)}`)
               }
-              await setDisabled(name, false)
+              if (bundle.origin === 'installed') {
+                await setInstalledDisabled(name, false)
+              } else {
+                await setDiscoveredEnabled(bundle.realRoot, true)
+              }
               await syncAll()
               return statuses.get(name)
             })
@@ -547,10 +616,15 @@ export default Object.freeze({
             const name = requiredString(params, 'name')
             const result = await runExclusive(async () => {
               await syncAll()
-              if (!discovered.has(name)) {
+              const bundle = discovered.get(name)
+              if (!bundle) {
                 throw new CompatError('plugin_not_found', `no compat plugin ${JSON.stringify(name)}`)
               }
-              await setDisabled(name, true)
+              if (bundle.origin === 'installed') {
+                await setInstalledDisabled(name, true)
+              } else {
+                await setDiscoveredEnabled(bundle.realRoot, false)
+              }
               await syncAll()
               return statuses.get(name)
             })
@@ -651,7 +725,21 @@ export default Object.freeze({
               }
               await withdrawBundle(name)
               await removeOwnedBundle(bundlesDir, bundle)
-              await setDisabled(name, false)
+              await setInstalledDisabled(name, false)
+              const config = await readConfig()
+              const externalRoots: DiscoveryRoot[] = []
+              if (config.scanSharedAgentsRoot) {
+                externalRoots.push({ dir: sharedAgentsDir, origin: 'shared', readOnly: true })
+              }
+              for (const extra of config.extraRoots) {
+                externalRoots.push({ dir: extra, origin: 'extra', readOnly: true })
+              }
+              const externalScan = await discoverBundles(externalRoots)
+              for (const candidate of externalScan.bundles) {
+                if (candidate.name === name) {
+                  await setDiscoveredEnabled(candidate.realRoot, false)
+                }
+              }
               await syncAll()
               return { removed: name }
             })
@@ -730,7 +818,7 @@ export default Object.freeze({
             const selectedSkills = optionalStringArrayParam(params, 'skills')
             const result = await runExclusive(async () => {
               const installed = await marketplaces.install({ target, overwrite })
-              await setDisabled(installed.name, !enable)
+              await setInstalledDisabled(installed.name, !enable)
               await syncAll()
               const skillSelection =
                 enable && selectedSkills && selectedSkills.length > 0

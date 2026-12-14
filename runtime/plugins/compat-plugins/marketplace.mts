@@ -350,6 +350,17 @@ async function normalizeLocalMarketplaceSource(rawSource: string): Promise<strin
   return rawSource
 }
 
+async function readMarketplaceHead(record: MarketplaceRecord): Promise<string | undefined> {
+  if (record.kind !== 'git') return undefined
+  try {
+    const { stdout } = await runGit(['rev-parse', 'HEAD'], { cwd: record.dir })
+    const rev = stdout.trim()
+    return /^[0-9a-f]{40}$/i.test(rev) ? rev : undefined
+  } catch {
+    return undefined
+  }
+}
+
 export class MarketplaceRegistry {
   private readonly store: MarketplaceStore
   private readonly marketplacesDir: string
@@ -624,6 +635,7 @@ export class MarketplaceRegistry {
 
     const source = item.source
     if (!source) {
+      const marketplaceRev = await readMarketplaceHead(record)
       const synthesized = await synthesizeLooseSkillBundle({
         marketplaceDir: record.dir,
         item,
@@ -634,6 +646,8 @@ export class MarketplaceRegistry {
         overwrite: request.overwrite,
         provenanceOverride: {
           source: record.source,
+          ref: record.ref,
+          resolvedRevision: marketplaceRev,
           marketplace: record.name,
           item: item.name,
           generated: true,
@@ -649,6 +663,7 @@ export class MarketplaceRegistry {
     }
 
     if (source.kind === 'local') {
+      const marketplaceRev = await readMarketplaceHead(record)
       const rootReal = await fs.realpath(record.dir)
       const localDir = await resolveInsideRoot(rootReal, source.path, 'item.source')
       const hasManifest = (await detectManifest(localDir)) !== null
@@ -664,6 +679,8 @@ export class MarketplaceRegistry {
           overwrite: request.overwrite,
           provenanceOverride: {
             source: record.source,
+            ref: record.ref,
+            resolvedRevision: marketplaceRev,
             marketplace: record.name,
             item: item.name,
             generated: true,
@@ -678,6 +695,7 @@ export class MarketplaceRegistry {
           source: record.source,
           ref: record.ref,
           sparsePaths: [source.path],
+          resolvedRevision: marketplaceRev,
           marketplace: record.name,
           item: item.name,
         },

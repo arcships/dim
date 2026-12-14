@@ -121,9 +121,10 @@ export interface MarketplaceRegistryState {
   marketplaces: Record<string, MarketplaceRecord>
 }
 
-export interface DisabledState {
+export interface ActivationState {
   version: 1
   disabled: string[]
+  enabledDiscovered: string[]
 }
 
 export class CompatError extends Error {

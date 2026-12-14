@@ -271,6 +271,21 @@ export async function checkBundleUpdate(bundle: DiscoveredBundle): Promise<Updat
     }
   }
   const ref = provenance.ref ?? 'HEAD'
+  if (
+    /^[0-9a-f]{40}$/i.test(ref) &&
+    provenance.resolvedRevision &&
+    provenance.resolvedRevision.toLowerCase() === ref.toLowerCase()
+  ) {
+    return {
+      name: bundle.name,
+      status: 'current',
+      source: provenance.source,
+      ref: provenance.ref,
+      currentRevision: provenance.resolvedRevision,
+      latestRevision: provenance.resolvedRevision,
+      reason: 'pinned to commit SHA',
+    }
+  }
   try {
     const { stdout } = await runGit(['ls-remote', '--', provenance.source, ref], {
       timeoutMs: 30_000,

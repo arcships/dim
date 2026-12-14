@@ -4951,6 +4951,64 @@ export default Object.freeze({{
     assert_eq!(shared_entry["format"], "codex");
     assert_eq!(shared_entry["origin"], "shared");
     assert_eq!(shared_entry["readOnly"], true);
+    assert_eq!(
+        shared_entry["enabled"], false,
+        "discovered shared bundles must remain inactive until explicitly enabled: {shared_entry}"
+    );
+
+    let toolchains = server.service::<ToolchainSourceHost>().unwrap();
+    let shared_bin_real = std::fs::canonicalize(shared_kit.join("bin"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let skills_before_opt_in = call(&mut client, "skills.catalog", json!({})).await;
+    assert!(
+        !skills_before_opt_in["result"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "shared-skill"),
+        "shared bundle skills must not activate before opt-in: {skills_before_opt_in}"
+    );
+    let mcp_before_opt_in = call(&mut client, "mcp.catalog", json!({})).await;
+    assert!(
+        !mcp_before_opt_in["result"]["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("compat:shared-kit:"))),
+        "shared bundle MCP servers must not activate before opt-in: {mcp_before_opt_in}"
+    );
+    let hooks_before_opt_in = call(&mut client, "hooks.catalog", json!({})).await;
+    assert!(
+        !hooks_before_opt_in["result"]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["source"] == "plugin:compat:shared-kit"),
+        "shared bundle hooks must not activate before opt-in: {hooks_before_opt_in}"
+    );
+    assert!(
+        !toolchains
+            .list(Empty {})
+            .unwrap()
+            .toolchains
+            .iter()
+            .any(|t| t.bin == shared_bin_real),
+        "shared bundle bin dir must not activate before opt-in"
+    );
+
+    let enabled_shared = call(
+        &mut client,
+        "compat_plugin.enable",
+        json!({"name": "shared-kit"}),
+    )
+    .await;
+    assert_ok(&enabled_shared);
+    let shared_entry = &enabled_shared["result"];
     assert_eq!(shared_entry["enabled"], true);
     assert!(
         !shared_entry["warnings"].as_array().unwrap().is_empty(),
@@ -4996,11 +5054,6 @@ export default Object.freeze({{
             .any(|h| h["source"] == "plugin:compat:shared-kit"),
         "{hooks_cat}"
     );
-    let toolchains = server.service::<ToolchainSourceHost>().unwrap();
-    let shared_bin_real = std::fs::canonicalize(shared_kit.join("bin"))
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
     assert!(
         toolchains
             .list(Empty {})
@@ -5017,6 +5070,59 @@ export default Object.freeze({{
     )
     .await;
     assert_eq!(app_error(&refused_rm), "read_only_plugin", "{refused_rm}");
+
+    let managed_shadow_src = home.join("managed-shadow-src");
+    std::fs::create_dir_all(managed_shadow_src.join(".codex-plugin")).unwrap();
+    std::fs::write(
+        managed_shadow_src.join(".codex-plugin/plugin.json"),
+        json!({"name": "shared-kit", "version": "9.0.0"}).to_string(),
+    )
+    .unwrap();
+    assert_ok(
+        &call(
+            &mut client,
+            "compat_plugin.install",
+            json!({"source": managed_shadow_src}),
+        )
+        .await,
+    );
+    assert_ok(
+        &call(
+            &mut client,
+            "compat_plugin.disable",
+            json!({"name": "shared-kit"}),
+        )
+        .await,
+    );
+    assert_ok(
+        &call(
+            &mut client,
+            "compat_plugin.remove",
+            json!({"name": "shared-kit"}),
+        )
+        .await,
+    );
+    let after_rm_list = call(&mut client, "compat_plugin.list", json!({})).await;
+    let unshadowed = after_rm_list["result"]["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "shared-kit")
+        .unwrap();
+    assert_eq!(unshadowed["origin"], "shared");
+    assert_eq!(
+        unshadowed["enabled"], false,
+        "removing a managed bundle must never re-activate a shadowed shared copy: {unshadowed}"
+    );
+    let hooks_after_rm = call(&mut client, "hooks.catalog", json!({})).await;
+    assert!(
+        !hooks_after_rm["result"]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["source"] == "plugin:compat:shared-kit"),
+        "unshadowed shared hooks must remain inactive after managed removal: {hooks_after_rm}"
+    );
 
     let market_dir = home.join("local-market");
     std::fs::create_dir_all(market_dir.join(".claude-plugin")).unwrap();

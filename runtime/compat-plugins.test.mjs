@@ -131,9 +131,12 @@ test('MCP translator applies compat transforms with per-server fault isolation',
       mcpServers: {
         stdioOk: {
           command: '${CLAUDE_PLUGIN_ROOT}/bin/tool',
-          args: ['--root', '${CLAUDE_PLUGIN_ROOT}'],
+          args: ['--root', '${CODEX_PLUGIN_ROOT}', '--data', '${CLAUDE_PLUGIN_DATA}'],
           cwd: 'srv',
-          env: { PLUGIN_DIR: '${CLAUDE_PLUGIN_ROOT}' },
+          env: {
+            PLUGIN_DIR: '${CLAUDE_PLUGIN_ROOT}',
+            DATA_DIR: '${CLAUDE_PLUGIN_DATA}',
+          },
         },
         httpInferred: {
           url: 'https://example.com/mcp',
@@ -156,14 +159,15 @@ test('MCP translator applies compat transforms with per-server fault isolation',
       },
     })
 
-    const translated = await translateMcpConfig(mcpPath, root)
+    const dataDir = path.join(root, 'plugin-data')
+    const translated = await translateMcpConfig(mcpPath, root, dataDir)
     assert.ok(translated.document)
     assert.deepEqual(Object.keys(translated.document.mcpServers).sort(), ['httpInferred', 'stdioOk'])
     assert.deepEqual(translated.document.mcpServers.stdioOk, {
       type: 'stdio',
       command: `${root}/bin/tool`,
-      args: ['--root', root],
-      env: { PLUGIN_DIR: root },
+      args: ['--root', root, '--data', dataDir],
+      env: { PLUGIN_DIR: root, DATA_DIR: dataDir },
       cwd: 'srv',
     })
     assert.deepEqual(translated.document.mcpServers.httpInferred, {
@@ -192,9 +196,14 @@ test('MCP translator applies compat transforms with per-server fault isolation',
   })
 })
 
-test('Hooks translator substitutes placeholders, exports POSIX root env, rounds float timeouts, and isolates invalid entries', async () => {
+test('Hooks translator exports quoted POSIX root/data env without fragile splicing, substitutes on win32, and isolates invalid entries', async () => {
   await withTempDir(async tmp => {
-    const root = await fs.realpath(tmp)
+    const trickyRoot = path.join(tmp, "bundle$HOME'dir")
+    const trickyData = path.join(tmp, 'data$USER')
+    await fs.mkdir(trickyRoot, { recursive: true })
+    await fs.mkdir(trickyData, { recursive: true })
+    const root = await fs.realpath(trickyRoot)
+    const dataDir = await fs.realpath(trickyData)
     const hooksPath = path.join(root, 'hooks.json')
     await writeJson(hooksPath, {
       hooks: {
@@ -203,8 +212,8 @@ test('Hooks translator substitutes placeholders, exports POSIX root env, rounds 
             matcher: 'exec',
             hooks: [
               {
-                command: '/bin/sh "$CLAUDE_PLUGIN_ROOT/bin/check.sh" "${CODEX_PLUGIN_ROOT}"',
-                commandWindows: '"%CLAUDE_PLUGIN_ROOT%\\bin\\check.cmd" "$env:PLUGIN_ROOT"',
+                command: 'printf "%s|%s|%s" "$CLAUDE_PLUGIN_ROOT" "${CODEX_PLUGIN_ROOT}" "$CLAUDE_PLUGIN_DATA"',
+                commandWindows: '"%CLAUDE_PLUGIN_ROOT%\\bin\\check.cmd" "$env:PLUGIN_ROOT" "%CLAUDE_PLUGIN_DATA%"',
                 timeout: 1.2,
                 onFailure: 'block',
               },
@@ -218,18 +227,25 @@ test('Hooks translator substitutes placeholders, exports POSIX root env, rounds 
         ],
       },
     })
-    const posixTranslated = await translateHooksConfig(hooksPath, root, { platform: 'darwin' })
+    const posixTranslated = await translateHooksConfig(hooksPath, root, {
+      platform: 'darwin',
+      dataDir,
+    })
     assert.ok(posixTranslated.document)
     assert.equal(posixTranslated.warnings.length, 1)
-    const quoted = `'${root.replaceAll("'", "'\\''")}'`
+    const quotedRoot = `'${root.replaceAll("'", "'\\''")}'`
+    const quotedData = `'${dataDir.replaceAll("'", "'\\''")}'`
+    const expectedPosixCmd =
+      `export CLAUDE_PLUGIN_ROOT=${quotedRoot} CODEX_PLUGIN_ROOT=${quotedRoot} PLUGIN_ROOT=${quotedRoot} CLAUDE_PLUGIN_DATA=${quotedData}; ` +
+      'printf "%s|%s|%s" "$CLAUDE_PLUGIN_ROOT" "${CODEX_PLUGIN_ROOT}" "$CLAUDE_PLUGIN_DATA"'
     assert.deepEqual(posixTranslated.document.hooks.PreToolUse, [
       {
         matcher: 'exec',
         hooks: [
           {
             type: 'command',
-            command: `export CLAUDE_PLUGIN_ROOT=${quoted} CODEX_PLUGIN_ROOT=${quoted} PLUGIN_ROOT=${quoted}; /bin/sh "${root}/bin/check.sh" "${root}"`,
-            commandWindows: `"${root}\\bin\\check.cmd" "${root}"`,
+            command: expectedPosixCmd,
+            commandWindows: `"${root}\\bin\\check.cmd" "${root}" "${dataDir}"`,
             timeout: 2,
             onFailure: 'block',
           },
@@ -237,11 +253,19 @@ test('Hooks translator substitutes placeholders, exports POSIX root env, rounds 
       },
     ])
 
-    const winTranslated = await translateHooksConfig(hooksPath, root, { platform: 'win32' })
+    if (process.platform !== 'win32') {
+      const rendered = execFileSync('/bin/sh', ['-c', expectedPosixCmd], { encoding: 'utf8' })
+      assert.equal(rendered, `${root}|${root}|${dataDir}`)
+    }
+
+    const winTranslated = await translateHooksConfig(hooksPath, root, {
+      platform: 'win32',
+      dataDir,
+    })
     assert.ok(winTranslated.document)
     assert.equal(
       winTranslated.document.hooks.PreToolUse[0].hooks[0].command,
-      `/bin/sh "${root}/bin/check.sh" "${root}"`,
+      `printf "%s|%s|%s" "${root}" "${root}" "${dataDir}"`,
     )
   })
 })
@@ -363,5 +387,77 @@ test('MarketplaceRegistry parses Codex/Claude catalogs, synthesizes loose skills
       () => registry.install({ target: 'npm-only@acme' }),
       err => err.code === 'unsupported_source',
     )
+  })
+})
+
+test('MarketplaceRegistry honors sha/commit pins and records git marketplace revision for local items', async () => {
+  await withTempDir(async tmp => {
+    const pinnedRepo = path.join(tmp, 'pinned-repo')
+    const gitMktRepo = path.join(tmp, 'git-market-repo')
+    const cacheDir = path.join(tmp, 'cache')
+    const ownedDir = path.join(tmp, 'owned')
+
+    await writeJson(path.join(pinnedRepo, '.claude-plugin', 'plugin.json'), {
+      name: 'pinned-kit',
+      version: '1.0.0',
+    })
+    git(pinnedRepo, ['init', '-b', 'main'])
+    git(pinnedRepo, ['add', '.'])
+    git(pinnedRepo, ['commit', '-m', 'v1'])
+    const commit1 = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: pinnedRepo,
+      encoding: 'utf8',
+    }).trim()
+
+    await writeJson(path.join(pinnedRepo, '.claude-plugin', 'plugin.json'), {
+      name: 'pinned-kit',
+      version: '2.0.0',
+    })
+    git(pinnedRepo, ['add', '.'])
+    git(pinnedRepo, ['commit', '-m', 'v2'])
+
+    await writeJson(path.join(gitMktRepo, '.claude-plugin', 'marketplace.json'), {
+      name: 'git-mkt',
+      plugins: [
+        {
+          name: 'pinned-kit',
+          source: { source: 'url', url: `file://${pinnedRepo}`, commit: commit1 },
+        },
+        {
+          name: 'local-member',
+          source: './plugins/local-member',
+        },
+      ],
+    })
+    await writeJson(path.join(gitMktRepo, 'plugins', 'local-member', '.codex-plugin', 'plugin.json'), {
+      name: 'local-member',
+      version: '0.3.0',
+    })
+    git(gitMktRepo, ['init', '-b', 'main'])
+    git(gitMktRepo, ['add', '.'])
+    git(gitMktRepo, ['commit', '-m', 'market v1'])
+    const mktCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: gitMktRepo,
+      encoding: 'utf8',
+    }).trim()
+
+    const registry = new MarketplaceRegistry({
+      store: createMemoryMarketplaceStore(),
+      marketplacesDir: cacheDir,
+      ownedBundlesDir: ownedDir,
+    })
+
+    await registry.add({ source: `file://${gitMktRepo}` })
+
+    const installedPinned = await registry.install({ target: 'pinned-kit@git-mkt' })
+    assert.equal(installedPinned.manifest.version, '1.0.0')
+    assert.equal(installedPinned.provenance?.resolvedRevision, commit1)
+    const pinnedCheck = await checkBundleUpdate(installedPinned)
+    assert.equal(pinnedCheck.status, 'current')
+
+    const installedMember = await registry.install({ target: 'local-member@git-mkt' })
+    assert.equal(installedMember.provenance?.resolvedRevision, mktCommit)
+    const memberCheck = await checkBundleUpdate(installedMember)
+    assert.equal(memberCheck.status, 'current')
   })
 })
