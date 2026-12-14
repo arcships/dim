@@ -492,7 +492,7 @@ impl FileStorage {
     pub async fn read(&self, request: ReadRequest) -> Result<ReadReply, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        let path = self.resolve(Path::new(&request.path))?;
+        let path = self.locate_path(Path::new(&request.path))?;
         let relative = path.relative.clone();
         let reply = self
             .run(&path, &cancel, move |root, _, _, _| {
@@ -578,7 +578,7 @@ impl FileStorage {
     pub async fn stat(&self, request: PathRequest) -> Result<Stat, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        let path = self.resolve(Path::new(&request.path))?;
+        let path = self.locate_path(Path::new(&request.path))?;
         let relative = path.relative.clone();
         let reply = self
             .run(&path, &cancel, move |root, _, _, _| {
@@ -623,7 +623,7 @@ impl FileStorage {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let _caller = caller_cancel(&cancel, caller);
-        let path = self.resolve(Path::new(&request.path))?;
+        let path = self.locate_path(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
         let held = self.hold(parent, name, &cancel).await?;
         let source = source;
@@ -637,7 +637,7 @@ impl FileStorage {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let _caller = caller_cancel(&cancel, caller);
-        let path = self.resolve(Path::new(&request.path))?;
+        let path = self.locate_path(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
         let held = self.hold(parent, name, &cancel).await?;
         let source = open_source(&request.source, request.max_bytes).await?;
@@ -675,7 +675,7 @@ impl FileStorage {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
         let _caller = caller_token_cancel(&cancel, caller);
-        let path = self.resolve(Path::new(&request.path))?;
+        let path = self.locate_path(Path::new(&request.path))?;
         let (_operation, parent, name) = self.open_parent(&path, &cancel).await?;
         let held = self.hold(parent, name, &cancel).await?;
         match self
@@ -690,7 +690,7 @@ impl FileStorage {
     pub async fn create_directory(&self, request: PathRequest) -> Result<(), FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        let path = self.resolve(Path::new(&request.path))?;
+        let path = self.locate_path(Path::new(&request.path))?;
         self.create_directories(&path, &cancel).await?;
         Ok(())
     }
@@ -698,7 +698,7 @@ impl FileStorage {
     pub async fn list(&self, request: PathRequest) -> Result<Listing, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        let path = self.resolve(Path::new(&request.path))?;
+        let path = self.locate_path(Path::new(&request.path))?;
         let entries = self.list_path(&path, &cancel).await?;
         Ok(Listing {
             entries: entries
@@ -716,7 +716,7 @@ impl FileStorage {
         let _guard = cancel.clone().drop_guard();
         let _caller = caller_cancel(&cancel, caller);
         let path = match request {
-            RemoveTarget::Path { path } => self.resolve(Path::new(&path))?,
+            RemoveTarget::Path { path } => self.locate_path(Path::new(&path))?,
             RemoveTarget::Entry { parent, name } => {
                 let name = name.as_os();
                 let mut components = Path::new(name).components();
@@ -725,12 +725,75 @@ impl FileStorage {
                 {
                     return Err(FileError::invalid("expected a single directory entry name"));
                 }
-                let parent = self.resolve(Path::new(&parent))?;
+                let parent = self.locate_path(Path::new(&parent))?;
                 self.path(parent.root, parent.relative.join(name))?
             }
         };
         self.remove_path(&path, &cancel).await?;
         Ok(())
+    }
+
+    pub async fn resolve(
+        &self,
+        request: super::ResolveRequest,
+    ) -> Result<super::ResolveReply, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        self.workspace_resolve(request, cancel).await
+    }
+
+    pub async fn workspace_read(
+        &self,
+        request: super::WorkspaceToolRequest,
+    ) -> Result<crate::workspace_tools::files::WorkspaceReadReply, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        self.workspace_read_op(request, cancel).await
+    }
+
+    pub async fn workspace_write(
+        &self,
+        request: super::WorkspaceWriteRequest,
+    ) -> Result<crate::workspace_tools::files::WorkspaceWriteReply, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        self.workspace_write_op(request, cancel).await
+    }
+
+    pub async fn edit(
+        &self,
+        request: super::WorkspaceEditRequest,
+    ) -> Result<crate::workspace_tools::files::WorkspaceWriteReply, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        self.workspace_edit_op(request, cancel).await
+    }
+
+    pub async fn glob(
+        &self,
+        request: super::WorkspaceToolRequest,
+    ) -> Result<dim_agent_types::ToolResult, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        self.workspace_glob_op(request, cancel).await
+    }
+
+    pub async fn grep(
+        &self,
+        request: super::WorkspaceToolRequest,
+    ) -> Result<dim_agent_types::ToolResult, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        self.workspace_grep_op(request, cancel).await
+    }
+
+    pub async fn mentions(
+        &self,
+        request: super::MentionsRequest,
+    ) -> Result<super::MentionsReply, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        self.workspace_mentions_op(request, cancel).await
     }
 }
 
