@@ -328,6 +328,113 @@ fn never_cancelled() -> rutis_bridge::session::Dynamic {
 }
 
 #[tokio::test]
+async fn wss_and_mtls_validate_credentials() {
+    tracing_log();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/endpoint_tls");
+    let tls = dim_app_server::endpoint::config::TlsConfig {
+        certificate: Some(fixtures.join("server.pem")),
+        private_key: Some(fixtures.join("server-key.pem")),
+        ca: Some(fixtures.join("ca.pem")),
+        system_roots: Some(false),
+    };
+
+    let port = pick_port();
+    let bearer = token("wss");
+    let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut record = record_dial_in(listen, &bearer, &["fsHost"]);
+    if let LinkDirection::EndpointConnects(dial_in) = &mut record.link {
+        dial_in.tls = Some(tls.clone());
+    }
+    let config = config_for(vec![("endpoint-tls", record.clone())]);
+    let kernel = mount_kernel(config).await;
+    let root_dir = tempdir("fs-tls");
+    let endpoint = start_endpoint("endpoint-tls", &record, vec![root_dir]);
+    wait_connected(&kernel.registry, "endpoint-tls").await;
+
+    let wrong = rutis_bridge::websocket::dial(
+        &format!("wss://127.0.0.1:{port}/rutis"),
+        "rutis.5",
+        Some(&rutis_bridge::websocket::Credential::Bearer(token("wrong"))),
+        &rutis_bridge::websocket::Trust::only(std::fs::read(fixtures.join("ca.pem")).unwrap()),
+        &rutis_bridge::websocket::Limits::default(),
+    )
+    .await;
+    assert!(wrong.is_err(), "a wrong bearer token was admitted");
+    let wrong_ca = rutis_bridge::websocket::dial(
+        &format!("wss://127.0.0.1:{port}/rutis"),
+        "rutis.5",
+        Some(&rutis_bridge::websocket::Credential::Bearer(bearer.clone())),
+        &rutis_bridge::websocket::Trust::only(std::fs::read(fixtures.join("ca2.pem")).unwrap()),
+        &rutis_bridge::websocket::Limits::default(),
+    )
+    .await;
+    assert!(wrong_ca.is_err(), "the wrong CA verified the listener");
+
+    let mtls_port = pick_port();
+    let mtls_listen: SocketAddr = format!("127.0.0.1:{mtls_port}").parse().unwrap();
+    let client_der = pem_first_certificate(&std::fs::read(fixtures.join("client.pem")).unwrap());
+    use sha2::Digest;
+    let fingerprint = sha2::Sha256::digest(&client_der)
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let mtls_record = EndpointRecord {
+        link: LinkDirection::EndpointConnects(EndpointDialIn {
+            listen: mtls_listen.to_string(),
+            tls: Some(tls),
+            credentials: Some(Credentials::CertificateFingerprint(fingerprint)),
+        }),
+        exports: vec!["fsHost".to_owned()],
+    };
+    let mtls_config = config_for(vec![("endpoint-mtls", mtls_record.clone())]);
+    let kernel2 = mount_kernel(mtls_config).await;
+    let root_dir2 = tempdir("fs-mtls");
+    let endpoint2 = start_endpoint_with_certificate(
+        "endpoint-mtls",
+        &mtls_record,
+        vec![root_dir2],
+        Some((
+            &fixtures.join("client.pem"),
+            &fixtures.join("client-key.pem"),
+        )),
+    );
+    wait_connected(&kernel2.registry, "endpoint-mtls").await;
+
+    let no_cert = rutis_bridge::websocket::dial(
+        &format!("wss://127.0.0.1:{mtls_port}/rutis"),
+        "rutis.5",
+        None,
+        &rutis_bridge::websocket::Trust::only(std::fs::read(fixtures.join("ca.pem")).unwrap()),
+        &rutis_bridge::websocket::Limits::default(),
+    )
+    .await;
+    assert!(no_cert.is_err(), "a certificate-less dial was admitted");
+
+    endpoint.shutdown().await;
+    endpoint2.shutdown().await;
+    kernel.shutdown().await;
+    kernel2.shutdown().await;
+}
+
+fn pem_first_certificate(pem: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8(pem.to_vec()).unwrap();
+    let body = text
+        .split("-----BEGIN CERTIFICATE-----")
+        .nth(1)
+        .and_then(|rest| rest.split("-----END CERTIFICATE-----").next())
+        .unwrap();
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(
+            body.chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>(),
+        )
+        .unwrap()
+}
+
+#[tokio::test]
 async fn endpoint_cannot_enumerate_or_call_unlisted_kernel_services() {
     let port = pick_port();
     let bearer = token("probe");
@@ -2891,6 +2998,57 @@ async fn a_listen_override_needs_no_resolution_of_the_enrollment_name() {
         .expect("the endpoint host never returned")
         .expect("the endpoint host task panicked")
         .expect("the endpoint host failed");
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn kernel_connects_wss_link_validates_both_roles() {
+    tracing_log();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/endpoint_tls");
+    let port = pick_port();
+    let client_der = pem_first_certificate(&std::fs::read(fixtures.join("client.pem")).unwrap());
+    use sha2::Digest;
+    let fingerprint = sha2::Sha256::digest(&client_der)
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: format!("wss://127.0.0.1:{port}/rutis"),
+            tls: Some(dim_app_server::endpoint::config::TlsConfig {
+                certificate: Some(fixtures.join("server.pem")),
+                private_key: Some(fixtures.join("server-key.pem")),
+                ca: Some(fixtures.join("ca.pem")),
+                system_roots: None,
+            }),
+            credentials: Some(Credentials::CertificateFingerprint(fingerprint)),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: Some(fixtures.join("client.pem")),
+            client_key: Some(fixtures.join("client-key.pem")),
+        }),
+        exports: vec!["hostPlatform".to_owned()],
+    };
+    let endpoint = start_endpoint("endpoint-wss-out", &record, vec![]);
+    let config = config_for(vec![("endpoint-wss-out", record)]);
+    let kernel = mount_kernel(config).await;
+    wait_connected(&kernel.registry, "endpoint-wss-out").await;
+
+    let info: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-wss-out",
+        "hostPlatform",
+        "info",
+        json!([]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        info.get("os").is_some(),
+        "hostPlatform did not answer over the wss kernelConnects link: {info:?}"
+    );
+
+    endpoint.shutdown().await;
     kernel.shutdown().await;
 }
 
