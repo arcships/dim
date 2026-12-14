@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,13 +8,14 @@ use dim_app_server::endpoint::config::{
     Credentials, EndpointConfigError, EndpointDialIn, EndpointRecord, EndpointsConfig,
     LinkDirection,
 };
-
+use dim_app_server::endpoint::host::{EndpointHostConfig, run_endpoint_host};
 use dim_app_server::endpoint::registry::EndpointRegistry;
 use dim_app_server::endpoint::{ConnectionStatus, EndpointLinkPlugin};
 use rutis::Ctx;
 use rutis::host::CtxHost;
 use rutis_bridge::channel::PeerId;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 const KERNEL_ID: &str = "dim-test-kernel";
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -58,6 +59,12 @@ fn tracing_log() -> Arc<Mutex<Vec<u8>>> {
 fn captured_log() -> String {
     let buffer = tracing_log();
     String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned()
+}
+
+fn tempdir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("dm-endpoint-{tag}-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::canonicalize(dir).unwrap()
 }
 
 fn pick_port() -> u16 {
@@ -111,6 +118,58 @@ async fn mount_kernel(config: EndpointsConfig) -> Kernel {
     }
 }
 
+struct Endpoint {
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<Result<(), dim_app_server::endpoint::host::EndpointHostError>>,
+    _dir: std::path::PathBuf,
+}
+
+fn start_endpoint(
+    endpoint: &str,
+    record: &EndpointRecord,
+    roots: Vec<std::path::PathBuf>,
+) -> Endpoint {
+    start_endpoint_with_certificate(endpoint, record, roots, None)
+}
+
+fn start_endpoint_with_certificate(
+    endpoint: &str,
+    record: &EndpointRecord,
+    roots: Vec<std::path::PathBuf>,
+    certificate: Option<(&std::path::PathBuf, &std::path::PathBuf)>,
+) -> Endpoint {
+    let dir = tempdir(endpoint);
+    let config = EndpointHostConfig::from_enrollment_for_testing(
+        endpoint,
+        PeerId::new(KERNEL_ID).unwrap(),
+        record,
+        roots,
+        certificate,
+    )
+    .unwrap();
+    let stop = CancellationToken::new();
+    let stopping = stop.clone();
+    let task = tokio::spawn(async move { run_endpoint_host(config, stopping).await });
+    Endpoint {
+        stop,
+        task,
+        _dir: dir,
+    }
+}
+
+impl Endpoint {
+    async fn shutdown(self) -> bool {
+        self.stop.cancel();
+        match tokio::time::timeout(Duration::from_secs(15), self.task).await {
+            Ok(Ok(Ok(()))) => true,
+            other => {
+                eprintln!("endpoint host did not stop cleanly: {other:?}");
+                false
+            }
+        }
+    }
+}
+
 async fn wait_connected(registry: &EndpointRegistry, endpoint: &str) {
     tokio::time::timeout(TIMEOUT, async {
         loop {
@@ -152,6 +211,120 @@ impl Kernel {
         drop(self.view);
         self.root.shutdown().await.ok();
     }
+}
+
+#[tokio::test]
+async fn ws_loopback_mounts_and_kernel_invokes_fshost_and_hostplatform() {
+    let port = pick_port();
+    let bearer = token("one");
+    let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let record = record_dial_in(listen, &bearer, &["fsHost", "hostPlatform"]);
+    let config = config_for(vec![("endpoint-one", record.clone())]);
+    let kernel = mount_kernel(config).await;
+
+    let root_dir = tempdir("fs-one");
+    std::fs::write(root_dir.join("seed.txt"), "hello endpoint").unwrap();
+    let endpoint = start_endpoint("endpoint-one", &record, vec![root_dir.clone()]);
+    wait_connected(&kernel.registry, "endpoint-one").await;
+
+    let read: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-one",
+        "fsHost",
+        "read",
+        (json!({ "path": format!("{}/seed.txt", root_dir.display()) }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes_of(&read["data"]), b"hello endpoint", "read: {read}");
+
+    let work = tempdir("exec-one");
+    let spawn: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-one",
+        "hostPlatform",
+        "spawn",
+        (
+            json!({
+                "taskId": "write-marker",
+                "command": "printf kernel-was-here > marker.txt",
+                "cwd": work.to_string_lossy(),
+                "workspace": work.to_string_lossy(),
+                "roots": [work.to_string_lossy()],
+                "outputDir": work.to_string_lossy(),
+                "confine": "none"
+            }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spawn["taskId"], "write-marker");
+    let waited: Value = kernel
+        .registry
+        .invoke(
+            "endpoint-one",
+            "hostPlatform",
+            "wait",
+            (
+                json!({ "taskId": "write-marker", "timeoutMs": 10_000 }),
+                never_cancelled(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(waited["exitCode"], json!(0), "wait: {waited}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("marker.txt")).unwrap(),
+        "kernel-was-here"
+    );
+
+    endpoint.shutdown().await;
+    kernel.shutdown().await;
+}
+
+async fn invoke_exported<T>(
+    registry: &EndpointRegistry,
+    endpoint: &str,
+    service: &str,
+    method: &str,
+    args: impl serde::Serialize,
+) -> Result<T, dim_app_server::endpoint::registry::EndpointError>
+where
+    T: serde::de::DeserializeOwned + serde::Serialize,
+{
+    tokio::time::timeout(TIMEOUT, registry.invoke(endpoint, service, method, args))
+        .await
+        .expect("the invoke never settled")
+}
+
+fn bytes_of(value: &Value) -> Vec<u8> {
+    if let Some(text) = value.as_str() {
+        use base64::Engine;
+        return base64::engine::general_purpose::STANDARD
+            .decode(text)
+            .unwrap();
+    }
+    if let Some(items) = value.as_array() {
+        return items
+            .iter()
+            .map(|item| item.as_u64().unwrap() as u8)
+            .collect();
+    }
+    panic!("bytes neither text nor array: {value}");
+}
+
+fn never_cancelled() -> rutis_bridge::session::Dynamic {
+    rutis_bridge::session::Dynamic(rutis_bridge::session::Value::callback(|_| {
+        Ok(rutis_bridge::session::Value::cancellable_future(async {
+            std::future::pending::<()>().await;
+            #[allow(
+                unreachable_code,
+                reason = "pending never resolves, but the cancellable future still needs a result type"
+            )]
+            Ok(rutis_bridge::session::Value::Undefined)
+        }))
+    }))
 }
 
 #[tokio::test]
@@ -373,6 +546,378 @@ async fn invoke_and_answer(
         .expect("the invoke never settled")
         .expect("the invoke task panicked");
     invoked.is_ok()
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn revoke_cuts_link_fails_calls_and_kills_process_trees() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("revoke");
+    let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let record = record_dial_in(listen, &bearer, &["hostPlatform"]);
+    let config = config_for(vec![("endpoint-revoke", record.clone())]);
+    let kernel = mount_kernel(config).await;
+
+    let endpoint = start_endpoint("endpoint-revoke", &record, vec![]);
+    wait_connected(&kernel.registry, "endpoint-revoke").await;
+
+    let work = tempdir("exec-revoke");
+    let tree = spawnable_process_tree(&work);
+    let spawn: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-revoke",
+        "hostPlatform",
+        "spawn",
+        (
+            json!({
+                "taskId": "sleeper",
+                "command": format!("sh {}", tree.script),
+                "cwd": work.to_string_lossy(),
+                "workspace": work.to_string_lossy(),
+                "roots": [work.to_string_lossy()],
+                "outputDir": work.to_string_lossy(),
+                "confine": "none"
+            }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spawn["taskId"], "sleeper");
+
+    wait_tree_present(&tree, "the revoke test's sleeper").await;
+
+    let registry = kernel.registry.clone();
+    let waiting = tokio::spawn(async move {
+        let reply: Result<Value, _> = registry
+            .invoke(
+                "endpoint-revoke",
+                "hostPlatform",
+                "wait",
+                (
+                    json!({ "taskId": "sleeper", "timeoutMs": 120_000 }),
+                    never_cancelled(),
+                ),
+            )
+            .await;
+        reply
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let retired = kernel
+        .registry
+        .revoke("endpoint-revoke", "enrollment withdrawn")
+        .await
+        .unwrap();
+    assert!(retired, "a live connection was registered");
+
+    let reply = tokio::time::timeout(TIMEOUT, waiting)
+        .await
+        .expect("the in-flight wait never settled")
+        .unwrap();
+    assert!(reply.is_err(), "the in-flight wait must fail: {reply:?}");
+
+    wait_disconnected(&kernel.registry, "endpoint-revoke").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        kernel
+            .registry
+            .statuses()
+            .iter()
+            .all(|status| status.endpoint != "endpoint-revoke"
+                || status.status != ConnectionStatus::Connected),
+        "a revoked endpoint reconnected"
+    );
+    let after: Result<Value, _> = kernel
+        .registry
+        .invoke("endpoint-revoke", "hostPlatform", "info", json!([]))
+        .await;
+    assert!(after.is_err(), "a revoked endpoint answered: {after:?}");
+
+    wait_tree_gone(&tree, "the sleeper survived the revoke").await;
+
+    assert!(
+        endpoint.shutdown().await,
+        "the endpoint host did not stop cleanly after the revoke"
+    );
+    kernel.shutdown().await;
+}
+
+#[cfg(unix)]
+struct ProcessTree {
+    shell_pid_file: std::path::PathBuf,
+    child_pid_file: std::path::PathBuf,
+    script: String,
+}
+
+#[cfg(unix)]
+impl ProcessTree {
+    fn shell_alive(&self) -> bool {
+        pid_file_alive(&self.shell_pid_file) != Some(false)
+    }
+
+    fn child_alive(&self) -> bool {
+        pid_file_alive(&self.child_pid_file) != Some(false)
+    }
+
+    fn evidence(&self) -> String {
+        let pid_state = |file: &Path| match pid_file_alive(file) {
+            Some(true) => "alive".to_owned(),
+            Some(false) => "dead".to_owned(),
+            None => "no pid file".to_owned(),
+        };
+        let mut output = String::new();
+        if let Some(dir) = Path::new(&self.script).parent()
+            && let Ok(entries) = std::fs::read_dir(dir)
+        {
+            let mut logs: Vec<String> = entries
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().ends_with(".log"))
+                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                .collect();
+            logs.sort();
+            output = logs.join("; ");
+        }
+        if output.is_empty() {
+            output = "<no output log>".into();
+        }
+        format!(
+            "shell {}, child {}, spawn output: {}",
+            pid_state(&self.shell_pid_file),
+            pid_state(&self.child_pid_file),
+            output.trim()
+        )
+    }
+}
+
+#[cfg(unix)]
+fn process_tree(dir: &Path, trap_term: bool) -> ProcessTree {
+    let nonce = uuid::Uuid::new_v4().simple();
+    let shell_pid_file = dir.join(format!("shell-pid-{nonce}"));
+    let child_pid_file = dir.join(format!("child-pid-{nonce}"));
+    let fifo = dir.join(format!("fifo-{nonce}"));
+    let child_stderr = dir.join(format!("child-stderr-{nonce}.log"));
+    let child_script = dir.join(format!("child-{nonce}.sh"));
+    std::fs::write(
+        &child_script,
+        format!(
+            "set -e\nmkfifo {}\nexec 3<>{}\necho $$ > {}\nread junk <&3\n",
+            fifo.display(),
+            fifo.display(),
+            child_pid_file.display()
+        ),
+    )
+    .unwrap();
+    let script = dir.join(format!("sleeper-{nonce}.sh"));
+    let trap = if trap_term { "trap '' TERM\n" } else { "" };
+    std::fs::write(
+        &script,
+        format!(
+            "{trap}echo $$ > {}\nsh {} 2>{} &\nwait\n",
+            shell_pid_file.display(),
+            child_script.display(),
+            child_stderr.display()
+        ),
+    )
+    .unwrap();
+    ProcessTree {
+        shell_pid_file,
+        child_pid_file,
+        script: script.to_string_lossy().into_owned(),
+    }
+}
+
+#[cfg(unix)]
+fn spawnable_process_tree(dir: &Path) -> ProcessTree {
+    process_tree(dir, false)
+}
+
+#[cfg(unix)]
+fn slow_process_tree(dir: &Path) -> ProcessTree {
+    process_tree(dir, true)
+}
+
+#[cfg(unix)]
+fn pid_file_alive(pid_file: &Path) -> Option<bool> {
+    let text = std::fs::read_to_string(pid_file).ok()?;
+    if !text.ends_with('\n') {
+        return None;
+    }
+    let pid: libc::pid_t = text.trim().parse().ok()?;
+    Some(pid_alive(pid))
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 probes existence without delivering a signal.
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some(rest) = stat.rsplit_once(") ").map(|(_, tail)| tail)
+        && (rest.starts_with('Z') || rest.starts_with('X'))
+    {
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+fn process_tree_present(tree: &ProcessTree) -> bool {
+    pid_file_alive(&tree.shell_pid_file) == Some(true)
+        && pid_file_alive(&tree.child_pid_file) == Some(true)
+}
+
+#[cfg(unix)]
+async fn wait_tree_present(tree: &ProcessTree, what: &str) {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if process_tree_present(tree) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{what}: the process tree never started ({})",
+            tree.evidence()
+        )
+    });
+}
+
+#[cfg(unix)]
+async fn wait_tree_gone(tree: &ProcessTree, what: &str) {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if !tree.shell_alive() && !tree.child_alive() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "{what}: the process tree survived (shell={}, child={})",
+            tree.shell_alive(),
+            tree.child_alive()
+        )
+    });
+}
+
+#[tokio::test]
+async fn concurrent_endpoints_on_one_host_stay_isolated() {
+    let port_a = pick_port();
+    let port_b = pick_port();
+    let bearer_a = token("iso-a");
+    let bearer_b = token("iso-b");
+    let record_a = record_dial_in(
+        format!("127.0.0.1:{port_a}").parse().unwrap(),
+        &bearer_a,
+        &["fsHost", "hostPlatform"],
+    );
+    let record_b = record_dial_in(
+        format!("127.0.0.1:{port_b}").parse().unwrap(),
+        &bearer_b,
+        &["fsHost", "hostPlatform"],
+    );
+    let config = config_for(vec![
+        ("endpoint-iso-a", record_a.clone()),
+        ("endpoint-iso-b", record_b.clone()),
+    ]);
+    let kernel = mount_kernel(config).await;
+
+    let roots_a = tempdir("iso-a");
+    let roots_b = tempdir("iso-b");
+    std::fs::write(roots_a.join("which.txt"), "alpha").unwrap();
+    std::fs::write(roots_b.join("which.txt"), "bravo").unwrap();
+    let endpoint_a = start_endpoint("endpoint-iso-a", &record_a, vec![roots_a.clone()]);
+    let endpoint_b = start_endpoint("endpoint-iso-b", &record_b, vec![roots_b.clone()]);
+    wait_connected(&kernel.registry, "endpoint-iso-a").await;
+    wait_connected(&kernel.registry, "endpoint-iso-b").await;
+
+    for (endpoint, roots, expected) in [
+        ("endpoint-iso-a", &roots_a, b"alpha".as_slice()),
+        ("endpoint-iso-b", &roots_b, b"bravo".as_slice()),
+    ] {
+        let read: Value = invoke_exported(
+            &kernel.registry,
+            endpoint,
+            "fsHost",
+            "read",
+            (json!({ "path": format!("{}/which.txt", roots.display()) }),),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes_of(&read["data"]), expected, "{endpoint}: {read}");
+    }
+    let crossed: Result<Value, _> = kernel
+        .registry
+        .invoke(
+            "endpoint-iso-a",
+            "fsHost",
+            "read",
+            (json!({ "path": format!("{}/which.txt", roots_b.display()) }),),
+        )
+        .await;
+    assert!(
+        crossed.is_err() || crossed.unwrap()["data"].is_null(),
+        "endpoint-iso-a served another endpoint's tree"
+    );
+    let mut dirs = std::collections::HashMap::new();
+    for endpoint in ["endpoint-iso-a", "endpoint-iso-b"] {
+        let work = tempdir("exec-iso");
+        dirs.insert(endpoint, work.clone());
+        let spawn: Value = invoke_exported(
+            &kernel.registry,
+            endpoint,
+            "hostPlatform",
+            "spawn",
+            (
+                json!({
+                    "taskId": format!("iso-{endpoint}"),
+                    "command": format!("printf {endpoint} > marked.txt"),
+                    "cwd": work.to_string_lossy(),
+                    "workspace": work.to_string_lossy(),
+                    "roots": [work.to_string_lossy()],
+                    "outputDir": work.to_string_lossy(),
+                    "confine": "none"
+                }),
+                never_cancelled(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(spawn["taskId"], json!(format!("iso-{endpoint}")));
+        let waited: Value = invoke_exported(
+            &kernel.registry,
+            endpoint,
+            "hostPlatform",
+            "wait",
+            (
+                json!({ "taskId": format!("iso-{endpoint}") }),
+                never_cancelled(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(waited["exitCode"], json!(0), "wait: {waited}");
+    }
+    for (endpoint, work) in &dirs {
+        assert_eq!(
+            std::fs::read_to_string(work.join("marked.txt")).unwrap(),
+            *endpoint,
+            "{endpoint}'s command did not run on its own host"
+        );
+    }
+
+    endpoint_a.shutdown().await;
+    endpoint_b.shutdown().await;
+    kernel.shutdown().await;
 }
 
 #[test]
@@ -613,6 +1158,524 @@ fn production_entries_refuse_plaintext_and_missing_credentials() {
     );
 }
 
+#[tokio::test]
+#[cfg(unix)]
+async fn reconnect_increments_generation() {
+    let port = pick_port();
+    let bearer = token("gen");
+    let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let record = record_dial_in(listen, &bearer, &["fsHost", "hostPlatform"]);
+    let config = config_for(vec![("endpoint-gen", record.clone())]);
+    let kernel = mount_kernel(config).await;
+
+    let first = start_endpoint("endpoint-gen", &record, vec![]);
+    wait_connected(&kernel.registry, "endpoint-gen").await;
+    let generation_of = |registry: &EndpointRegistry| {
+        registry
+            .statuses()
+            .iter()
+            .find(|status| status.endpoint == "endpoint-gen")
+            .and_then(|status| status.generation)
+    };
+    let first_generation = generation_of(&kernel.registry).expect("a live generation");
+    assert!(first_generation >= 1);
+
+    let work = tempdir("exec-gen");
+    let tree = spawnable_process_tree(&work);
+    let spawn: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-gen",
+        "hostPlatform",
+        "spawn",
+        (
+            json!({
+                "taskId": "gen-sleeper",
+                "command": format!("sh {}", tree.script),
+                "cwd": work.to_string_lossy(),
+                "workspace": work.to_string_lossy(),
+                "roots": [work.to_string_lossy()],
+                "outputDir": work.to_string_lossy(),
+                "confine": "none"
+            }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spawn["taskId"], "gen-sleeper");
+
+    wait_tree_present(&tree, "the superseded generation's sleeper").await;
+
+    let second = start_endpoint("endpoint-gen", &record, vec![]);
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if generation_of(&kernel.registry).is_some_and(|g| g > first_generation) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the replacement connection never registered");
+
+    wait_tree_gone(&tree, "the superseded generation's sleeper survived").await;
+
+    first.shutdown().await;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let connected = kernel.registry.statuses().iter().any(|status| {
+                status.endpoint == "endpoint-gen" && status.status == ConnectionStatus::Connected
+            });
+            if connected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the surviving host never settled");
+    let settled = generation_of(&kernel.registry).expect("a settled generation");
+    assert!(
+        settled > first_generation,
+        "generation {settled} did not pass {first_generation}"
+    );
+
+    second.shutdown().await;
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn kernel_dial_out_reaches_a_listening_endpoint() {
+    let port = pick_port();
+    let bearer = token("out");
+    let dial = format!("ws://127.0.0.1:{port}/rutis");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial,
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer)),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["fsHost".to_owned()],
+    };
+    let config = config_for(vec![("endpoint-out", record.clone())]);
+    let kernel = mount_kernel(config).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        kernel
+            .registry
+            .statuses()
+            .iter()
+            .all(|status| status.endpoint != "endpoint-out"
+                || status.status != ConnectionStatus::Connected),
+        "connected before the endpoint listened"
+    );
+
+    let roots = tempdir("fs-out");
+    std::fs::write(roots.join("seed.txt"), "dialed out").unwrap();
+    let endpoint = start_endpoint("endpoint-out", &record, vec![roots.clone()]);
+    wait_connected(&kernel.registry, "endpoint-out").await;
+
+    let read: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-out",
+        "fsHost",
+        "read",
+        (json!({ "path": format!("{}/seed.txt", roots.display()) }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes_of(&read["data"]), b"dialed out", "read: {read}");
+
+    endpoint.shutdown().await;
+    wait_disconnected(&kernel.registry, "endpoint-out").await;
+    let endpoint2 = start_endpoint("endpoint-out", &record, vec![roots.clone()]);
+    wait_connected(&kernel.registry, "endpoint-out").await;
+    let read2: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-out",
+        "fsHost",
+        "read",
+        (json!({ "path": format!("{}/seed.txt", roots.display()) }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes_of(&read2["data"]), b"dialed out", "re-read: {read2}");
+
+    endpoint2.shutdown().await;
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn stopping_the_endpoint_host_kills_its_generations_processes() {
+    let port = pick_port();
+    let bearer = token("stop");
+    let dial = format!("ws://127.0.0.1:{port}/rutis");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial,
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer)),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["fsHost".to_owned(), "hostPlatform".to_owned()],
+    };
+    let config = config_for(vec![("endpoint-stop", record.clone())]);
+    let kernel = mount_kernel(config).await;
+    let endpoint = start_endpoint("endpoint-stop", &record, vec![]);
+    wait_connected(&kernel.registry, "endpoint-stop").await;
+
+    let work = tempdir("exec-stop");
+    let tree = slow_process_tree(&work);
+    let spawn: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-stop",
+        "hostPlatform",
+        "spawn",
+        (
+            json!({
+                "taskId": "stop-sleeper",
+                "command": format!("sh {}", tree.script),
+                "cwd": work.to_string_lossy(),
+                "workspace": work.to_string_lossy(),
+                "roots": [work.to_string_lossy()],
+                "outputDir": work.to_string_lossy(),
+                "confine": "none"
+            }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spawn["taskId"], "stop-sleeper");
+    wait_tree_present(&tree, "the listener generation's sleeper").await;
+
+    assert!(
+        endpoint.shutdown().await,
+        "the endpoint host did not stop cleanly"
+    );
+    let shell_alive = tree.shell_alive();
+    let child_alive = tree.child_alive();
+    assert!(
+        !shell_alive && !child_alive,
+        "the host returned with its generation's process tree alive (shell={shell_alive}, child={child_alive})"
+    );
+
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn stopping_the_endpoint_host_waits_for_superseded_generations() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("stop-superseded");
+    let dial = format!("ws://127.0.0.1:{port}/rutis");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: dial.clone(),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer.clone())),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig {
+                base_ms: Some(10_000),
+                max_ms: Some(30_000),
+            },
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["fsHost".to_owned(), "hostPlatform".to_owned()],
+    };
+    let config = config_for(vec![("endpoint-stop-superseded", record.clone())]);
+    let kernel = mount_kernel(config).await;
+    let endpoint = start_endpoint("endpoint-stop-superseded", &record, vec![]);
+    wait_connected(&kernel.registry, "endpoint-stop-superseded").await;
+
+    let work = tempdir("exec-stop-superseded");
+    let tree = slow_process_tree(&work);
+    let spawn: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-stop-superseded",
+        "hostPlatform",
+        "spawn",
+        (
+            json!({
+                "taskId": "superseded-sleeper",
+                "command": format!("sh {}", tree.script),
+                "cwd": work.to_string_lossy(),
+                "workspace": work.to_string_lossy(),
+                "roots": [work.to_string_lossy()],
+                "outputDir": work.to_string_lossy(),
+                "confine": "none"
+            }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(spawn["taskId"], "superseded-sleeper");
+    wait_tree_present(&tree, "generation A's slow sleeper").await;
+
+    let mut replacement = WireProbe::dial_as_kernel(
+        KERNEL_ID,
+        &dial,
+        Some(&rutis_bridge::websocket::Credential::Bearer(bearer)),
+    )
+    .await;
+    replacement.send_hello();
+    replacement.send_service_offers();
+    replacement
+        .announced("hostPlatform", Duration::from_secs(8))
+        .await
+        .expect("replacement generation never announced hostPlatform");
+    wait_disconnected(&kernel.registry, "endpoint-stop-superseded").await;
+
+    assert!(
+        process_tree_present(&tree),
+        "generation A's slow sleeper vanished before the host stopped"
+    );
+
+    assert!(
+        endpoint.shutdown().await,
+        "the endpoint host did not stop cleanly"
+    );
+    let shell_alive = tree.shell_alive();
+    let child_alive = tree.child_alive();
+    assert!(
+        !shell_alive && !child_alive,
+        "host returned with superseded tree alive (shell={shell_alive}, child={child_alive})"
+    );
+
+    replacement.close();
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_host_production_entry_refuses_plaintext_and_missing_credentials() {
+    let dir = tempdir("production-refusal");
+    let plaintext = EndpointRecord {
+        link: LinkDirection::EndpointConnects(EndpointDialIn {
+            listen: "127.0.0.1:9999".to_owned(),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(token("production-refusal"))),
+        }),
+        exports: vec!["fsHost".to_owned()],
+    };
+    let error = match EndpointHostConfig::from_enrollment(
+        "endpoint-plain",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &plaintext,
+        vec![dir.clone()],
+        None,
+    ) {
+        Ok(_) => panic!("the production host entry accepted a plaintext listener"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("encrypted"),
+        "the plaintext refusal must name encryption: {error}"
+    );
+
+    let missing = EndpointRecord {
+        link: LinkDirection::EndpointConnects(EndpointDialIn {
+            listen: "127.0.0.1:9999".to_owned(),
+            tls: Some(dim_app_server::endpoint::config::TlsConfig {
+                certificate: Some(dir.join("server.pem")),
+                private_key: Some(dir.join("server-key.pem")),
+                ..Default::default()
+            }),
+            credentials: None,
+        }),
+        exports: vec!["fsHost".to_owned()],
+    };
+    let error = match EndpointHostConfig::from_enrollment(
+        "endpoint-plain",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &missing,
+        vec![dir.clone()],
+        None,
+    ) {
+        Ok(_) => panic!("the production host entry accepted a listener without credentials"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("credential"),
+        "the missing-credentials refusal must name credential: {error}"
+    );
+
+    let plaintext_dial = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: "ws://127.0.0.1:9997/rutis".to_owned(),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(token("production-refusal"))),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["fsHost".to_owned()],
+    };
+    let error = match EndpointHostConfig::from_enrollment(
+        "endpoint-plain",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &plaintext_dial,
+        vec![dir.clone()],
+        None,
+    ) {
+        Ok(_) => panic!("the production host entry accepted a ws:// dial"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("wss"),
+        "the ws refusal must name wss: {error}"
+    );
+
+    let dial_without_credentials = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: "wss://127.0.0.1:9997/rutis".to_owned(),
+            tls: Some(dim_app_server::endpoint::config::TlsConfig {
+                certificate: Some(dir.join("server.pem")),
+                private_key: Some(dir.join("server-key.pem")),
+                ..Default::default()
+            }),
+            credentials: None,
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["fsHost".to_owned()],
+    };
+    let error = match EndpointHostConfig::from_enrollment(
+        "endpoint-plain",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &dial_without_credentials,
+        Vec::new(),
+        None,
+    ) {
+        Ok(_) => {
+            panic!("the production host entry accepted a listener without the kernel credential")
+        }
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("credential"),
+        "the missing-credentials refusal must name credential: {error}"
+    );
+
+    let wss_without_tls = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: "wss://127.0.0.1:9997/rutis".to_owned(),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(token("production-refusal"))),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["fsHost".to_owned()],
+    };
+    let error = match EndpointHostConfig::from_enrollment(
+        "endpoint-plain",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &wss_without_tls,
+        Vec::new(),
+        None,
+    ) {
+        Ok(_) => panic!("the production host entry accepted a wss dial without tls"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("tls"),
+        "the wss-without-tls refusal must name tls: {error}"
+    );
+
+    let short_bearer = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: "wss://127.0.0.1:9997/rutis".to_owned(),
+            tls: Some(dim_app_server::endpoint::config::TlsConfig {
+                certificate: Some(dir.join("server.pem")),
+                private_key: Some(dir.join("server-key.pem")),
+                ..Default::default()
+            }),
+            credentials: Some(Credentials::BearerToken("short".to_owned())),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["fsHost".to_owned()],
+    };
+    let error = match EndpointHostConfig::from_enrollment(
+        "endpoint-plain",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &short_bearer,
+        Vec::new(),
+        None,
+    ) {
+        Ok(_) => panic!("the production host entry accepted a short bearer token"),
+        Err(error) => error,
+    };
+    assert!(
+        error.to_string().contains("bearer"),
+        "the short-bearer refusal must name the bearer token: {error}"
+    );
+
+    let testing = EndpointHostConfig::from_enrollment_for_testing(
+        "endpoint-plain",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &plaintext_dial,
+        Vec::new(),
+        None,
+    );
+    if testing.is_err() {
+        panic!("the testing host entry keeps accepting plaintext links");
+    }
+}
+
+#[tokio::test]
+async fn admission_is_scoped_to_the_enrolled_listener() {
+    let port_a = pick_port();
+    let port_b = pick_port();
+    let bearer_a = token("scope-a");
+    let bearer_b = token("scope-b");
+    let record_a = record_dial_in(
+        format!("127.0.0.1:{port_a}").parse().unwrap(),
+        &bearer_a,
+        &["fsHost"],
+    );
+    let record_b = record_dial_in(
+        format!("127.0.0.1:{port_b}").parse().unwrap(),
+        &bearer_b,
+        &["fsHost"],
+    );
+    let config = config_for(vec![
+        ("endpoint-scope-a", record_a.clone()),
+        ("endpoint-scope-b", record_b.clone()),
+    ]);
+    let kernel = mount_kernel(config).await;
+
+    let crossed = rutis_bridge::websocket::dial(
+        &format!("ws://127.0.0.1:{port_a}/rutis"),
+        "rutis.5",
+        Some(&rutis_bridge::websocket::Credential::Bearer(
+            bearer_b.clone(),
+        )),
+        &rutis_bridge::websocket::Trust::default(),
+        &rutis_bridge::websocket::Limits::default(),
+    )
+    .await;
+    assert!(
+        crossed.is_err(),
+        "endpoint-scope-b's credential was admitted on endpoint-scope-a's listener"
+    );
+    let own = start_endpoint("endpoint-scope-a", &record_a, vec![]);
+    wait_connected(&kernel.registry, "endpoint-scope-a").await;
+
+    own.shutdown().await;
+    kernel.shutdown().await;
+}
+
 type Frame = serde_json::Value;
 
 struct WireProbe {
@@ -643,6 +1706,9 @@ impl WireProbe {
         Self::from_channel(endpoint, channel)
     }
 
+    fn accepted_as_kernel(kernel_id: &str, channel: rutis_bridge::channel::Channel) -> Self {
+        Self::from_channel(kernel_id, channel)
+    }
 
     fn from_channel(endpoint: &str, channel: rutis_bridge::channel::Channel) -> Self {
         let rutis_bridge::channel::Channel {
@@ -691,6 +1757,15 @@ impl WireProbe {
             .map_err(|error| format!("the write failed: {error}"))
     }
 
+    fn write_batch(&self, frames: &[serde_json::Value]) -> Result<(), String> {
+        let mut guard = self.sender.lock().unwrap();
+        for frame in frames {
+            guard
+                .send(&serde_json::to_vec(frame).unwrap())
+                .map_err(|error| format!("the write failed: {error}"))?;
+        }
+        Ok(())
+    }
 
     fn hello(&self) -> serde_json::Value {
         json!({
@@ -818,6 +1893,21 @@ impl WireProbe {
         })
     }
 
+    fn send_call_with_args(
+        &self,
+        reference: u64,
+        args: Vec<serde_json::Value>,
+    ) -> (String, Result<(), String>) {
+        let id = self.invoke_id();
+        let written = self.write(json!({
+            "op": "call",
+            "id": id,
+            "path": [],
+            "reference": reference,
+            "args": {"type": "list", "value": args}
+        }));
+        (id, written)
+    }
 
     fn tagged_data(data: serde_json::Value) -> serde_json::Value {
         json!({"type": "data", "value": data})
@@ -904,6 +1994,7 @@ impl WireProbe {
         self.closer.close(rutis_bridge::channel::Close::Done);
     }
 }
+
 impl WireProbe {
     async fn read_until(
         &mut self,
@@ -939,7 +2030,43 @@ impl WireProbe {
         }
     }
 
+    fn announced_method_reference(frame: &Frame, name: &str, method: &str) -> Option<u64> {
+        if frame.get("op").and_then(|op| op.as_str()) != Some("invoke")
+            || frame.get("method").and_then(|m| m.as_str()) != Some("services.announce")
+        {
+            return None;
+        }
+        let list = frame.pointer("/args/value")?.as_array()?;
+        for entry in list {
+            if entry.pointer("/value/name/value") != Some(&json!(name)) {
+                continue;
+            }
+            if let Some(reference) = entry
+                .pointer("/value/service/value")
+                .and_then(|methods| methods.get(method))
+                .and_then(|m| m.pointer("/value/id"))
+                .and_then(|id| id.as_u64())
+            {
+                return Some(reference);
+            }
+        }
+        None
+    }
 
+    fn announces(frame: &Frame, name: &str) -> bool {
+        frame.get("op").and_then(|op| op.as_str()) == Some("invoke")
+            && frame.get("method").and_then(|m| m.as_str()) == Some("services.announce")
+            && frame
+                .pointer("/args/value")
+                .and_then(|list| list.as_array())
+                .is_some_and(|list| {
+                    list.iter().any(|entry| {
+                        entry
+                            .pointer("/value/name/value")
+                            .is_some_and(|n| n == &json!(name))
+                    })
+                })
+    }
 
     fn replies_to(frame: &Frame, id: &str) -> bool {
         let op = frame.get("op").and_then(|op| op.as_str());
@@ -990,6 +2117,156 @@ impl WireProbe {
         names
     }
 
+    async fn announced(&mut self, name: &str, within: Duration) -> Option<Frame> {
+        let wanted = name.to_owned();
+        self.read_until(within, true, move |frame| Self::announces(frame, &wanted))
+            .await
+    }
+}
+
+struct ProbeKernel {
+    addr: SocketAddr,
+    accept_rx: tokio::sync::mpsc::UnboundedReceiver<rutis_bridge::channel::Channel>,
+    _listener: rutis_bridge::websocket::Listener,
+}
+
+fn start_probe_kernel(bearer: &str) -> ProbeKernel {
+    let config = rutis_bridge::websocket::ListenerConfig::new(
+        "probe-kernel",
+        "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
+    );
+    let (accept_tx, accept_rx) = tokio::sync::mpsc::unbounded_channel();
+    let expected = bearer.to_owned();
+    let listener = rutis_bridge::websocket::listen(
+        &config,
+        &rutis_bridge::websocket::Limits::default(),
+        Arc::new(move |upgrade| {
+            if upgrade.bearer != Some(expected.as_str()) {
+                return Err(rutis_bridge::websocket::Refused::Forbidden(
+                    "the probe kernel admits exactly one bearer".into(),
+                ));
+            }
+            let accept_tx = accept_tx.clone();
+            Ok(rutis_bridge::websocket::Admitted {
+                protocol: "rutis.5".into(),
+                deliver: Box::new(move |channel| {
+                    let _ = accept_tx.send(channel);
+                }),
+            })
+        }),
+    )
+    .expect("the probe kernel listener must bind");
+    let addr = listener.local_addr();
+    ProbeKernel {
+        addr,
+        accept_rx,
+        _listener: listener,
+    }
+}
+
+impl ProbeKernel {
+    async fn accept(&mut self, within: Duration) -> rutis_bridge::channel::Channel {
+        tokio::time::timeout(within, self.accept_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no connection reached the probe kernel in {within:?}"))
+            .expect("the probe kernel stopped accepting")
+    }
+
+    async fn accept_in(&mut self, within: Duration) -> Option<tokio::time::Instant> {
+        match tokio::time::timeout(within, self.accept_rx.recv()).await {
+            Ok(Some(_channel)) => Some(tokio::time::Instant::now()),
+            _ => None,
+        }
+    }
+
+    fn url(&self) -> String {
+        format!("ws://{}/rutis", self.addr)
+    }
+}
+
+#[tokio::test]
+async fn mid_admission_connections_die_with_the_host() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("midadmission");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: format!("ws://127.0.0.1:{port}/rutis"),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer.clone())),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec![],
+    };
+    let endpoint = start_endpoint("endpoint-mid", &record, vec![]);
+
+    let mut probe = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let dial = rutis_bridge::websocket::dial(
+                &format!("ws://127.0.0.1:{port}/rutis"),
+                "rutis.5",
+                Some(&rutis_bridge::websocket::Credential::Bearer(bearer.clone())),
+                &rutis_bridge::websocket::Trust::default(),
+                &rutis_bridge::websocket::Limits::default(),
+            )
+            .await;
+            match dial {
+                Ok(channel) => {
+                    break WireProbe::accepted_as_kernel(KERNEL_ID, channel);
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(30)).await,
+            }
+        }
+    })
+    .await
+    .expect("the endpoint listener never came up");
+
+    let hello = probe
+        .read_until(Duration::from_secs(5), false, |frame| {
+            frame.get("op").and_then(|op| op.as_str()) == Some("hello")
+        })
+        .await
+        .expect("the endpoint generation never greeted");
+    assert_eq!(
+        hello.get("endpoint").and_then(|id| id.as_str()),
+        Some("endpoint-mid")
+    );
+
+    assert!(
+        endpoint.shutdown().await,
+        "the endpoint host did not stop cleanly"
+    );
+
+    let written = probe.write_batch(&[
+        probe.hello(),
+        json!({
+            "op": "invoke",
+            "id": format!("{KERNEL_ID}:99"),
+            "path": [],
+            "target": "no-such-target",
+            "method": "no-such-method",
+            "args": {"type": "list", "value": []}
+        }),
+    ]);
+    let survived = if written.is_ok() {
+        probe
+            .read_until(Duration::from_secs(4), true, |frame| {
+                frame.get("op").and_then(|op| op.as_str()) == Some("throw")
+                    || (frame.get("op").and_then(|op| op.as_str()) == Some("invoke")
+                        && frame.get("method").and_then(|method| method.as_str())
+                            == Some("link.offers"))
+            })
+            .await
+    } else {
+        None
+    };
+    assert!(
+        survived.is_none(),
+        "a mid-admission connection outlived its host: {survived:?}"
+    );
+    probe.close();
 }
 
 #[tokio::test]
@@ -1403,6 +2680,362 @@ async fn kernel_connects_configurations_validate_their_tls_roles() {
 }
 
 #[tokio::test]
+async fn kernel_connects_binds_a_dns_name_by_its_port() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("dnsname");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: format!("ws://localhost:{port}/rutis"),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer.clone())),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["hostPlatform".to_owned()],
+    };
+    let endpoint = start_endpoint("endpoint-dns", &record, vec![]);
+
+    let config = config_for(vec![("endpoint-dns", record)]);
+    let kernel = mount_kernel(config).await;
+    wait_connected(&kernel.registry, "endpoint-dns").await;
+
+    let info: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-dns",
+        "hostPlatform",
+        "info",
+        json!([]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        info.get("os").is_some(),
+        "hostPlatform did not answer over the dns-named link: {info:?}"
+    );
+
+    endpoint.shutdown().await;
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn kernel_connects_ignores_the_query_in_the_dial_path() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("query");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: format!("ws://127.0.0.1:{port}/rutis?enrollment=v1"),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer)),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["hostPlatform".to_owned()],
+    };
+    let endpoint = start_endpoint("endpoint-query", &record, vec![]);
+
+    let config = config_for(vec![("endpoint-query", record)]);
+    let kernel = mount_kernel(config).await;
+    wait_connected(&kernel.registry, "endpoint-query").await;
+
+    let info: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-query",
+        "hostPlatform",
+        "info",
+        json!([]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        info.get("os").is_some(),
+        "hostPlatform did not answer over the query-carrying link: {info:?}"
+    );
+
+    endpoint.shutdown().await;
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn kernel_connects_accepts_query_without_explicit_path() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("query-no-path");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: "ws://127.0.0.1:5010?mode=local".to_owned(),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer)),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["hostPlatform".to_owned()],
+    };
+    let mut host_config = EndpointHostConfig::from_enrollment_for_testing(
+        "endpoint-query-root",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &record,
+        vec![],
+        None,
+    )
+    .unwrap_or_else(|error| panic!("query-only dial URL failed enrollment parsing: {error}"));
+    let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    assert_eq!(
+        host_config.listen_path(),
+        Some("/"),
+        "query-only dial URL must serve the root path"
+    );
+    host_config
+        .override_listen_bind(bind)
+        .expect("the enrollment is kernelConnects");
+    let stop = CancellationToken::new();
+    let stopping = stop.clone();
+    let host = tokio::spawn(async move { run_endpoint_host(host_config, stopping).await });
+
+    let mut dialing = record.clone();
+    if let LinkDirection::KernelConnects(dial_out) = &mut dialing.link {
+        dial_out.dial = format!("ws://127.0.0.1:{port}?mode=local");
+    }
+    let config = config_for(vec![("endpoint-query-root", dialing)]);
+    let kernel = mount_kernel(config).await;
+    wait_connected(&kernel.registry, "endpoint-query-root").await;
+
+    let info: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-query-root",
+        "hostPlatform",
+        "info",
+        json!([]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        info.get("os").is_some(),
+        "hostPlatform did not answer over the query-only root link: {info:?}"
+    );
+
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(15), host)
+        .await
+        .expect("the endpoint host never returned")
+        .expect("the endpoint host task panicked")
+        .expect("the endpoint host failed");
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_listen_override_needs_no_resolution_of_the_enrollment_name() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("override");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: "ws://endpoint name only the kernel resolves:4471/rutis".to_owned(),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer.clone())),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec!["hostPlatform".to_owned()],
+    };
+
+    let mut host_config = EndpointHostConfig::from_enrollment_for_testing(
+        "endpoint-override",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &record,
+        vec![],
+        None,
+    )
+    .unwrap_or_else(|error| {
+        panic!("an unresolvable enrollment name failed configuration reading: {error}")
+    });
+
+    let bind: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    host_config
+        .override_listen_bind(bind)
+        .expect("the enrollment is kernelConnects");
+
+    let stop = CancellationToken::new();
+    let stopping = stop.clone();
+    let host = tokio::spawn(async move { run_endpoint_host(host_config, stopping).await });
+
+    let mut dialing = record.clone();
+    if let LinkDirection::KernelConnects(dial_out) = &mut dialing.link {
+        dial_out.dial = format!("ws://127.0.0.1:{port}/rutis");
+    }
+    let config = config_for(vec![("endpoint-override", dialing)]);
+    let kernel = mount_kernel(config).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let connected = kernel.registry.statuses().iter().any(|status| {
+                status.endpoint == "endpoint-override"
+                    && status.status == ConnectionStatus::Connected
+            });
+            if connected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the override-bound listener never connected"));
+
+    stop.cancel();
+    tokio::time::timeout(Duration::from_secs(15), host)
+        .await
+        .expect("the endpoint host never returned")
+        .expect("the endpoint host task panicked")
+        .expect("the endpoint host failed");
+    kernel.shutdown().await;
+}
+
+struct HoneypotServer {
+    port: u16,
+    hits: Arc<AtomicU64>,
+    _listener: std::net::TcpListener,
+}
+
+fn start_honeypot(status: u16, body: &str) -> HoneypotServer {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(AtomicU64::new(0));
+    let served = hits.clone();
+    let body = body.to_owned();
+    let thread_listener = listener.try_clone().unwrap();
+    std::thread::spawn(move || {
+        loop {
+            match thread_listener.accept() {
+                Ok((mut stream, _)) => {
+                    served.fetch_add(1, Ordering::SeqCst);
+                    let body = body.clone();
+                    std::thread::spawn(move || {
+                        use std::io::{Read, Write};
+                        let mut buffer = [0u8; 8192];
+                        let mut read = 0;
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                        while read < buffer.len() {
+                            match stream.read(&mut buffer[read..]) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    read += n;
+                                    if buffer[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let response = format!(
+                            "HTTP/1.1 {status} Refused\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes());
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    HoneypotServer {
+        port,
+        hits,
+        _listener: listener,
+    }
+}
+
+#[tokio::test]
+async fn refused_upgrades_never_log_the_far_end_body() {
+    let log_start = captured_log().len();
+
+    let incompatible = start_honeypot(426, "HONEYPOT-INCOMPATIBLE-upgrade-your-node");
+    let retryable = start_honeypot(503, "HONEYPOT-RETRYABLE-internal-details");
+
+    let lines_with = |needles: &[&str]| {
+        let logged = captured_log();
+        let delta = &logged[log_start.min(logged.len())..];
+        delta
+            .lines()
+            .filter(|line| needles.iter().all(|needle| line.contains(needle)))
+            .count()
+    };
+
+    for (honeypot, class) in [(&incompatible, "incompatible"), (&retryable, "retryable")] {
+        let bearer = token("honeypot");
+        let listen: SocketAddr = format!("127.0.0.1:{}", honeypot.port).parse().unwrap();
+        let record = record_dial_in(listen, &bearer, &[]);
+        let endpoint = start_endpoint("endpoint-honeypot", &record, vec![]);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while honeypot.hits.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the endpoint never dialed the honeypot");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while lines_with(&["endpoint cannot reach its kernel", class]) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the endpoint direction's refused upgrade was never logged");
+        endpoint.shutdown().await;
+    }
+
+    for (tag, honeypot, class) in [
+        ("k426", &incompatible, "incompatible"),
+        ("k503", &retryable, "retryable"),
+    ] {
+        let bearer = token(tag);
+        let record = EndpointRecord {
+            link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+                dial: format!("ws://127.0.0.1:{}/rutis", honeypot.port),
+                tls: None,
+                credentials: Some(Credentials::BearerToken(bearer)),
+                reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+                client_certificate: None,
+                client_key: None,
+            }),
+            exports: vec![],
+        };
+        let config = config_for(vec![(format!("endpoint-honeypot-{tag}"), record)]);
+        let baseline = honeypot.hits.load(Ordering::SeqCst);
+        let kernel = mount_kernel(config).await;
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while honeypot.hits.load(Ordering::SeqCst) == baseline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the kernel never dialed the honeypot");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while lines_with(&["endpoint dial failed", class]) == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the kernel direction's refused upgrade was never logged");
+        kernel.shutdown().await;
+    }
+
+    let logged = captured_log();
+    let delta = &logged[log_start.min(logged.len())..];
+    for needle in ["HONEYPOT-INCOMPATIBLE", "HONEYPOT-RETRYABLE"] {
+        assert!(
+            !delta.contains(needle),
+            "the far end's refusal body reached the log: {needle}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn wildcard_readiness_at_the_deadline_is_decided_by_the_facts() {
     tracing_log();
     let port = pick_port();
@@ -1664,4 +3297,494 @@ async fn wildcard_enrollment_connects_only_when_every_export_arrived() {
 
     probe.close();
     kernel.shutdown().await;
+}
+
+#[tokio::test]
+async fn wildcard_exports_are_ready_when_the_link_connects() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("wildcard");
+    let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let record = record_dial_in(listen, &bearer, &["*"]);
+    let config = config_for(vec![("endpoint-wildcard", record.clone())]);
+    let kernel = mount_kernel(config).await;
+    let root_dir = tempdir("fs-wildcard");
+    std::fs::write(root_dir.join("seed.txt"), "hello wildcard").unwrap();
+    let endpoint = start_endpoint("endpoint-wildcard", &record, vec![root_dir.clone()]);
+    wait_connected(&kernel.registry, "endpoint-wildcard").await;
+
+    let read: Result<Value, _> = invoke_exported(
+        &kernel.registry,
+        "endpoint-wildcard",
+        "fsHost",
+        "read",
+        (json!({ "path": format!("{}/seed.txt", root_dir.display()) }),),
+    )
+    .await;
+    assert!(
+        read.is_ok(),
+        "fsHost was not ready when the link went Connected: {read:?}"
+    );
+    let info: Result<Value, _> = invoke_exported(
+        &kernel.registry,
+        "endpoint-wildcard",
+        "hostPlatform",
+        "info",
+        json!([]),
+    )
+    .await;
+    assert!(
+        info.is_ok(),
+        "hostPlatform was not ready when the link went Connected: {info:?}"
+    );
+
+    endpoint.shutdown().await;
+    kernel.shutdown().await;
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn flapping_links_escalate_backoff_regardless_of_teardown() {
+    tracing_log();
+    let bearer = token("backoff");
+    let mut probe_kernel = start_probe_kernel(&bearer);
+    let listen = probe_kernel
+        .url()
+        .replace("ws://", "")
+        .replace("/rutis", "");
+    let record = EndpointRecord {
+        link: LinkDirection::EndpointConnects(EndpointDialIn {
+            listen,
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer.clone())),
+        }),
+        exports: vec!["hostPlatform".to_owned()],
+    };
+    let root_dir = tempdir("fs-backoff");
+    let endpoint = start_endpoint("endpoint-backoff", &record, vec![root_dir.clone()]);
+
+    async fn flap_once(
+        probe_kernel: &mut ProbeKernel,
+        work: &Path,
+        flap: usize,
+        hold: Duration,
+    ) -> tokio::time::Instant {
+        let channel = probe_kernel.accept(Duration::from_secs(25)).await;
+        let mut probe = WireProbe::accepted_as_kernel(KERNEL_ID, channel);
+        probe.send_hello();
+        probe.send_service_offers();
+        let announce = probe
+            .announced("hostPlatform", Duration::from_secs(8))
+            .await
+            .unwrap_or_else(|| panic!("flap {flap}: hostPlatform was never announced"));
+        let spawn_reference =
+            WireProbe::announced_method_reference(&announce, "hostPlatform", "spawn")
+                .unwrap_or_else(|| panic!("flap {flap}: the announce carried no spawn reference"));
+        let tree = slow_process_tree(work);
+        let cancelled_reference = probe.next_reference.fetch_add(1, Ordering::SeqCst);
+        let (call, written) = probe.send_call_with_args(
+            spawn_reference,
+            vec![
+                WireProbe::tagged_data(json!({
+                    "taskId": format!("flap-{flap}"),
+                    "command": format!("sh {}", tree.script),
+                    "cwd": work.to_string_lossy(),
+                    "workspace": work.to_string_lossy(),
+                    "roots": [work.to_string_lossy()],
+                    "outputDir": work.to_string_lossy(),
+                    "confine": "none"
+                })),
+                WireProbe::reference_value(cancelled_reference),
+            ],
+        );
+        written
+            .unwrap_or_else(|error| panic!("flap {flap}: the spawn call never went out: {error}"));
+        let reply = probe
+            .settle_invoke(&call, Duration::from_secs(8))
+            .await
+            .unwrap_or_else(|| panic!("flap {flap}: the spawn call never settled"));
+        assert_eq!(
+            reply.get("op").and_then(|op| op.as_str()),
+            Some("return"),
+            "flap {flap}: the spawn call was thrown, the session never served: {reply:?}"
+        );
+        wait_tree_present(&tree, "the flap's sleeper").await;
+        tokio::time::sleep(hold).await;
+        probe.close();
+        tokio::time::Instant::now()
+    }
+
+    let mut flap_end = tokio::time::Instant::now();
+    for flap in 1..=3 {
+        flap_end = flap_once(
+            &mut probe_kernel,
+            &root_dir,
+            flap,
+            Duration::from_millis(300),
+        )
+        .await;
+    }
+    let connected = probe_kernel.accept_in(Duration::from_secs(25)).await;
+    let arrived = connected.expect("the endpoint stopped reconnecting after its flaps");
+    let earliest_correct = flap_end + Duration::from_millis(4_500);
+    assert!(
+        arrived >= earliest_correct,
+        "the fourth dial arrived {:?} after the third flap ended: the backoff did not escalate across three flaps — the slow teardown counted into the links' lifetimes (escalated timing: teardown ~2 s plus 4 s of backoff)",
+        arrived.duration_since(flap_end),
+    );
+
+    let healthy_end = flap_once(
+        &mut probe_kernel,
+        &root_dir,
+        4,
+        Duration::from_millis(1_400),
+    )
+    .await;
+    let connected = probe_kernel.accept_in(Duration::from_secs(25)).await;
+    let arrived = connected.expect("the endpoint stopped reconnecting after a healthy link");
+    let since_drop = arrived.duration_since(healthy_end);
+    assert!(
+        since_drop < Duration::from_secs(5),
+        "the dial after a healthy link arrived {since_drop:?} after it ended: the backoff never reset (a healthy link redials at teardown ~2 s plus the one-second base)"
+    );
+
+    endpoint.shutdown().await;
+}
+
+struct ReleaseHostHolds {
+    deliver: Arc<dim_app_server::endpoint::host::ListenerDeliverHold>,
+    drain: Arc<dim_app_server::endpoint::host::HostHold>,
+    stop: CancellationToken,
+}
+
+impl Drop for ReleaseHostHolds {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.deliver.release();
+        self.drain.release();
+    }
+}
+
+#[tokio::test]
+async fn post_cancel_delivery_before_drain_creates_no_root_or_task() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("late-deliver");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: format!("ws://127.0.0.1:{port}/rutis"),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer.clone())),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec![],
+    };
+    let host_config = EndpointHostConfig::from_enrollment_for_testing(
+        "endpoint-late-deliver",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &record,
+        vec![],
+        None,
+    )
+    .unwrap();
+    let deliver_hold = host_config.hold_next_listener_deliver();
+    let drain_hold = host_config.hold_next_listener_drain();
+    let counters = host_config.listener_counters();
+    let stop = CancellationToken::new();
+    let host_stop = stop.clone();
+    let host_task = tokio::spawn(async move { run_endpoint_host(host_config, host_stop).await });
+
+    let _cleanup = ReleaseHostHolds {
+        deliver: deliver_hold.clone(),
+        drain: drain_hold.clone(),
+        stop: stop.clone(),
+    };
+
+    let url = format!("ws://127.0.0.1:{port}/rutis");
+    let credential = rutis_bridge::websocket::Credential::Bearer(bearer);
+    let dial_url = url.clone();
+    let dial_credential = credential.clone();
+    let dial_task = tokio::spawn(async move {
+        let mut last_error = None;
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match rutis_bridge::websocket::dial(
+                    &dial_url,
+                    "rutis.5",
+                    Some(&dial_credential),
+                    &rutis_bridge::websocket::Trust::default(),
+                    &rutis_bridge::websocket::Limits::default(),
+                )
+                .await
+                {
+                    Ok(channel) => break WireProbe::accepted_as_kernel(KERNEL_ID, channel),
+                    Err(error) => {
+                        last_error = Some(error.to_string());
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("endpoint listener never accepted the connection (last_error={last_error:?})")
+        })
+    });
+
+    tokio::time::timeout(TIMEOUT, deliver_hold.reached())
+        .await
+        .expect("deliver callback never reached its pre-insert hold");
+
+    stop.cancel();
+    tokio::time::timeout(TIMEOUT, drain_hold.reached())
+        .await
+        .expect("listener stop never reached its pre-drain hold");
+
+    deliver_hold.release();
+    tokio::time::timeout(TIMEOUT, deliver_hold.completed())
+        .await
+        .expect("deliver callback never finished after release");
+
+    let mut probe = tokio::time::timeout(TIMEOUT, dial_task)
+        .await
+        .expect("dial task never returned after deliver release")
+        .expect("dial task panicked");
+
+    let roots = counters.roots_created();
+    let tasks = counters.tasks_spawned();
+    let greeted = probe
+        .read_until(Duration::from_secs(3), false, |frame| {
+            frame.get("op").and_then(|op| op.as_str()) == Some("hello")
+        })
+        .await;
+    let closed = greeted.is_none() && probe.wait_wire_closed(Duration::from_secs(3)).await;
+
+    let post_cancel_admitted = match rutis_bridge::websocket::dial(
+        &url,
+        "rutis.5",
+        Some(&credential),
+        &rutis_bridge::websocket::Trust::default(),
+        &rutis_bridge::websocket::Limits::default(),
+    )
+    .await
+    {
+        Ok(channel) => {
+            channel.closer.close(rutis_bridge::channel::Close::Done);
+            true
+        }
+        Err(_) => false,
+    };
+
+    drain_hold.release();
+    let stopped = tokio::time::timeout(Duration::from_secs(15), host_task)
+        .await
+        .expect("endpoint host never exited after drain release")
+        .expect("endpoint host task panicked");
+    probe.close();
+
+    assert_eq!(
+        (roots, tasks),
+        (0, 0),
+        "post-cancel delivery before drain created generation state (roots={roots}, tasks={tasks})"
+    );
+    assert!(
+        greeted.is_none(),
+        "post-cancel delivery before drain greeted on the wire: {greeted:?}"
+    );
+    assert!(
+        closed,
+        "post-cancel delivery before drain did not close the rejected channel"
+    );
+    assert!(
+        !post_cancel_admitted,
+        "listener admit accepted a new upgrade after stop cancellation"
+    );
+    assert!(
+        stopped.is_ok(),
+        "endpoint host did not stop cleanly: {stopped:?}"
+    );
+}
+
+struct ReleasePublishHolds {
+    publish: Arc<dim_app_server::endpoint::host::HostHold>,
+    drain: Arc<dim_app_server::endpoint::host::HostHold>,
+    stop: CancellationToken,
+}
+
+impl Drop for ReleasePublishHolds {
+    fn drop(&mut self) {
+        self.stop.cancel();
+        self.publish.release();
+        self.drain.release();
+    }
+}
+
+#[tokio::test]
+async fn post_admission_cancel_before_publish_skips_publication_and_reclaims_root() {
+    tracing_log();
+    let port = pick_port();
+    let bearer = token("cancel-before-publish");
+    let record = EndpointRecord {
+        link: LinkDirection::KernelConnects(dim_app_server::endpoint::config::KernelDialOut {
+            dial: format!("ws://127.0.0.1:{port}/rutis"),
+            tls: None,
+            credentials: Some(Credentials::BearerToken(bearer.clone())),
+            reconnect: dim_app_server::endpoint::config::ReconnectConfig::default(),
+            client_certificate: None,
+            client_key: None,
+        }),
+        exports: vec![],
+    };
+    let host_config = EndpointHostConfig::from_enrollment_for_testing(
+        "endpoint-cancel-publish",
+        PeerId::new(KERNEL_ID).unwrap(),
+        &record,
+        vec![],
+        None,
+    )
+    .unwrap();
+    let publish_hold = host_config.hold_listener_publish(2);
+    let drain_hold = host_config.hold_next_listener_drain();
+    let counters = host_config.listener_counters();
+    let stop = CancellationToken::new();
+    let host_stop = stop.clone();
+    let host_task = tokio::spawn(async move { run_endpoint_host(host_config, host_stop).await });
+
+    let _cleanup = ReleasePublishHolds {
+        publish: publish_hold.clone(),
+        drain: drain_hold.clone(),
+        stop: stop.clone(),
+    };
+
+    let url = format!("ws://127.0.0.1:{port}/rutis");
+    let credential = rutis_bridge::websocket::Credential::Bearer(bearer);
+
+    let dial_probe = |url: String, credential: rutis_bridge::websocket::Credential| async move {
+        let mut last_error = None;
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                match rutis_bridge::websocket::dial(
+                    &url,
+                    "rutis.5",
+                    Some(&credential),
+                    &rutis_bridge::websocket::Trust::default(),
+                    &rutis_bridge::websocket::Limits::default(),
+                )
+                .await
+                {
+                    Ok(channel) => break WireProbe::accepted_as_kernel(KERNEL_ID, channel),
+                    Err(error) => {
+                        last_error = Some(error.to_string());
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("endpoint listener never accepted connection (last_error={last_error:?})")
+        })
+    };
+
+    let mut probe_1 = dial_probe(url.clone(), credential.clone()).await;
+    let hello_1 = probe_1
+        .read_until(Duration::from_secs(5), false, |frame| {
+            frame.get("op").and_then(|op| op.as_str()) == Some("hello")
+        })
+        .await
+        .expect("generation 1 never greeted");
+    assert_eq!(
+        hello_1.get("endpoint").and_then(|id| id.as_str()),
+        Some("endpoint-cancel-publish")
+    );
+    probe_1.send_hello();
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if counters.published_generations() == vec![1] {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("generation 1 never published");
+
+    let mut probe_2 = dial_probe(url, credential).await;
+    let hello_2 = probe_2
+        .read_until(Duration::from_secs(5), false, |frame| {
+            frame.get("op").and_then(|op| op.as_str()) == Some("hello")
+        })
+        .await
+        .expect("generation 2 never greeted");
+    assert_eq!(
+        hello_2.get("endpoint").and_then(|id| id.as_str()),
+        Some("endpoint-cancel-publish")
+    );
+    probe_2.send_hello();
+
+    tokio::time::timeout(TIMEOUT, publish_hold.reached())
+        .await
+        .expect("generation 2 never reached pre-publish hold after admission");
+    assert_eq!(counters.published_generations(), vec![1]);
+    assert!(counters.replaced_generations().is_empty());
+
+    stop.cancel();
+    publish_hold.release();
+
+    tokio::time::timeout(TIMEOUT, publish_hold.completed())
+        .await
+        .expect("generation 2 never completed publish branch after release");
+    tokio::time::timeout(TIMEOUT, drain_hold.reached())
+        .await
+        .expect("listener stop never reached pre-drain hold");
+
+    let published_before_drain = counters.published_generations();
+    let replaced_before_drain = counters.replaced_generations();
+    let shutdown_before_drain = counters.shutdown_generations();
+    let probe_2_closed_before_drain = probe_2.wait_wire_closed(Duration::from_secs(3)).await;
+
+    drain_hold.release();
+    let stopped = tokio::time::timeout(Duration::from_secs(15), host_task)
+        .await
+        .expect("endpoint host never exited after drain release")
+        .expect("endpoint host task panicked");
+    let probe_1_closed = probe_1.wait_wire_closed(Duration::from_secs(3)).await;
+    probe_1.close();
+    probe_2.close();
+
+    assert_eq!(
+        published_before_drain,
+        vec![1],
+        "post-admission cancellation before publish still published generation 2"
+    );
+    assert!(
+        replaced_before_drain.is_empty(),
+        "post-admission cancellation before publish replaced generation 1: {replaced_before_drain:?}"
+    );
+    assert!(
+        shutdown_before_drain.contains(&2),
+        "rejected generation 2 root was not reclaimed before drain: {shutdown_before_drain:?}"
+    );
+    assert!(
+        probe_2_closed_before_drain,
+        "rejected generation 2 wire was not closed before drain"
+    );
+    assert!(
+        stopped.is_ok(),
+        "endpoint host did not stop cleanly: {stopped:?}"
+    );
+    assert!(
+        probe_1_closed,
+        "generation 1 wire was not closed during host stop"
+    );
+    assert_eq!(counters.roots_created(), 2);
+    let mut all_shutdown = counters.shutdown_generations();
+    all_shutdown.sort_unstable();
+    assert_eq!(
+        all_shutdown,
+        vec![1, 2],
+        "not all built generation roots were reclaimed by host exit"
+    );
 }
