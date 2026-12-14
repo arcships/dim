@@ -2338,6 +2338,10 @@ async fn postgres_cancelled_reads_stop_their_sql_before_answering() {
     use tokio_util::sync::CancellationToken;
     async fn waiting(locker: &tokio_postgres::Client, table: &str) -> usize {
         locker
+            .simple_query("SELECT pg_stat_clear_snapshot()")
+            .await
+            .unwrap();
+        locker
             .query(
                 "SELECT pid FROM pg_stat_activity WHERE pid <> pg_backend_pid() \
                  AND state = 'active' AND wait_event_type = 'Lock' AND query LIKE $1",
