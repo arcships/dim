@@ -87,6 +87,16 @@ fn record_dial_in(listen: SocketAddr, bearer: &str, exports: &[&str]) -> Endpoin
     }
 }
 
+fn kernel_mount_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn endpoint_settings_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn config_for(records: Vec<(impl Into<String>, EndpointRecord)>) -> EndpointsConfig {
     EndpointsConfig::new_for_testing(
         records
@@ -104,6 +114,7 @@ struct Kernel {
 }
 
 async fn mount_kernel(config: EndpointsConfig) -> Kernel {
+    let _serial = kernel_mount_lock().lock().await;
     let root = Ctx::root().unwrap();
     let kernel_id = PeerId::new(KERNEL_ID).unwrap();
     let (plugin, registry) = EndpointLinkPlugin::new(kernel_id, config);
@@ -139,7 +150,7 @@ fn start_endpoint_with_certificate(
     certificate: Option<(&std::path::PathBuf, &std::path::PathBuf)>,
 ) -> Endpoint {
     let dir = tempdir(endpoint);
-    let config = EndpointHostConfig::from_enrollment_for_testing(
+    let mut config = EndpointHostConfig::from_enrollment_for_testing(
         endpoint,
         PeerId::new(KERNEL_ID).unwrap(),
         record,
@@ -147,6 +158,14 @@ fn start_endpoint_with_certificate(
         certificate,
     )
     .unwrap();
+    let home = dir.join("settings");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("execution.json"),
+        r#"{"sandbox": true, "network": true, "env": []}"#,
+    )
+    .unwrap();
+    config.home = Some(home);
     let stop = CancellationToken::new();
     let stopping = stop.clone();
     let task = tokio::spawn(async move { run_endpoint_host(config, stopping).await });
@@ -211,6 +230,113 @@ impl Kernel {
         drop(self.view);
         self.root.shutdown().await.ok();
     }
+}
+
+fn start_endpoint_with_home(
+    endpoint: &str,
+    record: &EndpointRecord,
+    roots: Vec<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+) -> Endpoint {
+    let dir = tempdir(endpoint);
+    let mut config = EndpointHostConfig::from_enrollment_for_testing(
+        endpoint,
+        PeerId::new(KERNEL_ID).unwrap(),
+        record,
+        roots,
+        None,
+    )
+    .unwrap();
+    config.home = home;
+    let stop = CancellationToken::new();
+    let stopping = stop.clone();
+    let task = tokio::spawn(async move { run_endpoint_host(config, stopping).await });
+    Endpoint {
+        stop,
+        task,
+        _dir: dir,
+    }
+}
+
+struct TempTree(std::path::PathBuf);
+
+impl TempTree {
+    fn new(tag: &str) -> Self {
+        Self(tempdir(tag))
+    }
+}
+
+impl std::ops::Deref for TempTree {
+    type Target = std::path::PathBuf;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for TempTree {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn spawn_args(
+    work: &std::path::Path,
+    task: &str,
+    command: &str,
+    extra: serde_json::Map<String, Value>,
+) -> (Value, rutis_bridge::session::Dynamic) {
+    let mut input = serde_json::json!({
+        "taskId": task,
+        "command": command,
+        "cwd": work.to_string_lossy(),
+        "workspace": work.to_string_lossy(),
+        "roots": [work.to_string_lossy()],
+        "outputDir": work.to_string_lossy(),
+        "confine": "none"
+    });
+    if let Value::Object(object) = &mut input {
+        for (key, value) in extra {
+            object.insert(key, value);
+        }
+    }
+    (input, never_cancelled())
+}
+
+async fn spawn_and_wait(
+    registry: &EndpointRegistry,
+    endpoint: &str,
+    work: &std::path::Path,
+    task: &str,
+    command: &str,
+) -> Value {
+    let args = spawn_args(work, task, command, Default::default());
+    let _: Value = invoke_exported(registry, endpoint, "hostPlatform", "spawn", args)
+        .await
+        .unwrap();
+    invoke_exported(
+        registry,
+        endpoint,
+        "hostPlatform",
+        "wait",
+        (
+            json!({ "taskId": task, "timeoutMs": 30_000 }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap()
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn endpoint_settings_home(switches: &str) -> std::path::PathBuf {
+    let home = tempdir("settings-home");
+    std::fs::write(home.join("execution.json"), switches).unwrap();
+    home
 }
 
 #[tokio::test]
@@ -3945,4 +4071,714 @@ async fn post_admission_cancel_before_publish_skips_publication_and_reclaims_roo
         vec![1, 2],
         "not all built generation roots were reclaimed by host exit"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[cfg(unix)]
+async fn remote_workspace_operations_and_execution_flows() {
+    tracing_log();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/endpoint_tls");
+    let tls = dim_app_server::endpoint::config::TlsConfig {
+        certificate: Some(fixtures.join("server.pem")),
+        private_key: Some(fixtures.join("server-key.pem")),
+        ca: Some(fixtures.join("ca.pem")),
+        system_roots: Some(false),
+    };
+    let client_der = pem_first_certificate(&std::fs::read(fixtures.join("client.pem")).unwrap());
+    use sha2::Digest;
+    let fingerprint = sha2::Sha256::digest(&client_der)
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(":");
+    let port = pick_port();
+    let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let record = EndpointRecord {
+        link: LinkDirection::EndpointConnects(EndpointDialIn {
+            listen: listen.to_string(),
+            tls: Some(tls),
+            credentials: Some(Credentials::CertificateFingerprint(fingerprint)),
+        }),
+        exports: vec!["fsHost".to_owned(), "hostPlatform".to_owned()],
+    };
+    let config = config_for(vec![("endpoint-work", record.clone())]);
+    let kernel = mount_kernel(config).await;
+
+    let root_dir = TempTree::new("fs-workspace");
+    let work = root_dir.join("repo");
+    std::fs::create_dir_all(&work).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&work)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&[
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "initial",
+    ]);
+    let linked = root_dir.join("linked");
+    git(&[
+        "worktree",
+        "add",
+        "--detach",
+        "-q",
+        linked.to_str().unwrap(),
+        "HEAD",
+    ]);
+    let endpoint = start_endpoint_with_certificate(
+        "endpoint-work",
+        &record,
+        vec![(*root_dir).clone()],
+        Some((
+            &fixtures.join("client.pem"),
+            &fixtures.join("client-key.pem"),
+        )),
+    );
+    wait_connected(&kernel.registry, "endpoint-work").await;
+
+    let boundary = json!({
+        "workspace": work.to_string_lossy(),
+        "home": work.to_string_lossy(),
+        "readOnlyRoots": []
+    });
+    let outside = root_dir.join("outside.txt");
+    std::fs::write(&outside, "outside bytes\n").unwrap();
+
+    let resolved: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "fsHost",
+        "resolve",
+        (json!({
+            "path": linked.join("marker").to_string_lossy(),
+            "cwd": work.to_string_lossy(),
+            "workspace": work.to_string_lossy(),
+            "recognize": true
+        }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        resolved["worktree"]["repository"].as_str(),
+        Some(
+            std::fs::canonicalize(work.join(".git"))
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        ),
+        "a linked checkout of the same repository must be recognized: {resolved}"
+    );
+    assert!(resolved["discoveryError"].is_null(), "{resolved}");
+
+    let write: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "fsHost",
+        "workspaceWrite",
+        (json!({
+            "cwd": work.to_string_lossy(),
+            "input": { "path": "notes.txt", "content": "first line\n" },
+            "binding": { "state": "none" },
+            "boundary": boundary
+        }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        write["result"]["isError"],
+        json!(null),
+        "workspace write failed: {write}"
+    );
+    let binding = write["binding"].clone();
+    assert!(
+        binding["rawRevision"].as_array().is_some(),
+        "the write must return a fresh text binding: {write}"
+    );
+
+    let read: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "fsHost",
+        "workspaceRead",
+        (json!({
+            "cwd": work.to_string_lossy(),
+            "input": { "path": "notes.txt" },
+            "boundary": boundary
+        }),),
+    )
+    .await
+    .unwrap();
+    assert!(
+        read["result"]["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("first line")),
+        "workspace read lost its content: {read}"
+    );
+
+    let edit: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "fsHost",
+        "edit",
+        (json!({
+            "cwd": work.to_string_lossy(),
+            "input": {
+                "path": "notes.txt",
+                "edits": [{ "oldText": "first", "newText": "second" }]
+            },
+            "binding": binding,
+            "boundary": boundary
+        }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        edit["result"]["isError"],
+        json!(null),
+        "workspace edit failed: {edit}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(work.join("notes.txt")).unwrap(),
+        "second line\n"
+    );
+
+    let rejected: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "fsHost",
+        "workspaceWrite",
+        (json!({
+            "cwd": work.to_string_lossy(),
+            "input": { "path": outside.to_string_lossy(), "content": "escape\n" },
+            "binding": { "state": "none" },
+            "boundary": boundary
+        }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rejected["result"]["structuredContent"]["code"],
+        json!("outside_file_roots"),
+        "writes outside the workspace boundary must be rejected: {rejected}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside).unwrap(),
+        "outside bytes\n"
+    );
+
+    let crowded = work.join("crowded");
+    std::fs::create_dir_all(&crowded).unwrap();
+    for index in 0..2_000 {
+        std::fs::write(
+            crowded.join(format!("entry-{index:04}.txt")),
+            format!("payload {index}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(crowded.join("needle.txt"), "needle-here\n").unwrap();
+    let glob: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "fsHost",
+        "glob",
+        (json!({
+            "cwd": work.to_string_lossy(),
+            "input": { "pattern": "needle.txt", "path": "crowded" },
+            "boundary": boundary
+        }),),
+    )
+    .await
+    .unwrap();
+    assert!(
+        glob["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("needle.txt")),
+        "glob missed the needle: {glob}"
+    );
+    assert_eq!(glob["isError"], json!(null), "glob errored: {glob}");
+    let grep: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "fsHost",
+        "grep",
+        (json!({
+            "cwd": work.to_string_lossy(),
+            "input": { "pattern": "needle-here", "outputMode": "files", "path": "crowded" },
+            "boundary": boundary
+        }),),
+    )
+    .await
+    .unwrap();
+    assert!(
+        grep["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("needle")),
+        "grep missed the needle over a single call: {grep}"
+    );
+    assert_eq!(grep["isError"], json!(null), "grep errored: {grep}");
+    let mentions: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "fsHost",
+        "mentions",
+        (json!({
+            "cwd": work.to_string_lossy(),
+            "query": "notes",
+            "limit": 10
+        }),),
+    )
+    .await
+    .unwrap();
+    assert!(
+        mentions["candidates"]
+            .as_array()
+            .is_some_and(|candidates| candidates
+                .iter()
+                .any(|candidate| { candidate["relativePath"].as_str() == Some("notes.txt") })),
+        "mentions missed notes.txt: {mentions}"
+    );
+
+    let foreground = spawn_and_wait(
+        &kernel.registry,
+        "endpoint-work",
+        &work,
+        "foreground",
+        "printf foreground-done > fg.txt",
+    )
+    .await;
+    assert_eq!(foreground["exitCode"], json!(0), "{foreground}");
+    assert_eq!(
+        std::fs::read_to_string(work.join("fg.txt")).unwrap(),
+        "foreground-done"
+    );
+
+    let failing = spawn_and_wait(
+        &kernel.registry,
+        "endpoint-work",
+        &work,
+        "failing",
+        "exit 7",
+    )
+    .await;
+    assert_eq!(failing["exitCode"], json!(7), "{failing}");
+
+    let args = spawn_args(
+        &work,
+        "backgrounded",
+        "sleep 0.2; printf bg-done | tee bg.txt",
+        Default::default(),
+    );
+    let _: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "spawn",
+        args,
+    )
+    .await
+    .unwrap();
+    let mut settled = false;
+    let mut output: Value = json!(null);
+    for _ in 0..100 {
+        output = invoke_exported(
+            &kernel.registry,
+            "endpoint-work",
+            "hostPlatform",
+            "output",
+            (json!({ "taskId": "backgrounded" }),),
+        )
+        .await
+        .unwrap();
+        if work.join("bg.txt").exists() {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(settled, "the backgrounded command never produced bg.txt");
+    assert!(
+        output["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("bg-done")),
+        "the backgrounded output must keep the command text: {output}"
+    );
+    assert_eq!(output["truncated"], json!(false), "{output}");
+
+    let args = spawn_args(&work, "hanging", "sleep 60", Default::default());
+    let _: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "spawn",
+        args,
+    )
+    .await
+    .unwrap();
+    let waiting = {
+        let registry = kernel.registry.clone();
+        tokio::spawn(async move {
+            let reply: Result<Value, _> = registry
+                .invoke(
+                    "endpoint-work",
+                    "hostPlatform",
+                    "wait",
+                    (
+                        json!({ "taskId": "hanging", "timeoutMs": 120_000 }),
+                        never_cancelled(),
+                    ),
+                )
+                .await;
+            reply
+        })
+    };
+    let mut alive = false;
+    for _ in 0..40 {
+        let probe: Value = invoke_exported(
+            &kernel.registry,
+            "endpoint-work",
+            "hostPlatform",
+            "output",
+            (json!({ "taskId": "hanging" }),),
+        )
+        .await
+        .unwrap();
+        if probe.is_object() {
+            alive = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(alive, "the hanging task never became observable");
+    let _: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "kill",
+        (json!({ "taskId": "hanging" }),),
+    )
+    .await
+    .unwrap();
+    let waited = tokio::time::timeout(TIMEOUT, waiting)
+        .await
+        .expect("the wait never settled")
+        .expect("the wait task panicked");
+    let waited = waited.expect("the wait call itself must survive a kill: {waited:?}");
+    assert!(
+        matches!(
+            waited["status"].as_str(),
+            Some("signaled" | "cancelled" | "exited")
+        ) && waited["exitCode"].as_i64() != Some(0),
+        "a killed command must settle in a non-clean terminal state: {waited:?}"
+    );
+
+    let shell: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "shell",
+        (json!({
+            "taskId": "pty-shell",
+            "cwd": work.to_string_lossy(),
+            "workspace": work.to_string_lossy(),
+            "roots": [work.to_string_lossy()],
+            "outputDir": work.to_string_lossy(),
+            "cols": 80,
+            "rows": 24
+        }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shell["taskId"], json!("pty-shell"), "{shell}");
+    let _: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "write",
+        (json!({
+            "taskId": "pty-shell",
+            "data": base64_encode(b"printf pty-done > pty.txt\nexit\n")
+        }),),
+    )
+    .await
+    .unwrap();
+    let mut pty_done = false;
+    for _ in 0..100 {
+        if work.join("pty.txt").exists() {
+            pty_done = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(pty_done, "the PTY shell never ran its command");
+    let waited: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "wait",
+        (
+            json!({ "taskId": "pty-shell", "timeoutMs": 10_000 }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        waited["status"].as_str(),
+        Some("exited"),
+        "pty wait: {waited}"
+    );
+    assert_eq!(waited["exitCode"], json!(0), "pty exit: {waited}");
+
+    let escape_shell: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "shell",
+        (json!({
+            "taskId": "pty-escape",
+            "cwd": work.to_string_lossy(),
+            "workspace": work.to_string_lossy(),
+            "roots": [work.to_string_lossy()],
+            "outputDir": work.to_string_lossy(),
+            "cols": 80,
+            "rows": 24
+        }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        escape_shell["taskId"],
+        json!("pty-escape"),
+        "{escape_shell}"
+    );
+    let _: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "write",
+        (json!({
+            "taskId": "pty-escape",
+            "data": base64_encode(b"printf escape > ../pty-outside-escape.txt\nexit\n")
+        }),),
+    )
+    .await
+    .unwrap();
+    let pty_escaped: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "wait",
+        (
+            json!({ "taskId": "pty-escape", "timeoutMs": 10_000 }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(pty_escaped["status"].as_str(), Some("exited" | "signaled")),
+        "the escape pty must settle: {pty_escaped}"
+    );
+    assert!(
+        !root_dir.join("pty-outside-escape.txt").exists(),
+        "a confined pty escaped the workspace: {pty_escaped}"
+    );
+
+    let confined_args = spawn_args(
+        &work,
+        "sandboxed-confined",
+        "printf escape > ../outside-escape.txt",
+        {
+            let mut extra = serde_json::Map::new();
+            extra.insert("confine".into(), json!("settings"));
+            extra
+        },
+    );
+    let _: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "spawn",
+        confined_args,
+    )
+    .await
+    .unwrap();
+    let escaped: Value = invoke_exported(
+        &kernel.registry,
+        "endpoint-work",
+        "hostPlatform",
+        "wait",
+        (
+            json!({ "taskId": "sandboxed-confined", "timeoutMs": 10_000 }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !root_dir.join("outside-escape.txt").exists(),
+        "a sandboxed command escaped the workspace: {escaped}"
+    );
+    assert!(
+        matches!(
+            escaped["status"].as_str(),
+            Some("exited" | "signaled" | "cancelled" | "timedOut")
+        ),
+        "the out-of-bounds command must reach a terminal state, not keep running: {escaped}"
+    );
+    assert_ne!(
+        escaped["exitCode"],
+        json!(0),
+        "a sandboxed out-of-bounds write must not exit cleanly: {escaped}"
+    );
+
+    endpoint.shutdown().await;
+    kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_endpoint_process_settings_follow_the_user_document() {
+    let _serial = endpoint_settings_lock().lock().await;
+    tracing_log();
+    let home = endpoint_settings_home(r#"{"sandbox": false, "network": false, "env": []}"#);
+    let root_dir = tempdir("settings-off");
+    let work = root_dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let port = pick_port();
+    let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let record = record_dial_in(listen, &token("settings-off"), &["fsHost", "hostPlatform"]);
+    let kernel = mount_kernel(config_for(vec![("settings-off", record.clone())])).await;
+    let endpoint =
+        start_endpoint_with_home("settings-off", &record, vec![root_dir.clone()], Some(home));
+    wait_connected(&kernel.registry, "settings-off").await;
+    let args = spawn_args(
+        &work,
+        "settings-off-write",
+        "printf free > ../settings-off-escape.txt",
+        {
+            let mut extra = serde_json::Map::new();
+            extra.insert("confine".into(), json!("settings"));
+            extra
+        },
+    );
+    let _: Value = invoke_exported(
+        &kernel.registry,
+        "settings-off",
+        "hostPlatform",
+        "spawn",
+        args,
+    )
+    .await
+    .unwrap();
+    let escaped: Value = invoke_exported(
+        &kernel.registry,
+        "settings-off",
+        "hostPlatform",
+        "wait",
+        (
+            json!({ "taskId": "settings-off-write", "timeoutMs": 10_000 }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        escaped["exitCode"],
+        json!(0),
+        "sandbox off in the user document must run the command unconfined: {escaped}"
+    );
+    assert!(
+        root_dir.join("settings-off-escape.txt").exists(),
+        "an unsandboxed write outside the workspace lands: {escaped}"
+    );
+    endpoint.shutdown().await;
+    kernel.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_endpoint_network_follows_the_user_document() {
+    let _serial = endpoint_settings_lock().lock().await;
+    let home = endpoint_settings_home(r#"{"sandbox": true, "network": false, "env": []}"#);
+    let root_dir = tempdir("settings-nonetwork");
+    let work = root_dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let port = pick_port();
+    let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let record = record_dial_in(
+        listen,
+        &token("settings-nonetwork"),
+        &["fsHost", "hostPlatform"],
+    );
+    let kernel = mount_kernel(config_for(vec![("settings-nonetwork", record.clone())])).await;
+    let endpoint = start_endpoint_with_home(
+        "settings-nonetwork",
+        &record,
+        vec![root_dir.clone()],
+        Some(home),
+    );
+    wait_connected(&kernel.registry, "settings-nonetwork").await;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let net_port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            use std::io::Write;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let args = spawn_args(
+        &work,
+        "no-network",
+        &format!("curl -s -o /dev/null -m 4 'http://127.0.0.1:{net_port}/' && printf done"),
+        {
+            let mut extra = serde_json::Map::new();
+            extra.insert("confine".into(), json!("settings"));
+            extra
+        },
+    );
+    let _: Value = invoke_exported(
+        &kernel.registry,
+        "settings-nonetwork",
+        "hostPlatform",
+        "spawn",
+        args,
+    )
+    .await
+    .unwrap();
+    let waited: Value = invoke_exported(
+        &kernel.registry,
+        "settings-nonetwork",
+        "hostPlatform",
+        "wait",
+        (
+            json!({ "taskId": "no-network", "timeoutMs": 12_000 }),
+            never_cancelled(),
+        ),
+    )
+    .await
+    .unwrap();
+    let output = format!("{waited}");
+    assert!(
+        !output.contains("done"),
+        "network must be denied when the user document turns it off: {waited}"
+    );
+    endpoint.shutdown().await;
+    kernel.shutdown().await;
 }

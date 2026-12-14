@@ -42,6 +42,24 @@ pub fn main(args: Vec<String>) -> i32 {
     }
 }
 
+fn endpoint_home() -> std::path::PathBuf {
+    if let Some(home) = std::env::var_os("DIMCODE_HOME") {
+        return std::path::PathBuf::from(home);
+    }
+    let directory = match env!("CARGO_PKG_VERSION")
+        .split_once('-')
+        .map(|(_, tail)| tail)
+    {
+        Some(tail) if tail.starts_with("alpha") => ".dimcode-alpha",
+        Some(tail) if tail.starts_with("nightly") => ".dimcode-nightly",
+        Some(tail) if tail.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) => ".dimcode",
+        Some(_) | None => ".dimcode",
+    };
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(|home| std::path::PathBuf::from(home).join(directory))
+        .unwrap_or_default()
+}
+
 struct Parsed {
     config: EndpointHostConfig,
 }
@@ -100,6 +118,7 @@ fn parse(args: Vec<String>) -> Result<Parsed, String> {
     let mut config =
         EndpointHostConfig::from_enrollment(&endpoint, kernel_id, &record, roots, certificate)
             .map_err(|error| error.to_string())?;
+    config.home = Some(endpoint_home());
     if let Some(listen) = listen_override {
         let bind: std::net::SocketAddr = listen
             .parse()

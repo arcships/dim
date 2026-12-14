@@ -42,6 +42,7 @@ pub struct EndpointHostConfig {
     kernel_id: PeerId,
     link: EndpointLink,
     exports: EndpointExports,
+    pub home: Option<PathBuf>,
     #[cfg(feature = "testing")]
     test_hooks: HostTestHooks,
 }
@@ -471,6 +472,7 @@ impl EndpointHostConfig {
             kernel_id,
             link,
             exports: EndpointExports::for_kernel_record(&record.exports, file_roots),
+            home: None,
             #[cfg(feature = "testing")]
             test_hooks: HostTestHooks::default(),
         })
@@ -818,7 +820,18 @@ async fn prepare_generation(
     root.provide(super::LocalId(config.endpoint_id.clone()))
         .map_err(|error| invalid(format!("cannot provide the endpoint id: {error}")))?;
     if let Some(roots) = &config.exports.file_roots {
-        let storage = root.plugin(FileStoragePlugin::new(roots.clone()));
+        let plugin = FileStoragePlugin::new(roots.clone());
+        let storage = match roots.first() {
+            Some(workspace) => root.plugin(plugin.workspace_boundary(
+                dim_agent_capabilities::workspace_tools::FileToolBoundary {
+                    workspace: workspace.clone(),
+                    home: workspace.clone(),
+                    write_roots: roots.clone(),
+                    read_only_roots: Vec::new(),
+                },
+            )),
+            None => root.plugin(plugin),
+        };
         storage
             .running(Duration::from_secs(10))
             .await
@@ -826,8 +839,44 @@ async fn prepare_generation(
     }
     if config.exports.host_platform {
         let names = names();
-        root.provide(ExecutionSettings::fixed(Switches::default()))
-            .map_err(|error| invalid(format!("cannot provide execution settings: {error}")))?;
+        let document_home = config.home.clone();
+        root.provide(ExecutionSettings::from_read(move |cancel| {
+            let home = document_home.clone();
+            Box::pin(async move {
+                let read = tokio::task::spawn_blocking(move || {
+                    let Some(home) = home else {
+                        return Err("the endpoint has no user home for execution settings".to_owned());
+                    };
+                    let bytes = match std::fs::read(home.join("execution.json")) {
+                        Ok(bytes) => bytes,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(Switches::default());
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "the endpoint cannot read its execution settings: {error}"
+                            ));
+                        }
+                    };
+                    serde_json::from_slice::<Switches>(&bytes).map_err(|error| {
+                        format!("the endpoint execution settings are invalid: {error}")
+                    })
+                });
+                tokio::select! {
+                    outcome = read => match outcome {
+                        Ok(Ok(switches)) => Ok(switches),
+                        Ok(Err(message)) => Err(
+                            dim_agent_capabilities::host::HostError::failed(message),
+                        ),
+                        Err(error) => Err(
+                            dim_agent_capabilities::host::HostError::failed(error.to_string()),
+                        ),
+                    },
+                    _ = cancel.cancelled() => Err(dim_agent_capabilities::host::HostError::Cancelled("execution settings read cancelled".into())),
+                }
+            })
+        }))
+        .map_err(|error| invalid(format!("cannot provide execution settings: {error}")))?;
         root.provide(ToolchainSourceHost::fixed(Vec::new()))
             .map_err(|error| invalid(format!("cannot provide toolchains: {error}")))?;
         let platform = root.plugin(
