@@ -1,7 +1,8 @@
 {
   "plugins": {
     "plugin-authoring": "plugins/plugin-authoring",
-    "modality": "plugins/modality"
+    "modality": "plugins/modality",
+    "compat-plugins": "plugins/compat-plugins"
   },
   "optional": {
     "light-ocr": "plugins/light-ocr"

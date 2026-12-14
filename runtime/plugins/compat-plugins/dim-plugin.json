@@ -1,0 +1,18 @@
+{
+  "name": "compat-plugins",
+  "description": "Isolated Codex and Claude Code content-bundle plugin and marketplace compatibility loader",
+  "version": "0.1.0",
+  "code": {
+    "entry": "index.mts",
+    "isolated": true,
+    "inject": [
+      "hostPlatform",
+      "pluginFiles",
+      "managementMethods",
+      "skillsCatalog",
+      "mcpService",
+      "hooksService",
+      "toolchainSourceHost"
+    ]
+  }
+}

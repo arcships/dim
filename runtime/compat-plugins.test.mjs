@@ -1,0 +1,340 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+import { checkBundleUpdate, installBundle, removeOwnedBundle } from './plugins/compat-plugins/installer.mts'
+import { discoverBundles, readManifest } from './plugins/compat-plugins/manifest.mts'
+import { MarketplaceRegistry } from './plugins/compat-plugins/marketplace.mts'
+import { translateHooksConfig, translateMcpConfig } from './plugins/compat-plugins/translate.mts'
+
+async function withTempDir(fn) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'dim-compat-test-'))
+  try {
+    return await fn(dir)
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true })
+  }
+}
+
+async function writeJson(filePath, value) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true })
+  await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+}
+
+function git(cwd, args) {
+  execFileSync('git', args, {
+    cwd,
+    stdio: 'pipe',
+    env: {
+      ...process.env,
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.com',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.com',
+    },
+  })
+}
+
+function createMemoryMarketplaceStore() {
+  let current = { version: 1, marketplaces: {} }
+  return {
+    async read() {
+      return structuredClone(current)
+    },
+    async update(change) {
+      const result = await change(structuredClone(current))
+      current = result.state
+      return result.value
+    },
+  }
+}
+
+test('manifest precedence favors codex over claude and validates paths', async () => {
+  await withTempDir(async tmp => {
+    const dir = path.join(tmp, 'dual')
+    await writeJson(path.join(dir, '.codex-plugin', 'plugin.json'), {
+      name: 'dual-kit',
+      version: '1.2.3',
+      interface: { displayName: 'Dual Kit', shortDescription: 'Codex wins' },
+    })
+    await writeJson(path.join(dir, '.claude-plugin', 'plugin.json'), {
+      name: 'claude-shadowed',
+      description: 'Claude loses',
+    })
+    const manifest = await readManifest(dir)
+    assert.equal(manifest.format, 'codex')
+    assert.equal(manifest.name, 'dual-kit')
+    assert.equal(manifest.description, 'Codex wins')
+    assert.equal(manifest.interface?.displayName, 'Dual Kit')
+
+    const claudeOnly = path.join(tmp, 'claude-only')
+    await writeJson(path.join(claudeOnly, '.claude-plugin', 'plugin.json'), {
+      name: 'claude-kit',
+      description: 'From Claude',
+    })
+    const claudeManifest = await readManifest(claudeOnly)
+    assert.equal(claudeManifest.format, 'claude')
+    assert.equal(claudeManifest.name, 'claude-kit')
+  })
+})
+
+test('discovery scans owned root ahead of read-only shared root and shadows duplicates', async () => {
+  await withTempDir(async tmp => {
+    const owned = path.join(tmp, 'owned')
+    const shared = path.join(tmp, 'shared')
+
+    await writeJson(path.join(owned, 'alpha', '.codex-plugin', 'plugin.json'), {
+      name: 'alpha',
+      version: '2.0.0',
+    })
+    await writeJson(path.join(shared, 'alpha', '.claude-plugin', 'plugin.json'), {
+      name: 'alpha',
+      version: '1.0.0',
+    })
+    await writeJson(path.join(shared, 'beta', '.claude-plugin', 'plugin.json'), {
+      name: 'beta',
+      version: '0.5.0',
+    })
+    await fs.mkdir(path.join(shared, '.installing-temp', '.codex-plugin'), { recursive: true })
+    await writeJson(path.join(shared, '.installing-temp', '.codex-plugin', 'plugin.json'), {
+      name: 'ignored-staging',
+    })
+
+    const result = await discoverBundles([
+      { dir: owned, origin: 'installed', readOnly: false },
+      { dir: shared, origin: 'shared', readOnly: true },
+    ])
+    assert.deepEqual(
+      result.bundles.map(b => [b.name, b.origin, b.readOnly, b.manifest.version]),
+      [
+        ['alpha', 'installed', false, '2.0.0'],
+        ['beta', 'shared', true, '0.5.0'],
+      ],
+    )
+    await assert.rejects(
+      () => removeOwnedBundle(owned, result.bundles[1]),
+      err => err.code === 'read_only_plugin',
+    )
+  })
+})
+
+test('MCP translator applies compat transforms with per-server fault isolation', async () => {
+  await withTempDir(async tmp => {
+    const root = await fs.realpath(tmp)
+    const sub = path.join(root, 'srv')
+    await fs.mkdir(sub, { recursive: true })
+    const mcpPath = path.join(root, '.mcp.json')
+    await writeJson(mcpPath, {
+      mcpServers: {
+        stdioOk: {
+          command: '${CLAUDE_PLUGIN_ROOT}/bin/tool',
+          args: ['--root', '${CLAUDE_PLUGIN_ROOT}'],
+          cwd: 'srv',
+          env: { PLUGIN_DIR: '${CLAUDE_PLUGIN_ROOT}' },
+        },
+        httpInferred: {
+          url: 'https://example.com/mcp',
+          http_headers: { Authorization: 'Bearer tok' },
+          oauth_resource: 'https://example.com/resource',
+        },
+        headerConflict: {
+          url: 'https://example.com/conflict',
+          headers: { A: '1' },
+          http_headers: { B: '2' },
+        },
+        badOauth: {
+          url: 'https://example.com/bad',
+          oauth_resource: 'not-a-url',
+        },
+        escapingCwd: {
+          command: 'node',
+          cwd: '../..',
+        },
+      },
+    })
+
+    const translated = await translateMcpConfig(mcpPath, root)
+    assert.ok(translated.document)
+    assert.deepEqual(Object.keys(translated.document.mcpServers).sort(), ['httpInferred', 'stdioOk'])
+    assert.deepEqual(translated.document.mcpServers.stdioOk, {
+      type: 'stdio',
+      command: `${root}/bin/tool`,
+      args: ['--root', root],
+      env: { PLUGIN_DIR: root },
+      cwd: sub,
+    })
+    assert.deepEqual(translated.document.mcpServers.httpInferred, {
+      type: 'http',
+      url: 'https://example.com/mcp',
+      headers: { Authorization: 'Bearer tok' },
+    })
+    assert.equal(translated.warnings.length, 3)
+  })
+})
+
+test('Hooks translator substitutes placeholders, rounds float timeouts, and isolates invalid entries', async () => {
+  await withTempDir(async tmp => {
+    const root = await fs.realpath(tmp)
+    const hooksPath = path.join(root, 'hooks.json')
+    await writeJson(hooksPath, {
+      hooks: {
+        PreToolUse: [
+          {
+            matcher: 'exec',
+            hooks: [
+              {
+                command: '"${CLAUDE_PLUGIN_ROOT}/bin/check.sh"',
+                commandWindows: '"%CLAUDE_PLUGIN_ROOT%\\bin\\check.cmd" "$env:CLAUDE_PLUGIN_ROOT"',
+                timeout: 1.2,
+                onFailure: 'block',
+              },
+              {
+                type: 'command',
+                command: 'echo bad',
+                timeout: -5,
+              },
+            ],
+          },
+        ],
+      },
+    })
+    const translated = await translateHooksConfig(hooksPath, root)
+    assert.ok(translated.document)
+    assert.equal(translated.warnings.length, 1)
+    assert.deepEqual(translated.document.hooks.PreToolUse, [
+      {
+        matcher: 'exec',
+        hooks: [
+          {
+            type: 'command',
+            command: `"${root}/bin/check.sh"`,
+            commandWindows: `"${root}\\bin\\check.cmd" "${root}"`,
+            timeout: 2,
+            onFailure: 'block',
+          },
+        ],
+      },
+    ])
+  })
+})
+
+test('Git installer installs bundle, sets bin +x, records provenance, and checks updates', async () => {
+  await withTempDir(async tmp => {
+    const repoDir = path.join(tmp, 'remote-repo')
+    const ownedDir = path.join(tmp, 'owned')
+    await writeJson(path.join(repoDir, '.codex-plugin', 'plugin.json'), {
+      name: 'git-kit',
+      version: '0.1.0',
+    })
+    await fs.mkdir(path.join(repoDir, 'bin'), { recursive: true })
+    await fs.writeFile(path.join(repoDir, 'bin', 'hello'), '#!/bin/sh\necho hi\n', { mode: 0o644 })
+    git(repoDir, ['init', '-b', 'main'])
+    git(repoDir, ['add', '.'])
+    git(repoDir, ['commit', '-m', 'init'])
+
+    const installed = await installBundle({
+      ownedDir,
+      source: `file://${repoDir}`,
+    })
+    assert.equal(installed.name, 'git-kit')
+    assert.ok(installed.provenance?.resolvedRevision)
+    assert.ok(installed.binDir)
+    if (process.platform !== 'win32') {
+      const binStat = await fs.stat(path.join(installed.binDir, 'hello'))
+      assert.ok((binStat.mode & 0o111) !== 0)
+    }
+
+    const currentCheck = await checkBundleUpdate(installed)
+    assert.equal(currentCheck.status, 'current')
+
+    await writeJson(path.join(repoDir, '.codex-plugin', 'plugin.json'), {
+      name: 'git-kit',
+      version: '0.2.0',
+    })
+    git(repoDir, ['add', '.'])
+    git(repoDir, ['commit', '-m', 'bump'])
+
+    const outdatedCheck = await checkBundleUpdate(installed)
+    assert.equal(outdatedCheck.status, 'outdated')
+    assert.notEqual(outdatedCheck.currentRevision, outdatedCheck.latestRevision)
+  })
+})
+
+test('MarketplaceRegistry parses Codex/Claude catalogs, synthesizes loose skills, and rejects npm install', async () => {
+  await withTempDir(async tmp => {
+    const mktDir = path.join(tmp, 'local-market')
+    const cacheDir = path.join(tmp, 'marketplaces')
+    const ownedDir = path.join(tmp, 'owned')
+
+    await writeJson(path.join(mktDir, '.claude-plugin', 'marketplace.json'), {
+      name: 'acme',
+      description: 'Acme catalog',
+      plugins: [
+        {
+          name: 'bundle-one',
+          description: 'Regular local bundle',
+          source: './plugins/bundle-one',
+          category: 'dev',
+        },
+        {
+          name: 'loose-pack',
+          description: 'Loose skill synthesis',
+          strict: false,
+          skills: ['./loose/skill-a', './loose/skill-b'],
+          category: 'skills',
+        },
+        {
+          name: 'npm-only',
+          source: { source: 'npm', package: '@acme/tool' },
+        },
+      ],
+    })
+    await writeJson(path.join(mktDir, 'plugins', 'bundle-one', '.claude-plugin', 'plugin.json'), {
+      name: 'bundle-one',
+      version: '1.0.0',
+    })
+    await fs.mkdir(path.join(mktDir, 'loose', 'skill-a'), { recursive: true })
+    await fs.writeFile(
+      path.join(mktDir, 'loose', 'skill-a', 'SKILL.md'),
+      '---\nname: skill-a\ndescription: Skill A\n---\nBody A\n',
+    )
+    await fs.mkdir(path.join(mktDir, 'loose', 'skill-b'), { recursive: true })
+    await fs.writeFile(
+      path.join(mktDir, 'loose', 'skill-b', 'SKILL.md'),
+      '---\nname: skill-b\ndescription: Skill B\n---\nBody B\n',
+    )
+
+    const registry = new MarketplaceRegistry({
+      store: createMemoryMarketplaceStore(),
+      marketplacesDir: cacheDir,
+      ownedBundlesDir: ownedDir,
+    })
+
+    const added = await registry.add({ source: mktDir })
+    assert.equal(added.marketplace.name, 'acme')
+    assert.equal(added.itemCount, 3)
+
+    const items = await registry.items({ marketplace: 'acme' })
+    assert.equal(items.length, 3)
+    assert.equal(items.find(i => i.name === 'npm-only')?.installable, false)
+
+    const installedRegular = await registry.install({ target: 'bundle-one@acme' })
+    assert.equal(installedRegular.name, 'bundle-one')
+    assert.equal(installedRegular.provenance?.marketplace, 'acme')
+
+    const installedLoose = await registry.install({ target: 'loose-pack@acme' })
+    assert.equal(installedLoose.name, 'loose-pack')
+    assert.equal(installedLoose.provenance?.generated, true)
+    assert.ok(installedLoose.skillsDir)
+    const skillDirs = (await fs.readdir(installedLoose.skillsDir)).sort()
+    assert.deepEqual(skillDirs, ['skill-a', 'skill-b'])
+
+    await assert.rejects(
+      () => registry.install({ target: 'npm-only@acme' }),
+      err => err.code === 'unsupported_source',
+    )
+  })
+})
