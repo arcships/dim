@@ -13,6 +13,7 @@ mod connection;
 #[path = "../tests/fixtures/content_encoding.rs"]
 mod content_encoding_fixture;
 mod control;
+pub mod endpoint;
 mod exec_shell_settings;
 mod execution_settings;
 pub mod grok_oauth;
