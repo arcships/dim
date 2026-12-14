@@ -1192,7 +1192,7 @@ async fn postgres_upgrades_a_format_two_store_written_before_the_title_step() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database URI in DIM_TEST_POSTGRES_URL_FILE"]
-async fn postgres_format_four_upgrade_is_atomic_and_preserves_original_inputs() {
+async fn postgres_marker_upgrade_is_atomic_and_preserves_original_inputs() {
     let (pg, schema, url) = schema_fixture("format4").await;
     let key = TimelineKey {
         session_id: "format4".into(),
@@ -1207,27 +1207,29 @@ async fn postgres_format_four_upgrade_is_atomic_and_preserves_original_inputs() 
     original.shutdown().await.unwrap();
     drop(original);
     drop(pg);
-    client
-        .batch_execute(
-            "UPDATE dim_store_format SET version=4;
-         ALTER TABLE dim_store_format ADD CONSTRAINT keep_format_four CHECK(version=4)",
-        )
-        .await
-        .unwrap();
-    assert!(PostgresStorage::open(&url).await.is_err());
-    assert_eq!(store_format_version(&client).await, 4);
-    client
-        .batch_execute("ALTER TABLE dim_store_format DROP CONSTRAINT keep_format_four")
-        .await
-        .unwrap();
-    for _ in 0..2 {
-        let upgraded = PostgresStorage::open(&url).await.unwrap();
-        assert_eq!(upgraded.store_id(), store_id);
-        assert_eq!(store_format_version(&client).await, POSTGRES_FORMAT);
-        let timeline = PostgresTimelineStore::new(upgraded);
-        let after = store_records(timeline.as_ref(), &key, 1..=1).await.unwrap();
-        assert_eq!(before[0].event, after[0].event);
-        timeline.shutdown().await.unwrap();
+    for version in [4, 5] {
+        client
+            .batch_execute(&format!(
+                "UPDATE dim_store_format SET version={version};
+         ALTER TABLE dim_store_format ADD CONSTRAINT keep_prior_format CHECK(version={version})"
+            ))
+            .await
+            .unwrap();
+        assert!(PostgresStorage::open(&url).await.is_err());
+        assert_eq!(store_format_version(&client).await, version);
+        client
+            .batch_execute("ALTER TABLE dim_store_format DROP CONSTRAINT keep_prior_format")
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let upgraded = PostgresStorage::open(&url).await.unwrap();
+            assert_eq!(upgraded.store_id(), store_id);
+            assert_eq!(store_format_version(&client).await, POSTGRES_FORMAT);
+            let timeline = PostgresTimelineStore::new(upgraded);
+            let after = store_records(timeline.as_ref(), &key, 1..=1).await.unwrap();
+            assert_eq!(before[0].event, after[0].event);
+            timeline.shutdown().await.unwrap();
+        }
     }
     client
         .batch_execute(&format!("DROP SCHEMA {schema} CASCADE"))

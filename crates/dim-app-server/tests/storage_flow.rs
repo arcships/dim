@@ -11902,9 +11902,9 @@ async fn a_response_record_survives_fork_and_export() {
 }
 
 #[tokio::test]
-async fn sqlite_upgrades_format_64_to_65_as_pure_marker_and_persists_input_references() {
+async fn sqlite_upgrades_format_64_as_pure_marker_and_persists_input_references() {
     let dir = tempfile::Builder::new()
-        .prefix("dim-v64-v65-")
+        .prefix("dim-v64-marker-")
         .tempdir()
         .unwrap();
     let db_path = dir.path().join("dimcode.sqlite");
