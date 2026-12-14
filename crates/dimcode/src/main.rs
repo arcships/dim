@@ -111,6 +111,11 @@ fn main() {
         }
         return;
     }
+    if std::env::args().nth(1).as_deref() == Some("endpoint") {
+        std::process::exit(dim_app_server::endpoint::cli::main(
+            std::env::args().skip(2).collect(),
+        ));
+    }
     if std::env::args().nth(1).as_deref() == Some("app-server") {
         let provider = CLIENT_IDS.map(|(cn, global)| {
             dim_oauth::row(dim_oauth::ClientIds {
