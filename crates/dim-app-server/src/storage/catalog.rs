@@ -791,27 +791,50 @@ fn read_thread_reference_targets_sqlite(
                     .prepare_cached(SQLITE_THREAD_DEFAULT_PROBE_SQL)
                     .map_err(error)?;
                 for (id, branches, main_sequence) in multi_ids {
-                    let (default_seq, forked_seq): (Option<i64>, Option<i64>) = default_probe
-                        .query_row([&id], |row| Ok((row.get(0)?, row.get(1)?)))
-                        .map_err(error)?;
+                    let (mut default_seq, mut forked_seq): (Option<i64>, Option<i64>) =
+                        default_probe
+                            .query_row([&id], |row| Ok((row.get(0)?, row.get(1)?)))
+                            .map_err(error)?;
+                    let cold_summary = super::cold::load_branch_summary(&tx, &id)?;
+                    let mut cold_default_target: Option<(i64, Option<String>)> = None;
+                    if let Some((_, summary)) = cold_summary {
+                        if let Some(f) = summary.forked_at {
+                            let fi = i64::try_from(f).unwrap_or(i64::MAX);
+                            forked_seq = Some(forked_seq.map_or(fi, |cur| cur.max(fi)));
+                        }
+                        if let Some((seq, target, corrupt)) = summary.default_branch {
+                            let si = i64::try_from(seq).unwrap_or(i64::MAX);
+                            if default_seq.is_none_or(|hot| si > hot) {
+                                default_seq = Some(si);
+                                cold_default_target =
+                                    Some((si, (!corrupt).then_some(target).flatten()));
+                            }
+                        }
+                    }
                     let (default_branch_id, as_of) = match default_seq {
                         Some(seq) if forked_seq.is_none_or(|forked| seq > forked) => {
-                            #[cfg(any(test, feature = "testing"))]
-                            if let Some(trace) = trace {
-                                trace.lock().unwrap().body_lookups.push((
-                                    id.clone(),
-                                    ROOT_BRANCH_ID.to_owned(),
-                                    seq,
-                                ));
-                            }
-                            let mut default_body = tx
-                                .prepare_cached(SQLITE_THREAD_DEFAULT_BODY_SQL)
-                                .map_err(error)?;
-                            let branch: Option<String> = default_body
-                                .query_row(params![&id, seq], |row| row.get(0))
-                                .optional()
-                                .map_err(error)?
-                                .flatten();
+                            let branch = if let Some((cold_seq, target)) = cold_default_target
+                                && cold_seq == seq
+                            {
+                                target
+                            } else {
+                                #[cfg(any(test, feature = "testing"))]
+                                if let Some(trace) = trace {
+                                    trace.lock().unwrap().body_lookups.push((
+                                        id.clone(),
+                                        ROOT_BRANCH_ID.to_owned(),
+                                        seq,
+                                    ));
+                                }
+                                let mut default_body = tx
+                                    .prepare_cached(SQLITE_THREAD_DEFAULT_BODY_SQL)
+                                    .map_err(error)?;
+                                default_body
+                                    .query_row(params![&id, seq], |row| row.get(0))
+                                    .optional()
+                                    .map_err(error)?
+                                    .flatten()
+                            };
                             match branch.and_then(|name| {
                                 branches
                                     .get(&name)
@@ -1077,6 +1100,16 @@ fn attach_sqlite_branch_summaries(
     drop(rows);
     drop(statement);
 
+    let mut cold_summaries = HashMap::new();
+    for (session_id, entry) in &mut grouped {
+        if let Some((_, summary)) = super::cold::load_branch_summary(connection, session_id)? {
+            for ended in &summary.ended_branches {
+                entry.1.insert(ended.clone());
+            }
+            cold_summaries.insert(session_id.clone(), summary);
+        }
+    }
+
     let (mut resolved, multi) =
         partition_branch_directories(session_ids.iter().copied(), grouped, &corrupt);
 
@@ -1130,12 +1163,24 @@ fn attach_sqlite_branch_summaries(
             HashMap::with_capacity(multi.len());
         let mut check_failed_ids: Vec<&str> = Vec::new();
         for (session_id, validated) in &multi {
-            let forked_at = forked_at_by_session.remove(session_id);
+            let mut forked_at = forked_at_by_session.remove(session_id);
+            let mut default_fact = default_facts.remove(session_id);
+            let cold_summary = cold_summaries.get(session_id);
+            if let Some(summary) = cold_summary {
+                if let Some(cf) = summary.forked_at {
+                    forked_at = Some(forked_at.map_or(cf, |hf| hf.max(cf)));
+                }
+                if let Some((cs, ct, cc)) = &summary.default_branch
+                    && default_fact.as_ref().is_none_or(|(hs, _, _)| *cs > *hs)
+                {
+                    default_fact = Some((*cs, ct.clone(), *cc));
+                }
+            }
             let mut facts = RootBranchFacts {
                 forked_at,
                 ..RootBranchFacts::default()
             };
-            if let Some((default_seq, target, is_corrupt)) = default_facts.remove(session_id)
+            if let Some((default_seq, target, is_corrupt)) = default_fact
                 && forked_at.is_none_or(|fork_seq| default_seq > fork_seq)
             {
                 if is_corrupt {
@@ -1145,8 +1190,18 @@ fn attach_sqlite_branch_summaries(
                 }
             }
             if !facts.default_corrupt && needs_failed_children_check(validated, facts.forked_at) {
-                facts.failed_children = Some(HashSet::new());
-                check_failed_ids.push(session_id.as_str());
+                if let Some(summary) = cold_summary
+                    && summary.failed_children_corrupt
+                {
+                    facts.failed_children = None;
+                } else {
+                    let mut failed = HashSet::new();
+                    if let Some(summary) = cold_summary {
+                        failed.extend(summary.failed_children.iter().cloned());
+                    }
+                    facts.failed_children = Some(failed);
+                    check_failed_ids.push(session_id.as_str());
+                }
             }
             facts_by_session.insert(session_id.clone(), facts);
         }

@@ -245,6 +245,30 @@ pub fn run_with(
         }
         return Ok(());
     }
+    if argv.first().map(String::as_str) == Some("--seal") {
+        let [flag, database] = &argv[1..] else {
+            return Err("Use --seal --database PATH".into());
+        };
+        if flag != "--database" {
+            return Err("Use --seal --database PATH".into());
+        }
+        let path = PathBuf::from(database);
+        let sealed = crate::storage::seal_store(path.clone(), true)?;
+        let ratio = if sealed.after_bytes > 0 {
+            sealed.before_bytes as f64 / sealed.after_bytes as f64
+        } else {
+            0.0
+        };
+        println!(
+            "Sealed {}: {} sessions ({} events), {} -> {} bytes ({ratio:.2}x)",
+            path.display(),
+            sealed.sessions_sealed,
+            sealed.events_sealed,
+            sealed.before_bytes,
+            sealed.after_bytes
+        );
+        return Ok(());
+    }
     if argv.first().map(String::as_str) == Some("--vacuum") {
         let [flag, database] = &argv[1..] else {
             return Err("Use --vacuum --database PATH".into());
@@ -454,6 +478,7 @@ pub fn run_with(
                      dim-app-server --import-postgres --database PATH\n\
                      dim-app-server --export-timeline SESSION_ID --database PATH\n\
                      dim-app-server --vacuum --database PATH\n\
+                     dim-app-server --seal --database PATH\n\
                      dim-app-server --migrate --database PATH\n\
                      dim-app-server --migrate-prompt-references --database PATH --session ID --branch NAME"
                 );

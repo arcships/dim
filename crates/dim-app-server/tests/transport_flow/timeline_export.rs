@@ -425,6 +425,8 @@ fn downgrade_v62_to_v61(path: &Path) {
     connection
         .execute_batch(
             "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS timeline_cold_blocks;
+             DROP TABLE IF EXISTS timeline_cold_packs;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);

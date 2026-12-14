@@ -252,6 +252,8 @@ const TRANSFORMED_TABLES: &[&str] = &[
     "timeline_text_fts",
     "timeline_text_tails",
     "timeline_text_watermarks",
+    "timeline_cold_packs",
+    "timeline_cold_blocks",
 ];
 
 fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1198,6 +1200,7 @@ fn migrate_store_run(
         .chain(members::INDEXES)
         .chain(arrays::SCHEMA)
         .chain(identities::SCHEMA)
+        .chain(super::cold::SCHEMA)
         .copied()
         .collect();
 

@@ -675,6 +675,11 @@ impl SqliteStorage {
         let v62 = self.format >= super::sqlite::FORMAT_BEFORE_CONTENT_COMPRESSION;
         let row = self
             .run_read(move |connection| {
+                if let Some(end) =
+                    super::cold::cold_batch_end_at(connection, &session, &branch, sequence)?
+                {
+                    return Ok(Some((sequence, sql_sequence(end)?)));
+                }
                 let sql = if v62 {
                     "SELECT last_sequence, \
                             CASE WHEN sequence = last_sequence OR ?3 >= last_sequence \
@@ -886,11 +891,26 @@ impl SqliteStorage {
             .optional()
             .ok()
             .flatten();
+        let cold_default = if row.is_none() {
+            super::cold::load_branch_summary(connection, session)
+                .ok()
+                .flatten()
+                .and_then(|(_, summary)| match summary.default_branch {
+                    Some((seq, Some(branch), false))
+                        if summary.forked_at.is_none_or(|forked| seq > forked) =>
+                    {
+                        Some(branch)
+                    }
+                    _ => None,
+                })
+        } else {
+            None
+        };
         drop(guard);
         let default = match row {
             Some((kind, Some(branch))) if kind == "branch/default" => branch,
             Some(_) => ROOT_BRANCH_ID.into(),
-            None => ROOT_BRANCH_ID.into(),
+            None => cold_default.unwrap_or_else(|| ROOT_BRANCH_ID.into()),
         };
         self.defaults
             .lock()
@@ -1124,11 +1144,16 @@ impl RoundWriter<'_> {
                 && entry.sequence <= through
                 && let Some(request) = entry.request.upgrade()
             {
-                return Ok(Some(Previous {
-                    sequence: entry.sequence,
-                    values: Values::Written(request),
-                    refs: entry.refs.clone(),
-                }));
+                let sealed_head = self.hold(reader, |connection, _| {
+                    super::cold::sealed_branch_head(connection, session, &branch).map(Some)
+                })?;
+                if entry.sequence > sealed_head {
+                    return Ok(Some(Previous {
+                        sequence: entry.sequence,
+                        values: Values::Written(request),
+                        refs: entry.refs.clone(),
+                    }));
+                }
             }
             let (found, parent) = self.hold(reader, |connection, _| {
                 let found: Option<(u64, String)> = connection
@@ -3562,12 +3587,12 @@ impl Fetched {
         })
     }
 }
-struct Rows {
+pub(super) struct Rows {
     fetched: VecDeque<Fetched>,
     decoded: Vec<Fetched>,
 }
 impl Rows {
-    fn fetch(
+    pub(super) fn fetch(
         connection: &Connection,
         key: &TimelineKey,
         range: &RangeInclusive<u64>,
@@ -3602,7 +3627,7 @@ impl Rows {
             decoded: vec![],
         })
     }
-    fn advance(
+    pub(super) fn advance(
         &mut self,
         connection: &Connection,
         session: &str,
@@ -3631,7 +3656,11 @@ impl Rows {
         }
         Ok(true)
     }
-    fn records(&mut self, range: &RangeInclusive<u64>, boundary: bool) -> Result<Vec<StoredEvent>> {
+    pub(super) fn records(
+        &mut self,
+        range: &RangeInclusive<u64>,
+        boundary: bool,
+    ) -> Result<Vec<StoredEvent>> {
         let mut records = vec![];
         for row in std::mem::take(&mut self.decoded) {
             if row.records.first().unwrap().event.sequence != row.first
@@ -3700,6 +3729,21 @@ pub(super) async fn read_range(
     if range.is_empty() {
         return Ok(vec![]);
     }
+    {
+        let (key_c, range_c, mut owned) = (key.clone(), range.clone(), std::mem::take(reader));
+        let (cold_result, owned) = db
+            .run_read(move |connection| {
+                let res = super::cold::read_cold_or_hybrid_range(
+                    connection, &mut owned, &key_c, &range_c, boundary,
+                );
+                Ok((res, owned))
+            })
+            .await?;
+        *reader = owned;
+        if let Some(records) = cold_result? {
+            return Ok(records);
+        }
+    }
     let (key, fetch) = (key.clone(), range.clone());
     let rows = holds(
         db,
@@ -3726,6 +3770,30 @@ impl SqliteTimelineStore {
         at: u64,
         config: &str,
     ) -> Result<()> {
+        let source_check = source.to_owned();
+        let source_has_cold = self
+            .db
+            .run_read(move |connection| super::cold::has_cold_pack(connection, &source_check))
+            .await?;
+        if source_has_cold {
+            let (source, fork, config) = (source.to_owned(), fork.to_owned(), config.to_owned());
+            let reset = fork.clone();
+            let output_root = self.db.output_root.clone();
+            let copied = self
+                .db
+                .run_copy(move |connection| {
+                    copy_fork_cold(connection, &output_root, &source, &fork, at, &config)
+                })
+                .await;
+            if copied.is_ok() {
+                self.db
+                    .defaults
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(reset, ROOT_BRANCH_ID.into());
+            }
+            return copied;
+        }
         let (references, arrays) = fork_references(&self.db, source, at).await?;
         let content: Vec<String> = content_closure(&self.db, source, references)
             .await?
@@ -4177,6 +4245,136 @@ fn copy_fork_rows(
     })
 }
 
+fn copy_fork_cold(
+    connection: &mut Connection,
+    output_root: &Path,
+    source: &str,
+    fork: &str,
+    at: u64,
+    config: &str,
+) -> Result<()> {
+    let cut = sql_sequence(at)?;
+    connection
+        .pragma_update(None, "synchronous", "FULL")
+        .map_err(error)?;
+    let mut resolved = None;
+    admission_chunk(connection, output_root, &mut resolved, |tx, root| {
+        if reject_conflicting_id(tx, root, fork)? {
+            return Ok(((), true));
+        }
+        let (stored, rooted): (bool, bool) = tx
+            .prepare(
+                "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE session_id=?1), \
+                 EXISTS(SELECT 1 FROM timeline_branches WHERE session_id=?1 AND branch_id=?2)",
+            )
+            .map_err(error)?
+            .query_row(params![source, ROOT_BRANCH_ID], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .map_err(error)?;
+        if !rooted {
+            return Err(if stored {
+                error("fork source has no root branch")
+            } else {
+                AgentError::Closed(source.to_owned())
+            });
+        }
+        tx.execute(
+            "INSERT INTO agent_sessions (session_id, config, created_at_ms, origin) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                fork,
+                config,
+                sql_sequence(dim_agent_runtime::core::unix_millis())?,
+                SessionOrigin::Client.as_str()
+            ],
+        )
+        .map_err(error)?;
+        let branches: Vec<(String, String)> = tx
+            .prepare("SELECT branch_id, info FROM timeline_branches WHERE session_id=?1")
+            .map_err(error)?
+            .query_map([source], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(error)?;
+        for (id, info) in &branches {
+            let parsed: BranchRecord = serde_json::from_str(info).map_err(error)?;
+            let head = if id == ROOT_BRANCH_ID {
+                cut
+            } else if parsed.parent.as_deref() == Some(ROOT_BRANCH_ID)
+                && parsed.create_anchor.is_some_and(|anchor| anchor <= at)
+            {
+                0
+            } else {
+                continue;
+            };
+            tx.execute(
+                "INSERT INTO timeline_branches VALUES (?1, ?2, ?3, ?4)",
+                params![fork, id, info, head],
+            )
+            .map_err(error)?;
+            super::members::branch(tx, fork, id)?;
+            super::text::seed_watermark(tx, fork, id)?;
+        }
+        if at > 0 {
+            super::cold::write_forked_cold_prefix(tx, source, fork, at)?;
+        }
+        let owner: Option<(String, u32)> = tx
+            .query_row(
+                "SELECT agent_id, protocol_version FROM session_owners WHERE session_id=?1",
+                [source],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(error)?;
+        if let Some((agent_id, protocol_version)) = owner {
+            tx.execute(
+                "INSERT INTO session_owners VALUES (?1, ?2, ?3)",
+                params![fork, agent_id, protocol_version],
+            )
+            .map_err(error)?;
+        }
+        if at > 0 {
+            let forked = StoredEvent {
+                event: Arc::new(AgentEvent {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    sequence: at + 1,
+                    create_at: dim_agent_runtime::core::unix_millis(),
+                    tags: None,
+                    parent_call_id: None,
+                    kind: EventKind::SessionForked(SessionForkedData {}),
+                }),
+                trace: None,
+                batch_end: at + 1,
+            };
+            let key = TimelineKey {
+                session_id: fork.to_owned(),
+                branch_id: ROOT_BRANCH_ID.into(),
+            };
+            let wire = codec::encode(&forked, std::iter::empty())?;
+            insert_event(
+                tx,
+                &key,
+                at + 1,
+                forked.event.kind.key(),
+                forked.event.context_flags(),
+                &Row::Event {
+                    record: Box::new(wire),
+                },
+            )?;
+            tx.execute(
+                "UPDATE timeline_branches SET sequence = ?2 WHERE session_id = ?1 AND branch_id = 'main'",
+                params![fork, sql_sequence(at + 1)?],
+            )
+            .map_err(error)?;
+        }
+        super::catalog::initialize_session_catalog(tx, fork)?;
+        files::share(tx, source, fork).map_err(error)?;
+        files::share_output(tx, source, fork).map_err(error)?;
+        Ok(((), false))
+    })
+}
+
 fn drop_visible_rows(tx: &Connection, session: &str) -> Result<usize> {
     let released = files::release(tx, session).map_err(error)?;
     tx.execute(
@@ -4221,6 +4419,8 @@ fn drop_timeline_rows(
         "timeline_events",
         "timeline_content",
         "timeline_array_elements",
+        "timeline_cold_blocks",
+        "timeline_cold_packs",
     ] {
         let sql = format!(
             "DELETE FROM {table} WHERE rowid IN \
@@ -4397,6 +4597,16 @@ impl TimelineStore for SqliteTimelineStore {
             let (result, reader) = self
                 .db
                 .run_read_cancellable(cancel, move |connection| {
+                    if let Some(cold_result) = super::cold::execute_cold_or_hybrid_query(
+                        connection,
+                        &scope,
+                        &query,
+                        page.as_ref(),
+                        &mut reader,
+                        &operation,
+                    )? {
+                        return Ok((Ok(cold_result), reader));
+                    }
                     let result = super::query::execute(
                         connection,
                         &scope,
@@ -4558,6 +4768,15 @@ impl TimelineStore for SqliteTimelineStore {
                         .optional()
                         .map_err(error)?;
                     let Some((anchor_uuid, anchor_bytes)) = anchor else {
+                        if super::cold::save_cold_snapshot(
+                            connection,
+                            &key,
+                            &snapshot,
+                            uuid_id,
+                            &event_id,
+                        )? {
+                            return Ok(());
+                        }
                         return Err(error("snapshot anchor is missing"));
                     };
                     if anchor_uuid != uuid_id || anchor_bytes != event_id {
@@ -4596,6 +4815,13 @@ impl TimelineStore for SqliteTimelineStore {
             self.db
                 .run_read(move |connection| {
                     if v62 {
+                        let cold_snap = super::cold::cold_latest_snapshot(
+                            connection,
+                            &key.session_id,
+                            &key.branch_id,
+                            through,
+                            &interpreter,
+                        )?;
                         let row: Option<(u64, i64, Vec<u8>, String, String)> = connection
                             .query_row(
                                 "SELECT s.sequence, s.uuid_id, s.event_id, s.interpreter, s.state \
@@ -4627,15 +4853,28 @@ impl TimelineStore for SqliteTimelineStore {
                             )
                             .optional()
                             .map_err(error)?;
-                        row.map(|(sequence, uuid_id, bytes, interpreter, state)| {
-                            Ok(RecoverySnapshot {
-                                sequence,
-                                event_id: super::compact::decode_event_id(uuid_id, &bytes)?,
-                                interpreter,
-                                state,
+                        let hot_snap = row
+                            .map(|(sequence, uuid_id, bytes, interpreter, state)| -> Result<_> {
+                                Ok(RecoverySnapshot {
+                                    sequence,
+                                    event_id: super::compact::decode_event_id(uuid_id, &bytes)?,
+                                    interpreter,
+                                    state,
+                                })
                             })
+                            .transpose()?;
+                        Ok(match (hot_snap, cold_snap) {
+                            (Some(h), Some(c)) => {
+                                if h.sequence >= c.sequence {
+                                    Some(h)
+                                } else {
+                                    Some(c)
+                                }
+                            }
+                            (Some(h), None) => Some(h),
+                            (None, Some(c)) => Some(c),
+                            (None, None) => None,
                         })
-                        .transpose()
                     } else {
                         connection
                             .query_row(

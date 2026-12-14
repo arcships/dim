@@ -584,16 +584,19 @@ fn save_root(
 pub(super) fn event(
     connection: &Connection,
     session: &str,
-    branch: &str,
+    branch_id: &str,
     event: &AgentEvent,
 ) -> Result<()> {
+    if super::cold::has_cold_pack(connection, session)? {
+        branch(connection, session, branch_id)?;
+    }
     event_profiles(
         connection,
         session,
-        branch,
+        branch_id,
         event.kind.key(),
         event.sequence,
-        &|path| event_property(event, branch, path),
+        &|path| event_property(event, branch_id, path),
         PROFILES,
         true,
     )

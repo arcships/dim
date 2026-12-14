@@ -3,6 +3,7 @@ mod backup;
 mod binding;
 mod catalog;
 mod codec;
+mod cold;
 mod compact;
 mod export;
 mod face;
@@ -33,6 +34,7 @@ pub(crate) use catalog::{
 pub use catalog::{ThreadLookupReadTrace, ThreadReferenceTarget};
 #[cfg(feature = "testing")]
 pub use codec::NodeLoads;
+pub use cold::{SealOutcome, SealedStore, seal_session, seal_store};
 pub use dim_agent_capabilities::file_access::WorktreeDirectory;
 pub use export::export_timeline;
 pub use identities::initialize_session_output_id_index;

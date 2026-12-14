@@ -86,6 +86,8 @@ mod v60_content_addressing;
 #[path = "storage_flow/v62_format_evolution.rs"]
 mod v62_format_evolution;
 
+#[path = "storage_flow/cold_pack.rs"]
+mod cold_pack;
 #[path = "storage_flow/member_nodes_index.rs"]
 mod member_nodes_index;
 
@@ -513,6 +515,10 @@ const V57_ADDITIONS: &[&str] = &[
 ];
 const V64_ADDITIONS: &[&str] =
     &["CREATE INDEX timeline_member_nodes_by_session ON timeline_member_nodes(session_id)"];
+const V66_ADDITIONS: &[&str] = &[
+    "CREATE TABLE timeline_cold_packs (session_id TEXT NOT NULL PRIMARY KEY REFERENCES agent_sessions(session_id), pack_version INTEGER NOT NULL CHECK (pack_version = 1), sealed_branches TEXT NOT NULL, branch_summary TEXT NOT NULL, manifest BLOB NOT NULL)",
+    "CREATE TABLE timeline_cold_blocks (session_id TEXT NOT NULL REFERENCES agent_sessions(session_id), block_id INTEGER NOT NULL CHECK (block_id >= 0), kind INTEGER NOT NULL CHECK (kind IN (0, 1, 2)), payload BLOB NOT NULL, PRIMARY KEY (session_id, block_id))",
+];
 
 fn drop_v55(connection: &Connection) {
     connection
@@ -787,6 +793,8 @@ fn downgrade_v62_to_v61(connection: &Connection) {
     connection
         .execute_batch(
             "DROP INDEX IF EXISTS timeline_member_nodes_by_session;
+             DROP TABLE IF EXISTS timeline_cold_blocks;
+             DROP TABLE IF EXISTS timeline_cold_packs;
              DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 61));
              INSERT INTO agent_store_format VALUES (61);
@@ -912,6 +920,7 @@ fn schema_of(version: u32) -> Vec<String> {
         .chain(V56_ADDITIONS.iter().filter(|_| version >= 56))
         .chain(V57_ADDITIONS.iter().filter(|_| version >= 57))
         .chain(V64_ADDITIONS.iter().filter(|_| version >= 64))
+        .chain(V66_ADDITIONS.iter().filter(|_| version >= 66))
         .chain(["CREATE INDEX timeline_events_branch_interrupts ON timeline_events(session_id, branch_id, sequence) WHERE kind = 'stop/interrupt' AND json_extract(body, '$.record.event.data.scope') = 'branch'"].iter().filter(|_| version >= 47))
         .filter(|sql| version <= 24 || !sql.starts_with("CREATE INDEX timeline_events_by_end "))
         .filter(|sql| {
@@ -11930,7 +11939,9 @@ async fn sqlite_upgrades_format_64_to_65_as_pure_marker_and_persists_input_refer
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
-            "DROP TABLE agent_store_format;
+            "DROP TABLE timeline_cold_blocks;
+             DROP TABLE timeline_cold_packs;
+             DROP TABLE agent_store_format;
              CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 64));
              INSERT INTO agent_store_format VALUES (64);",
         )

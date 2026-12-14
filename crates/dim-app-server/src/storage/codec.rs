@@ -1027,6 +1027,7 @@ struct ContentCache {
     binary_hashes: bool,
     encoded: bool,
     decode_context: Option<zstd::zstd_safe::DCtx<'static>>,
+    cold: Option<super::cold::ColdContentLookup>,
 }
 impl ContentCache {
     fn new(budget: usize, binary_hashes: bool, encoded: bool) -> Self {
@@ -1037,6 +1038,7 @@ impl ContentCache {
             binary_hashes,
             encoded,
             decode_context: None,
+            cold: None,
         }
     }
     fn get(&self, reference: &str) -> Option<Content> {
@@ -1054,44 +1056,51 @@ impl ContentCache {
         session: &str,
         reference: &str,
     ) -> Result<Content> {
-        let hash_bytes = if self.binary_hashes {
-            super::compact::decode_hex32(reference).ok()
+        let (kind, body) = if let Some(cold) = self.cold.as_mut()
+            && let Some(found) = cold.fetch_content(connection, session, reference)?
+        {
+            found
         } else {
-            None
-        };
-        let sql = if self.encoded {
-            "SELECT kind, body, encoding FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
-        } else {
-            "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
-        };
-        let encoded = self.encoded;
-        let mut statement = connection.prepare_cached(sql).map_err(error)?;
-        let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, FetchedBody, i64)> {
-            let encoding = if encoded { row.get(2)? } else { 0 };
-            let body = if encoding == 0 {
-                FetchedBody::Text(row.get(1)?)
+            let hash_bytes = if self.binary_hashes {
+                super::compact::decode_hex32(reference).ok()
             } else {
-                FetchedBody::Bytes(content_body(row, 1)?)
+                None
             };
-            Ok((row.get(0)?, body, encoding))
-        };
-        let row = match (&hash_bytes, self.binary_hashes) {
-            (Some(hash_bytes), _) => statement
-                .query_row(params![session, &hash_bytes[..]], read)
-                .optional(),
-            (None, true) => Ok(None),
-            (None, false) => statement
-                .query_row(params![session, reference], read)
-                .optional(),
-        }
-        .map_err(error)?;
-        let (kind, stored, encoding) =
-            row.ok_or_else(|| error(format!("missing request content {reference}")))?;
-        let body = match stored {
-            FetchedBody::Text(body) => body,
-            FetchedBody::Bytes(stored) => {
-                decode_content_with(&mut self.decode_context, &stored, encoding)?
+            let sql = if self.encoded {
+                "SELECT kind, body, encoding FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
+            } else {
+                "SELECT kind, body FROM timeline_content WHERE session_id = ?1 AND hash = ?2"
+            };
+            let encoded = self.encoded;
+            let mut statement = connection.prepare_cached(sql).map_err(error)?;
+            let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, FetchedBody, i64)> {
+                let encoding = if encoded { row.get(2)? } else { 0 };
+                let body = if encoding == 0 {
+                    FetchedBody::Text(row.get(1)?)
+                } else {
+                    FetchedBody::Bytes(content_body(row, 1)?)
+                };
+                Ok((row.get(0)?, body, encoding))
+            };
+            let row = match (&hash_bytes, self.binary_hashes) {
+                (Some(hash_bytes), _) => statement
+                    .query_row(params![session, &hash_bytes[..]], read)
+                    .optional(),
+                (None, true) => Ok(None),
+                (None, false) => statement
+                    .query_row(params![session, reference], read)
+                    .optional(),
             }
+            .map_err(error)?;
+            let (kind, stored, encoding) =
+                row.ok_or_else(|| error(format!("missing request content {reference}")))?;
+            let body = match stored {
+                FetchedBody::Text(body) => body,
+                FetchedBody::Bytes(stored) => {
+                    decode_content_with(&mut self.decode_context, &stored, encoding)?
+                }
+            };
+            (kind, body)
         };
         if hash(&kind, &body) != reference {
             return Err(error(format!("request content hash mismatch {reference}")));
@@ -1216,6 +1225,10 @@ impl Reader {
             loads: NodeLoads::default(),
         }
     }
+    pub(super) fn set_cold(&mut self, cold: Option<super::cold::ColdContentLookup>) {
+        self.cache.cold = cold;
+    }
+
     pub(super) fn begin_hold(&mut self) {
         #[cfg(feature = "testing")]
         if self.hold > 0 {
@@ -1273,9 +1286,14 @@ impl Reader {
         array: &arrays::Reference,
         index: u64,
     ) -> Result<Option<Value>> {
-        let reference =
+        let reference = if let Some(cold) = self.cache.cold.as_ref()
+            && let Some(found) = cold.array_content_ref(&array.id, index)?
+        {
+            found
+        } else {
             arrays::content_ref(connection, session, array, index, self.cache.binary_hashes)?
-                .ok_or_else(|| error("array element is outside its source"))?;
+                .ok_or_else(|| error("array element is outside its source"))?
+        };
         let Some(content) = self.content(connection, session, &reference)? else {
             return Ok(None);
         };
@@ -1294,7 +1312,14 @@ impl Reader {
         session: &str,
         array: &arrays::Reference,
     ) -> Result<Option<Value>> {
-        arrays::check(connection, session, array, self.cache.binary_hashes)?;
+        if !self
+            .cache
+            .cold
+            .as_ref()
+            .is_some_and(|cold| cold.array_check(&array.id, array.length))
+        {
+            arrays::check(connection, session, array, self.cache.binary_hashes)?;
+        }
         let mut walk = self.array_walk.take().unwrap_or_else(|| ArrayWalk {
             id: array.id.clone(),
             values: Vec::new(),
@@ -1470,7 +1495,14 @@ impl Reader {
                 return Err(error("array reference also has inline changes"));
             }
             if let Some(rest) = path.strip_prefix("data.changes") {
-                arrays::check(connection, session, array, self.cache.binary_hashes)?;
+                if !self
+                    .cache
+                    .cold
+                    .as_ref()
+                    .is_some_and(|cold| cold.array_check(&array.id, array.length))
+                {
+                    arrays::check(connection, session, array, self.cache.binary_hashes)?;
+                }
                 if rest.is_empty() || rest.starts_with("[]") {
                     let Some(value) = self.array(connection, session, array)? else {
                         return Ok(None);

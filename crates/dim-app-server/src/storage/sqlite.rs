@@ -18,9 +18,10 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const FORMAT: u32 = 65;
+pub const FORMAT: u32 = 66;
 pub const FORMAT_BEFORE_CONTENT_COMPRESSION: u32 = 62;
 const FORMAT_MEMBER_INDEX: u32 = 64;
+const FORMAT_COLD_PACKS: u32 = 66;
 pub(super) const LEGACY_V61_FORMAT: u32 = 61;
 const MIN_FORMAT: u32 = UPGRADES[0].0;
 const CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
@@ -100,7 +101,7 @@ const PROVIDER_V51: &[(&str, &str)] = &[
 pub(super) const SCHEMA: &[(&str, &str)] = &[
     (
         "agent_store_format",
-        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 65))",
+        "CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 66))",
     ),
     (
         "settings_documents",
@@ -522,6 +523,11 @@ pub(super) fn upgrade_additive_format_in_place(connection: &Connection, from: u3
             connection.execute_batch(sql).map_err(storage)?;
         }
     }
+    for (name, sql) in super::cold::SCHEMA {
+        if !actual.iter().any(|(existing, _)| existing == name) {
+            connection.execute_batch(sql).map_err(storage)?;
+        }
+    }
     connection
         .execute_batch("DROP TABLE agent_store_format")
         .map_err(storage)?;
@@ -562,6 +568,11 @@ fn schema_of(version: u32) -> Vec<(&'static str, String)> {
             )
             .chain(super::arrays::SCHEMA)
             .chain(super::identities::SCHEMA)
+            .chain(
+                super::cold::SCHEMA
+                    .iter()
+                    .filter(|_| version >= FORMAT_COLD_PACKS),
+            )
             .map(|(name, sql)| {
                 let sql = match *name {
                     "agent_store_format" => format_table(version),
@@ -1747,6 +1758,7 @@ impl SqliteStorage {
                 .chain(super::members::INDEXES)
                 .chain(super::arrays::SCHEMA)
                 .chain(super::identities::SCHEMA)
+                .chain(super::cold::SCHEMA)
             {
                 connection.execute_batch(sql).map_err(storage)?;
             }
