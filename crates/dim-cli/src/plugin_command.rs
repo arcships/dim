@@ -1,75 +1,504 @@
 use crate::model::session::PluginAction;
 use crate::{
     Result,
-    client::Client,
+    client::{Client, RpcError},
     sanitize::{safe, safe_line},
 };
 use dim_client::Message;
 use serde_json::{Value, json};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "Use plugin list | install <path|git-url|owner/repo|item@marketplace> [--ref R] [--id ID] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--no-enable] | enable <name> [--use ID|builtin|default] [--native|--compat] | disable <name> [--native|--compat] | reload <name> [--native|--compat] | update <id|name> [--ref R] [--native|--compat] | check-update [name] | remove <id|name> [--native|--compat] | marketplace <add|list|upgrade|remove|items|info|install> ...";
+const MARKETPLACE_USAGE: &str = "Use plugin marketplace add <path|git-url|owner/repo> [--name N] [--ref R] | list | upgrade [name] | remove <name> | items [marketplace] [--query Q] [--category C] | info <item@marketplace> | install <item@marketplace> [--skill S ...] [--overwrite] [--no-enable]";
+
+const COMPAT_READY_TIMEOUT: Duration = Duration::from_secs(15);
+const COMPAT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+fn is_catalog_segment(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value != "."
+        && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_marketplace_target(value: &str) -> bool {
+    if value.contains("://")
+        || value.contains('/')
+        || value.contains('\\')
+        || value.starts_with("git@")
+    {
+        return false;
+    }
+    let Some((item, market)) = value.rsplit_once('@') else {
+        return false;
+    };
+    is_catalog_segment(item) && is_catalog_segment(market)
+}
+
+fn is_github_shorthand(value: &str) -> bool {
+    if value.contains("://")
+        || value.contains('\\')
+        || value.starts_with('.')
+        || value.starts_with('/')
+        || value.starts_with('~')
+        || value.starts_with("git@")
+        || value.contains(':')
+    {
+        return false;
+    }
+    let without_ref = match value.rsplit_once('@') {
+        Some((prefix, reference)) if !reference.is_empty() && !reference.contains('/') => prefix,
+        Some(_) => return false,
+        None => value,
+    };
+    let mut parts = without_ref.split('/');
+    let (Some(owner), Some(repo)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    is_catalog_segment(owner)
+        && is_catalog_segment(repo)
+        && parts.all(|segment| !segment.is_empty() && segment != "." && segment != "..")
+}
+
+fn detect_local_format(dir: &Path) -> (bool, bool) {
+    let has_native = dir.join("dim-plugin.json").is_file();
+    let has_compat = dir.join(".codex-plugin").join("plugin.json").is_file()
+        || dir.join(".claude-plugin").join("plugin.json").is_file();
+    (has_native, has_compat)
+}
 
 pub fn parse(
     args: &mut dyn Iterator<Item = String>,
 ) -> std::result::Result<(String, Value), String> {
-    const USAGE: &str = "Use plugin list | install <path|git-url> [--ref R] [--id ID] [--no-enable] | install --optional <name> [--id ID] [--no-enable] | enable <name> [--use ID|builtin|default] | disable <name> | reload <name> | update <id> | remove <id>";
     let command = args.next().ok_or(USAGE)?;
     let rest: Vec<String> = args.collect();
-    let one = |field: &str| match rest.as_slice() {
-        [value] if !value.starts_with("--") => Ok(json!({ field: value })),
-        _ => Err(USAGE.to_owned()),
+    match command.as_str() {
+        "list" if rest.is_empty() => Ok(("plugin.list".into(), json!({}))),
+        "install" => parse_install(rest),
+        "enable" => parse_enable(rest),
+        "disable" | "reload" => parse_named_toggle(&command, rest),
+        "update" => parse_update(rest),
+        "check-update" => match rest.as_slice() {
+            [] => Ok(("compat_plugin.check_update".into(), json!({}))),
+            [name] if !name.starts_with("--") => {
+                Ok(("compat_plugin.check_update".into(), json!({"name": name})))
+            }
+            _ => Err(USAGE.into()),
+        },
+        "remove" => parse_remove(rest),
+        "marketplace" => parse_marketplace(rest),
+        _ => Err(USAGE.into()),
+    }
+}
+
+fn parse_install(rest: Vec<String>) -> std::result::Result<(String, Value), String> {
+    let mut source = None;
+    let mut optional = None;
+    let mut reference = None;
+    let mut id = None;
+    let mut enable = true;
+    let mut overwrite = false;
+    let mut format: Option<String> = None;
+    let mut skills: Vec<String> = Vec::new();
+    let mut iter = rest.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--ref" => reference = Some(iter.next().ok_or(USAGE)?),
+            "--id" => id = Some(iter.next().ok_or(USAGE)?),
+            "--optional" => optional = Some(iter.next().ok_or(USAGE)?),
+            "--no-enable" => enable = false,
+            "--overwrite" => overwrite = true,
+            "--skill" => skills.push(iter.next().ok_or(USAGE)?),
+            "--format" => {
+                let value = iter.next().ok_or(USAGE)?;
+                if value != "native" && value != "compat" {
+                    return Err("--format must be native or compat".into());
+                }
+                format = Some(value);
+            }
+            value if value.starts_with("--") || source.is_some() => return Err(USAGE.into()),
+            value => source = Some(value.to_owned()),
+        }
+    }
+
+    if let Some(opt_name) = optional {
+        if source.is_some()
+            || !skills.is_empty()
+            || overwrite
+            || format.as_deref() == Some("compat")
+        {
+            return Err(USAGE.into());
+        }
+        if reference.is_some() {
+            return Err("--ref applies to a Git URL".into());
+        }
+        let mut params = json!({"source": {"optional": opt_name}, "enable": enable});
+        if let Some(id) = id {
+            params["id"] = json!(id);
+        }
+        return Ok(("plugin.install".into(), strip_nulls(params)));
+    }
+
+    let Some(target) = source else {
+        return Err(USAGE.into());
     };
-    let params = match command.as_str() {
-        "list" if rest.is_empty() => json!({}),
-        "install" => {
+
+    if is_marketplace_target(&target) {
+        if format.as_deref() == Some("native") || id.is_some() || reference.is_some() {
+            return Err(USAGE.into());
+        }
+        let mut params = json!({
+            "target": target,
+            "enable": enable,
+            "overwrite": overwrite,
+        });
+        if !skills.is_empty() {
+            params["skills"] = json!(skills);
+        }
+        return Ok(("compat_marketplace.install".into(), strip_nulls(params)));
+    }
+
+    let compat_requested = format.as_deref() == Some("compat") || !skills.is_empty() || overwrite;
+    if compat_requested && id.is_some() {
+        return Err("--id applies only to native Dim plugins".into());
+    }
+
+    if target.contains("://") {
+        if compat_requested {
+            let mut params = json!({
+                "source": target,
+                "ref": reference,
+                "enable": enable,
+                "overwrite": overwrite,
+            });
+            if !skills.is_empty() {
+                params["skills"] = json!(skills);
+            }
+            return Ok(("compat_plugin.install".into(), strip_nulls(params)));
+        }
+        let mut params = json!({
+            "source": {"git": target, "ref": reference},
+            "enable": enable,
+        });
+        if let Some(id) = id {
+            params["id"] = json!(id);
+        }
+        if format.as_deref() == Some("native") {
+            params["__format"] = json!("native");
+        }
+        return Ok(("plugin.install".into(), strip_nulls(params)));
+    }
+
+    if target.starts_with("git@") {
+        if format.as_deref() == Some("native") {
+            return Err("native Git installs require https:// or ssh:// URLs".into());
+        }
+        let mut params = json!({
+            "source": target,
+            "ref": reference,
+            "enable": enable,
+            "overwrite": overwrite,
+        });
+        if !skills.is_empty() {
+            params["skills"] = json!(skills);
+        }
+        return Ok(("compat_plugin.install".into(), strip_nulls(params)));
+    }
+
+    let local_path = std::env::current_dir()
+        .map_err(|error| error.to_string())?
+        .join(&target);
+    let local_exists = local_path.is_dir();
+
+    if !local_exists
+        && is_github_shorthand(&target)
+        && format.as_deref() != Some("native")
+        && id.is_none()
+    {
+        let mut params = json!({
+            "source": target,
+            "ref": reference,
+            "enable": enable,
+            "overwrite": overwrite,
+        });
+        if !skills.is_empty() {
+            params["skills"] = json!(skills);
+        }
+        return Ok(("compat_plugin.install".into(), strip_nulls(params)));
+    }
+
+    if reference.is_some() {
+        return Err("--ref applies to a Git URL".into());
+    }
+
+    let (has_native, has_compat) = if local_exists {
+        detect_local_format(&local_path)
+    } else {
+        (false, false)
+    };
+
+    if format.is_none() && has_native && has_compat {
+        return Err(
+            "directory contains both dim-plugin.json and a Codex/Claude manifest; pass --format native or --format compat"
+                .into(),
+        );
+    }
+
+    if compat_requested || (format.is_none() && has_compat && !has_native) {
+        let mut params = json!({
+            "source": local_path,
+            "enable": enable,
+            "overwrite": overwrite,
+        });
+        if !skills.is_empty() {
+            params["skills"] = json!(skills);
+        }
+        return Ok(("compat_plugin.install".into(), strip_nulls(params)));
+    }
+
+    let mut params = json!({"source": {"path": local_path}, "enable": enable});
+    if let Some(id) = id {
+        params["id"] = json!(id);
+    }
+    Ok(("plugin.install".into(), strip_nulls(params)))
+}
+
+fn parse_enable(rest: Vec<String>) -> std::result::Result<(String, Value), String> {
+    let mut name = None;
+    let mut use_ = None;
+    let mut mode: Option<&'static str> = None;
+    let mut iter = rest.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--use" => use_ = Some(iter.next().ok_or(USAGE)?),
+            "--native" if mode.is_none() => mode = Some("native"),
+            "--compat" if mode.is_none() => mode = Some("compat"),
+            value if value.starts_with("--") || name.is_some() => return Err(USAGE.into()),
+            value => name = Some(value.to_owned()),
+        }
+    }
+    let Some(name) = name else {
+        return Err(USAGE.into());
+    };
+    if mode == Some("compat") {
+        if use_.is_some() {
+            return Err("--use applies only to native Dim plugins".into());
+        }
+        return Ok(("compat_plugin.enable".into(), json!({"name": name})));
+    }
+    let mut params = json!({"name": name, "use": use_});
+    if mode == Some("native") {
+        params["__native"] = json!(true);
+    }
+    Ok(("plugin.enable".into(), strip_nulls(params)))
+}
+
+fn parse_named_toggle(
+    command: &str,
+    rest: Vec<String>,
+) -> std::result::Result<(String, Value), String> {
+    let mut name = None;
+    let mut mode: Option<&'static str> = None;
+    for arg in rest {
+        match arg.as_str() {
+            "--native" if mode.is_none() => mode = Some("native"),
+            "--compat" if mode.is_none() => mode = Some("compat"),
+            value if value.starts_with("--") || name.is_some() => return Err(USAGE.into()),
+            value => name = Some(value.to_owned()),
+        }
+    }
+    let Some(name) = name else {
+        return Err(USAGE.into());
+    };
+    if mode == Some("compat") {
+        return Ok((format!("compat_plugin.{command}"), json!({"name": name})));
+    }
+    let mut params = json!({"name": name});
+    if mode == Some("native") {
+        params["__native"] = json!(true);
+    }
+    Ok((format!("plugin.{command}"), params))
+}
+
+fn parse_update(rest: Vec<String>) -> std::result::Result<(String, Value), String> {
+    let mut target = None;
+    let mut reference = None;
+    let mut mode: Option<&'static str> = None;
+    let mut iter = rest.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--ref" => reference = Some(iter.next().ok_or(USAGE)?),
+            "--native" if mode.is_none() => mode = Some("native"),
+            "--compat" if mode.is_none() => mode = Some("compat"),
+            value if value.starts_with("--") || target.is_some() => return Err(USAGE.into()),
+            value => target = Some(value.to_owned()),
+        }
+    }
+    let Some(target) = target else {
+        return Err(USAGE.into());
+    };
+    if mode == Some("compat") {
+        return Ok((
+            "compat_plugin.update".into(),
+            strip_nulls(json!({"name": target, "ref": reference})),
+        ));
+    }
+    let mut params = json!({"id": target, "ref": reference});
+    if mode == Some("native") {
+        params["__native"] = json!(true);
+    }
+    Ok(("plugin.update".into(), strip_nulls(params)))
+}
+
+fn parse_remove(rest: Vec<String>) -> std::result::Result<(String, Value), String> {
+    let mut target = None;
+    let mut mode: Option<&'static str> = None;
+    for arg in rest {
+        match arg.as_str() {
+            "--native" if mode.is_none() => mode = Some("native"),
+            "--compat" if mode.is_none() => mode = Some("compat"),
+            value if value.starts_with("--") || target.is_some() => return Err(USAGE.into()),
+            value => target = Some(value.to_owned()),
+        }
+    }
+    let Some(target) = target else {
+        return Err(USAGE.into());
+    };
+    if mode == Some("compat") {
+        return Ok(("compat_plugin.remove".into(), json!({"name": target})));
+    }
+    let mut params = json!({"id": target});
+    if mode == Some("native") {
+        params["__native"] = json!(true);
+    }
+    Ok(("plugin.remove".into(), params))
+}
+
+fn parse_marketplace(rest: Vec<String>) -> std::result::Result<(String, Value), String> {
+    let mut iter = rest.into_iter();
+    let sub = iter.next().ok_or(MARKETPLACE_USAGE)?;
+    match sub.as_str() {
+        "add" => {
             let mut source = None;
-            let mut optional = None;
-            let (mut reference, mut id, mut enable) = (None, None, true);
-            let mut rest = rest.into_iter();
-            while let Some(arg) = rest.next() {
+            let mut name = None;
+            let mut reference = None;
+            while let Some(arg) = iter.next() {
                 match arg.as_str() {
-                    "--ref" => reference = Some(rest.next().ok_or(USAGE)?),
-                    "--id" => id = Some(rest.next().ok_or(USAGE)?),
-                    "--optional" => optional = Some(rest.next().ok_or(USAGE)?),
-                    "--no-enable" => enable = false,
+                    "--name" => name = Some(iter.next().ok_or(MARKETPLACE_USAGE)?),
+                    "--ref" => reference = Some(iter.next().ok_or(MARKETPLACE_USAGE)?),
                     value if value.starts_with("--") || source.is_some() => {
-                        return Err(USAGE.into());
+                        return Err(MARKETPLACE_USAGE.into());
                     }
                     value => source = Some(value.to_owned()),
                 }
             }
-            let source = match (optional, source) {
-                (Some(name), None) if reference.is_none() => json!({"optional": name}),
-                (Some(_), None) => return Err("--ref applies to a Git URL".into()),
-                (Some(_), Some(_)) => return Err(USAGE.into()),
-                (None, None) => return Err(USAGE.into()),
-                (None, Some(source)) if source.contains("://") => {
-                    json!({"git": source, "ref": reference})
-                }
-                (None, Some(_)) if reference.is_some() => {
-                    return Err("--ref applies to a Git URL".into());
-                }
-                (None, Some(source)) => {
-                    let path = std::env::current_dir()
-                        .map_err(|error| error.to_string())?
-                        .join(&source);
-                    json!({"path": path})
-                }
+            let Some(source) = source else {
+                return Err(MARKETPLACE_USAGE.into());
             };
-            let mut params = json!({"source": source, "enable": enable});
-            if let Some(id) = id {
-                params["id"] = json!(id);
-            }
-            params
+            let resolved_source = if source.contains("://")
+                || source.starts_with("git@")
+                || is_github_shorthand(&source)
+            {
+                source
+            } else {
+                std::env::current_dir()
+                    .map_err(|error| error.to_string())?
+                    .join(&source)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            Ok((
+                "compat_marketplace.add".into(),
+                strip_nulls(json!({"source": resolved_source, "name": name, "ref": reference})),
+            ))
         }
-        "enable" => match rest.as_slice() {
-            [name] if !name.starts_with("--") => json!({"name": name}),
-            [name, flag, use_] if flag == "--use" => json!({"name": name, "use": use_}),
-            _ => return Err(USAGE.into()),
-        },
-        "disable" | "reload" => one("name")?,
-        "update" | "remove" => one("id")?,
-        _ => return Err(USAGE.into()),
-    };
-    Ok((format!("plugin.{command}"), strip_nulls(params)))
+        "list" if iter.next().is_none() => Ok(("compat_marketplace.list".into(), json!({}))),
+        "upgrade" => {
+            let remaining: Vec<String> = iter.collect();
+            match remaining.as_slice() {
+                [] => Ok(("compat_marketplace.upgrade".into(), json!({}))),
+                [name] if !name.starts_with("--") => {
+                    Ok(("compat_marketplace.upgrade".into(), json!({"name": name})))
+                }
+                _ => Err(MARKETPLACE_USAGE.into()),
+            }
+        }
+        "remove" => {
+            let remaining: Vec<String> = iter.collect();
+            match remaining.as_slice() {
+                [name] if !name.starts_with("--") => {
+                    Ok(("compat_marketplace.remove".into(), json!({"name": name})))
+                }
+                _ => Err(MARKETPLACE_USAGE.into()),
+            }
+        }
+        "items" => {
+            let mut marketplace = None;
+            let mut query = None;
+            let mut category = None;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--query" | "-q" => query = Some(iter.next().ok_or(MARKETPLACE_USAGE)?),
+                    "--category" => category = Some(iter.next().ok_or(MARKETPLACE_USAGE)?),
+                    value if value.starts_with("--") || marketplace.is_some() => {
+                        return Err(MARKETPLACE_USAGE.into());
+                    }
+                    value => marketplace = Some(value.to_owned()),
+                }
+            }
+            Ok((
+                "compat_marketplace.items".into(),
+                strip_nulls(json!({
+                    "marketplace": marketplace,
+                    "query": query,
+                    "category": category,
+                })),
+            ))
+        }
+        "info" => {
+            let remaining: Vec<String> = iter.collect();
+            match remaining.as_slice() {
+                [target] if !target.starts_with("--") => {
+                    Ok(("compat_marketplace.info".into(), json!({"target": target})))
+                }
+                _ => Err(MARKETPLACE_USAGE.into()),
+            }
+        }
+        "install" => {
+            let mut target = None;
+            let mut skills: Vec<String> = Vec::new();
+            let mut overwrite = false;
+            let mut enable = true;
+            while let Some(arg) = iter.next() {
+                match arg.as_str() {
+                    "--skill" => skills.push(iter.next().ok_or(MARKETPLACE_USAGE)?),
+                    "--overwrite" => overwrite = true,
+                    "--no-enable" => enable = false,
+                    value if value.starts_with("--") || target.is_some() => {
+                        return Err(MARKETPLACE_USAGE.into());
+                    }
+                    value => target = Some(value.to_owned()),
+                }
+            }
+            let Some(target) = target else {
+                return Err(MARKETPLACE_USAGE.into());
+            };
+            let mut params = json!({
+                "target": target,
+                "enable": enable,
+                "overwrite": overwrite,
+            });
+            if !skills.is_empty() {
+                params["skills"] = json!(skills);
+            }
+            Ok(("compat_marketplace.install".into(), strip_nulls(params)))
+        }
+        _ => Err(MARKETPLACE_USAGE.into()),
+    }
 }
 
 pub fn call(action: &PluginAction) -> (&'static str, Value) {
@@ -94,36 +523,393 @@ fn strip_nulls(mut value: Value) -> Value {
     value
 }
 
-pub async fn run(client: &mut Client, method: &str, params: Value) -> Result<i32> {
-    let id = client.send(method, params).await?;
-    let result = loop {
-        match client.next().await? {
-            Message::Response {
+async fn send_rpc(
+    client: &mut Client,
+    method: &str,
+    params: Value,
+) -> std::result::Result<Value, RpcError> {
+    let id = client
+        .send(method, params)
+        .await
+        .map_err(|error| RpcError {
+            code: -32603,
+            message: error.to_string(),
+            data: None,
+        })?;
+    loop {
+        match client.next().await {
+            Ok(Message::Response {
                 id: received,
                 result,
-            } if received == id => break result?,
-            Message::Notice {
+            }) if received == id => return result,
+            Ok(Message::Notice {
                 method: notice,
                 params,
-            } if notice == "management.progress" && params["id"].as_u64() == Some(id) => {
+            }) if notice == "management.progress" && params["id"].as_u64() == Some(id) => {
                 if let Some(phase) = params["data"]["phase"].as_str() {
                     eprintln!("{}...", safe(phase));
                 }
             }
-            _ => {}
+            Ok(_) => {}
+            Err(error) => {
+                return Err(RpcError {
+                    code: -32603,
+                    message: error.to_string(),
+                    data: None,
+                });
+            }
         }
-    };
+    }
+}
+
+fn rpc_app_error(error: &RpcError) -> Option<&str> {
+    error
+        .data
+        .as_ref()
+        .and_then(|data| data.get("appError"))
+        .and_then(Value::as_str)
+}
+
+fn is_method_unavailable(error: &RpcError) -> bool {
+    matches!(
+        rpc_app_error(error),
+        Some("unknown_method" | "service_reloading" | "service_unavailable")
+    ) || error.code == -32601
+}
+
+async fn ensure_compat_ready(client: &mut Client) -> Result<()> {
+    match send_rpc(client, "compat_plugin.list", json!({})).await {
+        Ok(_) => return Ok(()),
+        Err(error) if !is_method_unavailable(&error) => return Err(error.into()),
+        Err(_) => {}
+    }
+
+    let plugins = send_rpc(client, "plugin.list", json!({})).await?;
+    let entry = plugins
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["name"] == "compat-plugins"));
+
+    if let Some(entry) = entry {
+        if entry["off"] == true {
+            return Err(
+                "compat-plugins is disabled; enable it with: dimcode plugin enable compat-plugins"
+                    .into(),
+            );
+        }
+        if entry["status"] == "failed" {
+            let detail = entry["error"].as_str().unwrap_or("unknown failure");
+            return Err(format!("compat-plugins failed to start: {}", safe(detail)).into());
+        }
+        let waiting_for_node = entry["waitingFor"].as_array().is_some_and(|waits| {
+            waits.iter().any(|wait| {
+                wait.as_str()
+                    .is_some_and(|name| name.contains("node") || name.contains("Node"))
+            })
+        });
+        if waiting_for_node {
+            eprintln!("Installing Node runtime for compat-plugins...");
+            let _ = send_rpc(client, "runtime.install", json!({"name": "node"})).await?;
+        }
+    }
+
+    let deadline = Instant::now() + COMPAT_READY_TIMEOUT;
+    loop {
+        match send_rpc(client, "compat_plugin.list", json!({})).await {
+            Ok(_) => return Ok(()),
+            Err(error) if !is_method_unavailable(&error) => return Err(error.into()),
+            Err(_) if Instant::now() >= deadline => {
+                return Err(
+                    "compat-plugins did not become ready in time; inspect status with: dimcode plugin list"
+                        .into(),
+                );
+            }
+            Err(_) => tokio::time::sleep(COMPAT_POLL_INTERVAL).await,
+        }
+    }
+}
+
+async fn call_compat(client: &mut Client, method: &str, params: Value) -> Result<Value> {
+    match send_rpc(client, method, params.clone()).await {
+        Ok(value) => Ok(value),
+        Err(error) if is_method_unavailable(&error) => {
+            ensure_compat_ready(client).await?;
+            Ok(send_rpc(client, method, params).await?)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn native_owns(plugins: &Value, target: &str, by_id: bool) -> bool {
+    plugins.as_array().into_iter().flatten().any(|item| {
+        if !by_id && item["name"].as_str() == Some(target) {
+            return true;
+        }
+        if by_id {
+            item["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|candidate| candidate["id"].as_str() == Some(target))
+        } else {
+            false
+        }
+    })
+}
+
+fn compat_owns(compat_list: &Value, target: &str) -> bool {
+    compat_list["plugins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|item| item["name"].as_str() == Some(target))
+}
+
+pub async fn run(client: &mut Client, method: &str, mut params: Value) -> Result<i32> {
+    let force_native = params
+        .as_object_mut()
+        .and_then(|obj| obj.remove("__native"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let force_format = params
+        .as_object_mut()
+        .and_then(|obj| obj.remove("__format"))
+        .and_then(|v| v.as_str().map(str::to_owned));
+
     if method == "plugin.list" {
-        for item in result.as_array().into_iter().flatten() {
+        let native = send_rpc(client, "plugin.list", json!({})).await?;
+        for item in native.as_array().into_iter().flatten() {
             println!("{}", list_line(item));
         }
-    } else {
-        println!("{}", summary(method, &result));
+        if let Ok(compat) = send_rpc(client, "compat_plugin.list", json!({})).await {
+            let items = compat["plugins"].as_array().cloned().unwrap_or_default();
+            if !items.is_empty() {
+                println!("\nCompat plugins (Codex / Claude):");
+                for item in &items {
+                    println!("{}", compat_list_line(item));
+                }
+            }
+            for warning in compat["scanWarnings"].as_array().into_iter().flatten() {
+                if let Some(text) = warning.as_str() {
+                    eprintln!("compat warning: {}", safe_line(text));
+                }
+            }
+        }
+        return Ok(0);
     }
+
+    if method.starts_with("compat_plugin.") || method.starts_with("compat_marketplace.") {
+        let result = call_compat(client, method, params).await?;
+        print_compat_result(method, &result);
+        return Ok(0);
+    }
+
+    if method == "plugin.install"
+        && force_format.as_deref() != Some("native")
+        && params.get("id").is_none()
+        && params["source"].get("git").is_some()
+    {
+        match send_rpc(client, method, params.clone()).await {
+            Ok(result) => {
+                println!("{}", summary(method, &result));
+                report_unrunnable_hooks(client, &result).await;
+                return Ok(0);
+            }
+            Err(error) if rpc_app_error(&error) == Some("invalid_manifest") => {
+                let mut compat_params = json!({
+                    "source": params["source"]["git"],
+                    "enable": params.get("enable").and_then(Value::as_bool).unwrap_or(true),
+                });
+                if let Some(reference) = params["source"].get("ref") {
+                    compat_params["ref"] = reference.clone();
+                }
+                let result = call_compat(client, "compat_plugin.install", compat_params).await?;
+                print_compat_result("compat_plugin.install", &result);
+                return Ok(0);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    if !force_native
+        && matches!(
+            method,
+            "plugin.enable"
+                | "plugin.disable"
+                | "plugin.reload"
+                | "plugin.update"
+                | "plugin.remove"
+        )
+        && params.get("use").is_none()
+    {
+        let by_id = matches!(method, "plugin.update" | "plugin.remove");
+        let target = if by_id {
+            params["id"].as_str()
+        } else {
+            params["name"].as_str()
+        };
+        if let Some(target) = target
+            && let Ok(compat) = send_rpc(client, "compat_plugin.list", json!({})).await
+            && compat_owns(&compat, target)
+        {
+            let native = send_rpc(client, "plugin.list", json!({})).await?;
+            if native_owns(&native, target, by_id) {
+                return Err(format!(
+                    "plugin {:?} exists in both native and compat registries; pass --native or --compat",
+                    safe(target)
+                )
+                .into());
+            }
+            let sub = method.trim_start_matches("plugin.");
+            let mut compat_params = json!({"name": target});
+            if let Some(reference) = params.get("ref") {
+                compat_params["ref"] = reference.clone();
+            }
+            let compat_method = format!("compat_plugin.{sub}");
+            let result = call_compat(client, &compat_method, compat_params).await?;
+            print_compat_result(&compat_method, &result);
+            return Ok(0);
+        }
+    }
+
+    let result = send_rpc(client, method, params).await?;
+    println!("{}", summary(method, &result));
     if method == "plugin.install" {
         report_unrunnable_hooks(client, &result).await;
     }
     Ok(0)
+}
+
+fn print_compat_result(method: &str, result: &Value) {
+    match method {
+        "compat_plugin.install" | "compat_marketplace.install" => {
+            if let Some(plugin) = result.get("plugin") {
+                println!("installed {}", compat_list_line(plugin));
+            } else {
+                println!("{}", summary(method, result));
+            }
+            if let Some(selection) = result.get("skillSelection").filter(|v| !v.is_null()) {
+                let enabled = selection["enabledSkills"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                let disabled = selection["disabledSkills"]
+                    .as_array()
+                    .map(|a| a.len())
+                    .unwrap_or(0);
+                println!("  skills: {enabled} enabled, {disabled} disabled");
+                for warning in selection["warnings"].as_array().into_iter().flatten() {
+                    if let Some(text) = warning.as_str() {
+                        eprintln!("  warning: {}", safe_line(text));
+                    }
+                }
+            }
+        }
+        "compat_plugin.check_update" => {
+            if let Some(updates) = result["updates"].as_array() {
+                for entry in updates {
+                    println!(
+                        "{}  status={}{}",
+                        text(&entry["name"]),
+                        text(&entry["status"]),
+                        entry["reason"]
+                            .as_str()
+                            .map(|r| format!("  ({})", safe(r)))
+                            .unwrap_or_default()
+                    );
+                }
+            } else {
+                println!(
+                    "{}  status={}{}",
+                    text(&result["name"]),
+                    text(&result["status"]),
+                    result["reason"]
+                        .as_str()
+                        .map(|r| format!("  ({})", safe(r)))
+                        .unwrap_or_default()
+                );
+            }
+        }
+        "compat_marketplace.list" => {
+            for mkt in result["marketplaces"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  format={}  items={}  source={}",
+                    text(&mkt["name"]),
+                    text(&mkt["format"]),
+                    mkt["itemCount"].as_u64().unwrap_or(0),
+                    text(&mkt["source"]),
+                );
+                if let Some(error) = mkt["error"].as_str() {
+                    println!("    error: {}", safe(error));
+                }
+            }
+        }
+        "compat_marketplace.items" => {
+            for item in result["items"].as_array().into_iter().flatten() {
+                let status = if item["installable"] == false {
+                    "  browse-only"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}@{}  {}{}{}",
+                    text(&item["name"]),
+                    text(&item["marketplace"]),
+                    item["category"]
+                        .as_str()
+                        .map(|c| format!("[{}] ", safe(c)))
+                        .unwrap_or_default(),
+                    item["description"].as_str().map(safe).unwrap_or_default(),
+                    status,
+                );
+            }
+        }
+        _ => println!("{}", summary(method, result)),
+    }
+}
+
+fn compat_list_line(item: &Value) -> String {
+    let mut parts = Vec::new();
+    for key in ["skills", "mcp", "hooks", "bin"] {
+        if item["components"][key] == true {
+            parts.push(key);
+        }
+    }
+    let state = if item["enabled"] == true {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    let origin = if item["readOnly"] == true {
+        format!("{} (read-only)", text(&item["origin"]))
+    } else {
+        text(&item["origin"])
+    };
+    let mut line = format!(
+        "{}  compat/{}  {}  {}  components={}",
+        text(&item["name"]),
+        text(&item["format"]),
+        origin,
+        state,
+        if parts.is_empty() {
+            "-".to_owned()
+        } else {
+            parts.join(",")
+        },
+    );
+    if let Some(version) = item["version"].as_str() {
+        line.push_str(&format!("  v{}", safe(version)));
+    }
+    for warning in item["warnings"].as_array().into_iter().flatten() {
+        if let Some(text) = warning.as_str() {
+            line.push_str(&format!("\n    warning: {}", safe(text)));
+        }
+    }
+    for error in item["errors"].as_array().into_iter().flatten() {
+        if let Some(text) = error.as_str() {
+            line.push_str(&format!("\n    error: {}", safe(text)));
+        }
+    }
+    line
 }
 
 async fn report_unrunnable_hooks(client: &mut Client, result: &Value) {
@@ -222,7 +1008,11 @@ fn list_line(item: &Value) -> String {
 }
 
 fn summary(method: &str, result: &Value) -> String {
-    let mut parts = vec![method.trim_start_matches("plugin.").to_owned()];
+    let action = method
+        .trim_start_matches("compat_marketplace.")
+        .trim_start_matches("compat_plugin.")
+        .trim_start_matches("plugin.");
+    let mut parts = vec![action.to_owned()];
     for (field, value) in result.as_object().into_iter().flatten() {
         let value = match value {
             Value::String(text) => safe(text).to_string(),
@@ -345,6 +1135,70 @@ mod tests {
         ] {
             assert!(parsed(&args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn compat_and_marketplace_forms_auto_dispatch() {
+        assert_eq!(
+            parsed(&["install", "kit@acme", "--skill", "a", "--overwrite"]),
+            Ok((
+                "compat_marketplace.install".to_owned(),
+                json!({"target": "kit@acme", "skills": ["a"], "overwrite": true, "enable": true})
+            ))
+        );
+        assert_eq!(
+            parsed(&["install", "owner/repo", "--ref", "v2"]),
+            Ok((
+                "compat_plugin.install".to_owned(),
+                json!({"source": "owner/repo", "ref": "v2", "overwrite": false, "enable": true})
+            ))
+        );
+        assert_eq!(
+            parsed(&["marketplace", "add", "owner/market", "--name", "acme"]),
+            Ok((
+                "compat_marketplace.add".to_owned(),
+                json!({"source": "owner/market", "name": "acme"})
+            ))
+        );
+        assert_eq!(
+            parsed(&["marketplace", "items", "acme", "--query", "sql"]),
+            Ok((
+                "compat_marketplace.items".to_owned(),
+                json!({"marketplace": "acme", "query": "sql"})
+            ))
+        );
+        assert_eq!(
+            parsed(&["check-update", "kit"]),
+            Ok((
+                "compat_plugin.check_update".to_owned(),
+                json!({"name": "kit"})
+            ))
+        );
+        assert_eq!(
+            parsed(&["disable", "kit", "--compat"]),
+            Ok(("compat_plugin.disable".to_owned(), json!({"name": "kit"})))
+        );
+    }
+
+    #[test]
+    fn local_codex_directory_routes_to_compat_install() {
+        let dir = std::env::temp_dir().join(format!("dim-cli-compat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".codex-plugin")).unwrap();
+        std::fs::write(
+            dir.join(".codex-plugin/plugin.json"),
+            r#"{"name":"sample-kit"}"#,
+        )
+        .unwrap();
+        let target = dir.to_string_lossy().into_owned();
+        let result = parsed(&["install", &target]);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            result,
+            Ok((
+                "compat_plugin.install".to_owned(),
+                json!({"source": dir, "enable": true, "overwrite": false})
+            ))
+        );
     }
 
     #[test]

@@ -4511,3 +4511,678 @@ async fn a_failed_prompt_hook_proceeds_and_the_reply_names_it() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn runtime_contributions_survive_reconcile_and_withdraw_on_caller_dispose() {
+    use dim_agent_capabilities::{
+        Empty,
+        skills::{PluginRoot, SetSkillEnabled, SkillRoot, SkillsCatalog},
+        toolchain::{RegisterToolchainRequest, ToolchainSourceHost},
+    };
+    use dim_app_server::{
+        hooks_settings::{HooksService, RegisterHooksPlugin},
+        mcp::{McpService, RegisterMcpPlugin},
+    };
+    use rutis::Plugin;
+
+    let home = home();
+    let bundle = home.join("runtime-bundle");
+    std::fs::create_dir_all(bundle.join("skills/rt-alpha")).unwrap();
+    std::fs::create_dir_all(bundle.join("skills/rt-beta")).unwrap();
+    std::fs::create_dir_all(bundle.join("bin")).unwrap();
+    std::fs::write(
+        bundle.join("skills/rt-alpha/SKILL.md"),
+        "---\nname: rt-alpha\ndescription: Runtime alpha\n---\nAlpha body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        bundle.join("skills/rt-beta/SKILL.md"),
+        "---\nname: rt-beta\ndescription: Runtime beta\n---\nBeta body\n",
+    )
+    .unwrap();
+    let bundle_real = std::fs::canonicalize(&bundle).unwrap();
+
+    let (server, _, _) = start(config(&home)).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let skills = server.service::<SkillsCatalog>().unwrap();
+    let mcp = server.service::<McpService>().unwrap();
+    let hooks = server.service::<HooksService>().unwrap();
+    let toolchains = server.service::<ToolchainSourceHost>().unwrap();
+
+    struct RuntimeContributor {
+        skills: Arc<SkillsCatalog>,
+        mcp: Arc<McpService>,
+        hooks: Arc<HooksService>,
+        toolchains: Arc<ToolchainSourceHost>,
+        bundle: PathBuf,
+    }
+    impl Plugin for RuntimeContributor {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "RuntimeContributor"
+        }
+        async fn apply(&self, ctx: &rutis::Ctx, (): ()) -> rutis::Result {
+            let plugin = "compat:rt-kit".to_owned();
+            let dir = self.bundle.to_string_lossy().into_owned();
+            self.skills
+                .register_runtime(
+                    ctx,
+                    SkillRoot {
+                        plugin: plugin.clone(),
+                        root: self.bundle.join("skills").to_string_lossy().into_owned(),
+                    },
+                )
+                .await
+                .unwrap();
+            self.mcp
+                .register_runtime(
+                    ctx,
+                    RegisterMcpPlugin {
+                        plugin: plugin.clone(),
+                        dir: dir.clone(),
+                        document: json!({
+                            "mcpServers": {
+                                "rt_remote": {
+                                    "type": "http",
+                                    "url": "https://example.com/rt-mcp"
+                                }
+                            }
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+            self.hooks
+                .register_runtime(
+                    ctx,
+                    RegisterHooksPlugin {
+                        plugin: plugin.clone(),
+                        dir: dir.clone(),
+                        document: json!({
+                            "hooks": {
+                                "UserPromptSubmit": [{
+                                    "hooks": [{
+                                        "type": "command",
+                                        "command": "echo rt-hook"
+                                    }]
+                                }]
+                            }
+                        }),
+                    },
+                )
+                .unwrap();
+            self.toolchains
+                .register_runtime(
+                    ctx,
+                    RegisterToolchainRequest {
+                        plugin,
+                        bin: self.bundle.join("bin").to_string_lossy().into_owned(),
+                        root: dir,
+                    },
+                )
+                .unwrap();
+            Ok(())
+        }
+    }
+
+    let owner = rutis::Ctx::root_with(tokio::runtime::Handle::current());
+    let mounted = owner.plugin(RuntimeContributor {
+        skills: skills.clone(),
+        mcp: mcp.clone(),
+        hooks: hooks.clone(),
+        toolchains: toolchains.clone(),
+        bundle: bundle_real.clone(),
+    });
+    (&mounted).await.unwrap();
+
+    let plugin_skills = skills
+        .plugin_skills(PluginRoot {
+            plugin: "compat:rt-kit".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(plugin_skills.len(), 2, "{plugin_skills:?}");
+    let beta = plugin_skills
+        .iter()
+        .find(|entry| entry.name == "rt-beta")
+        .unwrap();
+    skills
+        .set_skill_enabled(SetSkillEnabled {
+            id: beta.id.clone(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+
+    let skills_cat = call(&mut client, "skills.catalog", json!({})).await;
+    let skill_entries = skills_cat["result"]["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{skills_cat}"));
+    assert!(
+        skill_entries
+            .iter()
+            .any(|s| s["name"] == "rt-alpha" && s["enabled"] == true),
+        "{skills_cat}"
+    );
+    assert!(
+        skill_entries
+            .iter()
+            .any(|s| s["name"] == "rt-beta" && s["enabled"] == false),
+        "{skills_cat}"
+    );
+
+    let mcp_cat = call(&mut client, "mcp.catalog", json!({})).await;
+    assert!(
+        mcp_cat["result"]["servers"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{mcp_cat}"))
+            .iter()
+            .any(|s| s["id"] == "compat:rt-kit:rt_remote" && s["source"] == "plugin"),
+        "{mcp_cat}"
+    );
+
+    let hooks_cat = call(&mut client, "hooks.catalog", json!({})).await;
+    assert!(
+        hooks_cat["result"]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["source"] == "plugin:compat:rt-kit"),
+        "{hooks_cat}"
+    );
+
+    let expected_bin = bundle_real.join("bin").to_string_lossy().into_owned();
+    assert!(
+        toolchains
+            .list(Empty {})
+            .unwrap()
+            .toolchains
+            .iter()
+            .any(|t| t.bin == expected_bin)
+    );
+
+    mounted.dispose().await.unwrap();
+    owner.shutdown().await.unwrap();
+
+    let skills_after = call(&mut client, "skills.catalog", json!({})).await;
+    assert!(
+        skills_after["result"]["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{skills_after}"))
+            .iter()
+            .all(|s| s["name"] != "rt-alpha" && s["name"] != "rt-beta"),
+        "{skills_after}"
+    );
+    let mcp_after = call(&mut client, "mcp.catalog", json!({})).await;
+    assert!(
+        mcp_after["result"]["servers"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{mcp_after}"))
+            .iter()
+            .all(|s| s["id"] != "compat:rt-kit:rt_remote"),
+        "{mcp_after}"
+    );
+    let hooks_after = call(&mut client, "hooks.catalog", json!({})).await;
+    assert!(
+        hooks_after["result"]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["source"] != "plugin:compat:rt-kit"),
+        "{hooks_after}"
+    );
+    assert!(
+        toolchains
+            .list(Empty {})
+            .unwrap()
+            .toolchains
+            .iter()
+            .all(|t| t.bin != expected_bin)
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires DIM_TEST_NODE and DIM_TEST_JS_RUNTIME"]
+async fn node_isolated_plugin_crash_recovery_and_compat_plugins_flow() {
+    use dim_agent_capabilities::{Empty, toolchain::ToolchainSourceHost};
+
+    let home = home();
+    let platform_home = home.join("user-home");
+    let shared_kit = platform_home.join(".agents/plugins/shared-kit");
+    std::fs::create_dir_all(shared_kit.join(".codex-plugin")).unwrap();
+    std::fs::create_dir_all(shared_kit.join("skills/shared-skill")).unwrap();
+    std::fs::create_dir_all(shared_kit.join("bin")).unwrap();
+    std::fs::write(
+        shared_kit.join(".codex-plugin/plugin.json"),
+        json!({"name": "shared-kit", "version": "0.1.0", "description": "Read-only shared kit"})
+            .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        shared_kit.join("skills/shared-skill/SKILL.md"),
+        "---\nname: shared-skill\ndescription: From shared agents root\n---\nShared body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shared_kit.join(".mcp.json"),
+        json!({
+            "mcpServers": {
+                "shared_http": {
+                    "url": "https://example.com/shared-mcp",
+                    "http_headers": {"X-Kit": "shared"},
+                    "oauth_resource": "https://example.com/resource"
+                },
+                "bad_conflict": {
+                    "url": "https://example.com/conflict",
+                    "headers": {"A": "1"},
+                    "http_headers": {"B": "2"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        shared_kit.join("hooks.json"),
+        json!({
+            "hooks": {
+                "UserPromptSubmit": [{
+                    "hooks": [{
+                        "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/shared-hook\"",
+                        "timeout": 1.5
+                    }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(shared_kit.join("bin/shared-hook"), "#!/bin/sh\necho ok\n").unwrap();
+
+    let shared_probe_dir = home.join("src/shared-probe");
+    std::fs::create_dir_all(&shared_probe_dir).unwrap();
+    std::fs::write(
+        shared_probe_dir.join("dim-plugin.json"),
+        json!({
+            "name": "shared-probe",
+            "code": {"entry": "index.mts", "inject": ["managementMethods"]}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        shared_probe_dir.join("index.mts"),
+        r#"
+export default Object.freeze({
+  name: 'SharedProbe',
+  provides: {},
+  inject: ['managementMethods'],
+  optional: [],
+  announces: true,
+  api: 3,
+  [Symbol.for('rutis.leaf-plugin')]: true,
+  [Symbol.for('rutis.plugin-file')]: import.meta.url,
+  async apply(ctx) {
+    await ctx.use('managementMethods').register(
+      'shared_probe',
+      [{ name: 'shared_probe.pid', mutating: false, interruption: 'report', progress: false }],
+      async () => ({ kind: 'value', value: { pid: process.pid } }),
+    )
+  },
+})
+"#,
+    )
+    .unwrap();
+
+    let iso_probe_dir = home.join("src/iso-probe");
+    std::fs::create_dir_all(iso_probe_dir.join("skills/iso-skill")).unwrap();
+    std::fs::create_dir_all(iso_probe_dir.join("bin")).unwrap();
+    std::fs::write(
+        iso_probe_dir.join("skills/iso-skill/SKILL.md"),
+        "---\nname: iso-skill\ndescription: Registered by isolated probe\n---\nIso body\n",
+    )
+    .unwrap();
+    std::fs::write(
+        iso_probe_dir.join("dim-plugin.json"),
+        json!({
+            "name": "iso-probe",
+            "code": {
+                "entry": "index.mts",
+                "isolated": true,
+                "inject": ["managementMethods", "skillsCatalog", "toolchainSourceHost"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let iso_skills_path = std::fs::canonicalize(iso_probe_dir.join("skills")).unwrap();
+    let iso_bin_path = std::fs::canonicalize(iso_probe_dir.join("bin")).unwrap();
+    let iso_root_path = std::fs::canonicalize(&iso_probe_dir).unwrap();
+    std::fs::write(
+        iso_probe_dir.join("index.mts"),
+        format!(
+            r#"
+export default Object.freeze({{
+  name: 'IsoProbe',
+  provides: {{}},
+  inject: ['managementMethods', 'skillsCatalog', 'toolchainSourceHost'],
+  optional: [],
+  announces: true,
+  api: 3,
+  [Symbol.for('rutis.leaf-plugin')]: true,
+  [Symbol.for('rutis.plugin-file')]: import.meta.url,
+  async apply(ctx) {{
+    await ctx.use('skillsCatalog').registerRuntime({{ plugin: 'iso-probe-rt', root: {skills:?} }})
+    await ctx.use('toolchainSourceHost').registerRuntime({{ plugin: 'iso-probe-rt', bin: {bin:?}, root: {root:?} }})
+    await ctx.use('managementMethods').register(
+      'iso_probe',
+      [{{ name: 'iso_probe.pid', mutating: false, interruption: 'report', progress: false }}],
+      async () => ({{ kind: 'value', value: {{ pid: process.pid }} }}),
+    )
+  }},
+}})
+"#,
+            skills = iso_skills_path.to_string_lossy(),
+            bin = iso_bin_path.to_string_lossy(),
+            root = iso_root_path.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let mut config = config(&home);
+    config.platform_home = Some(platform_home.clone());
+    let mut parts = fixture();
+    parts.rows.clear();
+    config.plugin_defaults = Some(parts.anchor.with_file_name("default-plugins.json"));
+    config.session_typescript = Some(parts);
+    let (server, _requests, _) = start(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    running(&mut client, &["compat-plugins"]).await;
+
+    assert_ok(
+        &call(
+            &mut client,
+            "plugin.install",
+            json!({"source": {"path": shared_probe_dir}}),
+        )
+        .await,
+    );
+    assert_ok(
+        &call(
+            &mut client,
+            "plugin.install",
+            json!({"source": {"path": iso_probe_dir}}),
+        )
+        .await,
+    );
+    running(&mut client, &["shared-probe", "iso-probe"]).await;
+
+    let shared_pid = call(&mut client, "shared_probe.pid", json!({})).await["result"]["pid"]
+        .as_u64()
+        .unwrap();
+    let iso_pid_1 = call(&mut client, "iso_probe.pid", json!({})).await["result"]["pid"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(
+        shared_pid, iso_pid_1,
+        "isolated plugin must run in its own OS process separate from session-node"
+    );
+    assert_ne!(iso_pid_1, u64::from(std::process::id()));
+
+    let compat_list = call(&mut client, "compat_plugin.list", json!({})).await;
+    assert_ok(&compat_list);
+    let compat_items = compat_list["result"]["plugins"].as_array().unwrap();
+    let shared_entry = compat_items
+        .iter()
+        .find(|p| p["name"] == "shared-kit")
+        .unwrap_or_else(|| panic!("shared-kit missing: {compat_list}"));
+    assert_eq!(shared_entry["format"], "codex");
+    assert_eq!(shared_entry["origin"], "shared");
+    assert_eq!(shared_entry["readOnly"], true);
+    assert_eq!(shared_entry["enabled"], true);
+    assert!(
+        !shared_entry["warnings"].as_array().unwrap().is_empty(),
+        "bad_conflict server should record a warning without dropping shared_http"
+    );
+
+    let skills_cat = call(&mut client, "skills.catalog", json!({})).await;
+    assert!(
+        skills_cat["result"]["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{skills_cat}"))
+            .iter()
+            .any(|s| s["name"] == "shared-skill"),
+        "{skills_cat}"
+    );
+    let mcp_cat = call(&mut client, "mcp.catalog", json!({})).await;
+    assert!(
+        mcp_cat["result"]["servers"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{mcp_cat}"))
+            .iter()
+            .any(|s| s["id"] == "compat:shared-kit:shared_http"),
+        "{mcp_cat}"
+    );
+    let hooks_cat = call(&mut client, "hooks.catalog", json!({})).await;
+    assert!(
+        hooks_cat["result"]["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["source"] == "plugin:compat:shared-kit"),
+        "{hooks_cat}"
+    );
+    let toolchains = server.service::<ToolchainSourceHost>().unwrap();
+    let shared_bin_real = std::fs::canonicalize(shared_kit.join("bin"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        toolchains
+            .list(Empty {})
+            .unwrap()
+            .toolchains
+            .iter()
+            .any(|t| t.bin == shared_bin_real)
+    );
+
+    let refused_rm = call(
+        &mut client,
+        "compat_plugin.remove",
+        json!({"name": "shared-kit"}),
+    )
+    .await;
+    assert_eq!(app_error(&refused_rm), "read_only_plugin", "{refused_rm}");
+
+    let market_dir = home.join("local-market");
+    std::fs::create_dir_all(market_dir.join(".claude-plugin")).unwrap();
+    std::fs::create_dir_all(market_dir.join("loose/skill-a")).unwrap();
+    std::fs::create_dir_all(market_dir.join("loose/skill-b")).unwrap();
+    std::fs::write(
+        market_dir.join(".claude-plugin/marketplace.json"),
+        json!({
+            "name": "acme",
+            "plugins": [{
+                "name": "loose-pack",
+                "strict": false,
+                "skills": ["./loose/skill-a", "./loose/skill-b"]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        market_dir.join("loose/skill-a/SKILL.md"),
+        "---\nname: skill-a\ndescription: Skill A\n---\nBody A\n",
+    )
+    .unwrap();
+    std::fs::write(
+        market_dir.join("loose/skill-b/SKILL.md"),
+        "---\nname: skill-b\ndescription: Skill B\n---\nBody B\n",
+    )
+    .unwrap();
+
+    assert_ok(
+        &call(
+            &mut client,
+            "compat_marketplace.add",
+            json!({"source": market_dir}),
+        )
+        .await,
+    );
+    let mkt_install = call(
+        &mut client,
+        "compat_marketplace.install",
+        json!({"target": "loose-pack@acme", "skills": ["skill-a"]}),
+    )
+    .await;
+    assert_ok(&mkt_install);
+    let skills_after_mkt = call(&mut client, "skills.catalog", json!({})).await;
+    let list_skills = skills_after_mkt["result"]["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{skills_after_mkt}"));
+    assert!(
+        list_skills
+            .iter()
+            .any(|s| s["name"] == "skill-a" && s["enabled"] == true),
+        "{skills_after_mkt}"
+    );
+    assert!(
+        list_skills
+            .iter()
+            .any(|s| s["name"] == "skill-b" && s["enabled"] == false),
+        "{skills_after_mkt}"
+    );
+
+    let sigkill = |pid: u64| {
+        let status = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -9 {pid} failed");
+    };
+
+    sigkill(iso_pid_1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let still_shared = call(&mut client, "shared_probe.pid", json!({})).await["result"]["pid"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(
+            still_shared, shared_pid,
+            "session-node must remain untouched when an isolated plugin is SIGKILLed"
+        );
+        let iso_after = client.rpc("iso_probe.pid", json!({})).await;
+        if let Some(pid2) = iso_after["result"]["pid"].as_u64()
+            && pid2 != iso_pid_1
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "isolated plugin supervisor did not restart iso-probe after first SIGKILL"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let iso_pid_2 = call(&mut client, "iso_probe.pid", json!({})).await["result"]["pid"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(iso_pid_2, iso_pid_1);
+    sigkill(iso_pid_2);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let iso_pid_3 = loop {
+        let iso_after = client.rpc("iso_probe.pid", json!({})).await;
+        if let Some(pid3) = iso_after["result"]["pid"].as_u64()
+            && pid3 != iso_pid_2
+        {
+            break pid3;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "isolated plugin supervisor did not restart iso-probe after second SIGKILL"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    sigkill(iso_pid_3);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let list = call(&mut client, "plugin.list", json!({})).await;
+        let iso_item = item(&list, "iso-probe");
+        if iso_item["status"] == "failed" {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "circuit breaker did not transition iso-probe to failed after 3 crashes: {iso_item}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let stayed_failed = call(&mut client, "plugin.list", json!({})).await;
+    assert_eq!(
+        item(&stayed_failed, "iso-probe")["status"],
+        "failed",
+        "circuit breaker must hold iso-probe down without restarting: {stayed_failed}"
+    );
+    assert!(
+        client
+            .rpc("iso_probe.pid", json!({}))
+            .await
+            .get("error")
+            .is_some(),
+        "iso_probe RPC must stay unavailable while circuit breaker is open"
+    );
+
+    let skills_while_down = call(&mut client, "skills.catalog", json!({})).await;
+    assert!(
+        skills_while_down["result"]["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{skills_while_down}"))
+            .iter()
+            .all(|s| s["name"] != "iso-skill"),
+        "crashing isolated plugin must leave zero leaked runtime skills: {skills_while_down}"
+    );
+    let iso_bin_str = iso_bin_path.to_string_lossy().into_owned();
+    assert!(
+        toolchains
+            .list(Empty {})
+            .unwrap()
+            .toolchains
+            .iter()
+            .all(|t| t.bin != iso_bin_str),
+        "crashing isolated plugin must leave zero leaked runtime toolchains"
+    );
+    assert_eq!(
+        call(&mut client, "shared_probe.pid", json!({})).await["result"]["pid"]
+            .as_u64()
+            .unwrap(),
+        shared_pid,
+        "session-node remained completely unaffected through crash loop"
+    );
+    assert_ok(&call(&mut client, "compat_plugin.list", json!({})).await);
+
+    let reloaded = call(&mut client, "plugin.reload", json!({"name": "iso-probe"})).await;
+    assert_ok(&reloaded);
+    running(&mut client, &["iso-probe"]).await;
+    let iso_pid_4 = call(&mut client, "iso_probe.pid", json!({})).await["result"]["pid"]
+        .as_u64()
+        .unwrap();
+    assert_ne!(iso_pid_4, iso_pid_3);
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
