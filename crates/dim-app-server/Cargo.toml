@@ -52,7 +52,7 @@ dim-agent-attachments.workspace = true
 dim-agent-questions.workspace = true
 rutis.workspace = true
 rutis-loader.workspace = true
-rutis-bridge.workspace = true
+rutis-bridge = { workspace = true, features = ["websocket"] }
 serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 tokio = { workspace = true, features = ["io-std"] }

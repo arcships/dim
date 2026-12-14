@@ -64,6 +64,10 @@ impl EndpointsConfig {
         Ok(config)
     }
 
+    pub(crate) fn endpoints(&self) -> &BTreeMap<String, EndpointRecord> {
+        &self.endpoints
+    }
+
     pub fn parse(text: &str) -> Result<Self, EndpointConfigError> {
         let wire: EndpointsConfigWire = serde_json::from_str(text)
             .map_err(|error| invalid(format!("invalid JSON: {error}")))?;
@@ -220,6 +224,11 @@ impl EndpointRecord {
         }
     }
 
+    pub(crate) fn exports_allow(&self, service: &str) -> bool {
+        self.exports
+            .iter()
+            .any(|pattern| pattern == "*" || pattern == service)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,6 +409,39 @@ impl Credentials {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Backoff {
+    base: std::time::Duration,
+    max: std::time::Duration,
+    delay: std::time::Duration,
+}
+
+impl Backoff {
+    pub(crate) fn new(config: &ReconnectConfig) -> Self {
+        let base = config.base();
+        Self {
+            base,
+            max: config.max().max(base),
+            delay: base,
+        }
+    }
+
+    pub(crate) fn fail(&mut self) -> std::time::Duration {
+        let delay = self.delay;
+        self.delay = (self.delay * 2).min(self.max);
+        delay
+    }
+
+    pub(crate) fn success(&mut self) -> std::time::Duration {
+        self.delay = self.base;
+        self.base
+    }
+
+    pub(crate) fn base(&self) -> std::time::Duration {
+        self.base
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReconnectConfig {
@@ -435,6 +477,29 @@ impl Bearer {
     }
 }
 
+pub(crate) fn normalize_dial_url(dial: &str) -> std::borrow::Cow<'_, str> {
+    let Some(scheme_len) = dial
+        .starts_with("wss://")
+        .then_some(6)
+        .or_else(|| dial.starts_with("ws://").then_some(5))
+    else {
+        return std::borrow::Cow::Borrowed(dial);
+    };
+    let rest = &dial[scheme_len..];
+    let Some(query_at) = rest.find('?') else {
+        return std::borrow::Cow::Borrowed(dial);
+    };
+    if rest[..query_at].contains('/') {
+        return std::borrow::Cow::Borrowed(dial);
+    }
+    let split = scheme_len + query_at;
+    let mut normalized = String::with_capacity(dial.len() + 1);
+    normalized.push_str(&dial[..split]);
+    normalized.push('/');
+    normalized.push_str(&dial[split..]);
+    std::borrow::Cow::Owned(normalized)
+}
+
 pub(crate) fn normalize_fingerprint(fingerprint: &str) -> String {
     fingerprint
         .strip_prefix("sha256:")
@@ -443,9 +508,61 @@ pub(crate) fn normalize_fingerprint(fingerprint: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn read_pem(path: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+pub(crate) fn tls_server_files(config: &TlsConfig) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let certificate = config
+        .certificate
+        .as_ref()
+        .ok_or_else(|| "TLS needs a certificate".to_owned())
+        .and_then(|path| read_pem(path))?;
+    let key = config
+        .private_key
+        .as_ref()
+        .ok_or_else(|| "TLS needs a private key".to_owned())
+        .and_then(|path| read_pem(path))?;
+    Ok((certificate, key))
+}
+
+pub(crate) fn tls_client_ca_file(config: &TlsConfig) -> Result<Option<Vec<u8>>, String> {
+    config.ca.as_ref().map(|path| read_pem(path)).transpose()
+}
+
+pub(crate) struct TlsTrustFiles {
+    pub ca: Option<Vec<u8>>,
+    pub system: bool,
+}
+
+pub(crate) fn tls_trust_files(config: &TlsConfig) -> Result<TlsTrustFiles, String> {
+    Ok(TlsTrustFiles {
+        ca: config.ca.as_ref().map(|path| read_pem(path)).transpose()?,
+        system: config.system_roots.unwrap_or(true),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backoff_escalates_caps_and_resets() {
+        let config = ReconnectConfig {
+            base_ms: Some(100),
+            max_ms: Some(450),
+        };
+        let mut backoff = Backoff::new(&config);
+        assert_eq!(backoff.fail(), std::time::Duration::from_millis(100));
+        assert_eq!(backoff.fail(), std::time::Duration::from_millis(200));
+        assert_eq!(backoff.fail(), std::time::Duration::from_millis(400));
+        assert_eq!(backoff.fail(), std::time::Duration::from_millis(450));
+        assert_eq!(backoff.fail(), std::time::Duration::from_millis(450));
+        backoff.success();
+        assert_eq!(backoff.fail(), std::time::Duration::from_millis(100));
+        backoff.success();
+        assert_eq!(backoff.base(), std::time::Duration::from_millis(100));
+    }
 
     #[test]
     fn load_reads_and_validates_an_enrollment_document() {
