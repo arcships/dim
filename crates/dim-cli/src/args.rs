@@ -215,6 +215,10 @@ Commands:
                                   current storage format via a verified copy
                                   with backup; --database defaults to the
                                   home's rust/dimcode.sqlite
+  daemon seal [--database PATH]   Seal sessions in an offline native database
+                                  into compressed cold packs and vacuum;
+                                  --database defaults to the home's
+                                  rust/dimcode.sqlite
   migration [run|inspect] [--source OLD_HOME]
                                   Import or inspect Global and CN separately;
                                   Global stays in ~/.dim, CN in ~/.dimcode;
@@ -429,6 +433,9 @@ pub enum Action {
         database: Option<PathBuf>,
     },
     DaemonMigrate {
+        database: Option<PathBuf>,
+    },
+    DaemonSeal {
         database: Option<PathBuf>,
     },
     Login(Option<String>),
@@ -685,12 +692,12 @@ impl Options {
                 "--database" => {
                     let database = match &mut options.action {
                         Action::Timeline { database, .. } => database,
-                        Action::DaemonVacuum { database } | Action::DaemonMigrate { database } => {
-                            database
-                        }
+                        Action::DaemonVacuum { database }
+                        | Action::DaemonMigrate { database }
+                        | Action::DaemonSeal { database } => database,
                         _ => {
                             return Err(
-                                "--database requires export, daemon vacuum or daemon migrate"
+                                "--database requires export, daemon vacuum, daemon migrate or daemon seal"
                                     .into(),
                             );
                         }
@@ -1610,9 +1617,10 @@ impl Options {
                         "stop" => Action::DaemonStop,
                         "vacuum" => Action::DaemonVacuum { database: None },
                         "migrate" => Action::DaemonMigrate { database: None },
+                        "seal" => Action::DaemonSeal { database: None },
                         _ => {
                             return Err(
-                                "Use daemon start, daemon stop, daemon vacuum [--database PATH] or daemon migrate [--database PATH]"
+                                "Use daemon start, daemon stop, daemon vacuum [--database PATH], daemon migrate [--database PATH] or daemon seal [--database PATH]"
                                     .into(),
                             );
                         }
@@ -2228,6 +2236,7 @@ impl Options {
             | Action::Timeline { .. }
             | Action::DaemonVacuum { .. }
             | Action::DaemonMigrate { .. }
+            | Action::DaemonSeal { .. }
             | Action::Login(_)
             | Action::Account(_)
             | Action::Logout(_)

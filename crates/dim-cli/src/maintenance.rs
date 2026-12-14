@@ -11,6 +11,10 @@ pub async fn migrate(options: &Options, database: Option<&Path>, locale: Locale)
     run_offline(options, database, "--migrate", locale).await
 }
 
+pub async fn seal(options: &Options, database: Option<&Path>, locale: Locale) -> Result<()> {
+    run_offline(options, database, "--seal", locale).await
+}
+
 async fn run_offline(
     options: &Options,
     database: Option<&Path>,

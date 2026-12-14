@@ -811,6 +811,7 @@ fn prepare() -> Result<Option<Options>> {
         let local_command = match &options.action {
             Action::DaemonVacuum { .. } => Some("daemon vacuum"),
             Action::DaemonMigrate { .. } => Some("daemon migrate"),
+            Action::DaemonSeal { .. } => Some("daemon seal"),
             Action::Timeline { .. } => Some("export (offline Timeline)"),
             Action::Migration(_) => Some("migration"),
             Action::Update { .. } => Some("update"),
@@ -1076,6 +1077,10 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
     }
     if let Action::DaemonMigrate { database } = &options.action {
         maintenance::migrate(&options, database.as_deref(), locale).await?;
+        return Ok(0);
+    }
+    if let Action::DaemonSeal { database } = &options.action {
+        maintenance::seal(&options, database.as_deref(), locale).await?;
         return Ok(0);
     }
     let images = images::load(&options.images)?;
@@ -1376,6 +1381,7 @@ async fn act(root: &rutis::Ctx, mut options: Options) -> Result<i32> {
         | Action::DaemonStop
         | Action::DaemonVacuum { .. }
         | Action::DaemonMigrate { .. }
+        | Action::DaemonSeal { .. }
         | Action::Timeline { .. }
         | Action::Web { .. }
         | Action::WebInstall
