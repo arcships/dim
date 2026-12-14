@@ -233,21 +233,21 @@ export type DirectoryIdentity = {
   inode: number | bigint
 }
 
-export type ResolveRootInput = {
+export type WorkspaceResolveRootInput = {
   root: string
   subtree: string
   identity?: DirectoryIdentity | null
 }
 
-export type ResolveRequest = {
+export type WorkspaceResolveRequest = {
   path: string
   cwd: string
   workspace: string
-  roots?: ResolveRootInput[]
+  roots?: WorkspaceResolveRootInput[]
   recognize?: boolean
 }
 
-export type ResolveRootReply = {
+export type WorkspaceResolveRootReply = {
   root: string
   contains: boolean
   valid: boolean
@@ -260,11 +260,11 @@ export type WorktreeCandidate = {
   rootIdentity?: DirectoryIdentity | null
 }
 
-export type ResolveReply = {
+export type WorkspaceResolveReply = {
   path: string
   workspace: boolean
   system: boolean
-  roots?: ResolveRootReply[]
+  roots?: WorkspaceResolveRootReply[]
   worktree?: WorktreeCandidate | null
   discoveryError?: string | null
 }
@@ -362,7 +362,7 @@ export interface FileStorage {
   /** @throws {FileErrorThrown} */
   remove(request: RemoveTarget): Promise<void>
   /** @throws {FileErrorThrown} */
-  resolve(request: ResolveRequest): Promise<ResolveReply>
+  resolve(request: WorkspaceResolveRequest): Promise<WorkspaceResolveReply>
   /** @throws {FileErrorThrown} */
   workspaceRead(request: WorkspaceToolRequest): Promise<WorkspaceReadReply>
   /** @throws {FileErrorThrown} */
@@ -1379,7 +1379,7 @@ export interface PromptSuggestionSettings {
   read(cancelled: () => void | Promise<void>): Promise<PromptSuggestionConfig>
 }
 
-export type ResolveRequest2 = {
+export type ResolveRequest = {
   explicit?: ModelId | null
   cwd?: string | null
   reasoningEffort?: string | null
@@ -1595,7 +1595,7 @@ export type CredentialReply = {
 
 export interface ProviderService {
   /** @throws {ModelPortErrorThrown} */
-  resolve(request: ResolveRequest2): Promise<ModelSelection>
+  resolve(request: ResolveRequest): Promise<ModelSelection>
   /** @throws {ModelPortErrorThrown} */
   preferences(request: PreferencesRequest): Promise<ModelSelection>
   /** @throws {ModelPortErrorThrown} */

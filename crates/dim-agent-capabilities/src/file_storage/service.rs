@@ -735,11 +735,11 @@ impl FileStorage {
 
     pub async fn resolve(
         &self,
-        request: super::ResolveRequest,
-    ) -> Result<super::ResolveReply, FileError> {
+        request: super::WorkspaceResolveRequest,
+    ) -> Result<super::WorkspaceResolveReply, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        self.workspace_resolve(request, cancel).await
+        crate::file_storage::workspace::workspace_resolve(self, request, cancel).await
     }
 
     pub async fn workspace_read(
@@ -748,7 +748,7 @@ impl FileStorage {
     ) -> Result<crate::workspace_tools::files::WorkspaceReadReply, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        self.workspace_read_op(request, cancel).await
+        crate::file_storage::workspace::workspace_read_op(self, request, cancel).await
     }
 
     pub async fn workspace_write(
@@ -757,7 +757,7 @@ impl FileStorage {
     ) -> Result<crate::workspace_tools::files::WorkspaceWriteReply, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        self.workspace_write_op(request, cancel).await
+        crate::file_storage::workspace::workspace_write_op(self, request, cancel).await
     }
 
     pub async fn edit(
@@ -766,7 +766,7 @@ impl FileStorage {
     ) -> Result<crate::workspace_tools::files::WorkspaceWriteReply, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        self.workspace_edit_op(request, cancel).await
+        crate::file_storage::workspace::workspace_edit_op(self, request, cancel).await
     }
 
     pub async fn glob(
@@ -775,7 +775,7 @@ impl FileStorage {
     ) -> Result<dim_agent_types::ToolResult, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        self.workspace_glob_op(request, cancel).await
+        crate::file_storage::workspace::workspace_glob_op(self, request, cancel).await
     }
 
     pub async fn grep(
@@ -784,7 +784,7 @@ impl FileStorage {
     ) -> Result<dim_agent_types::ToolResult, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        self.workspace_grep_op(request, cancel).await
+        crate::file_storage::workspace::workspace_grep_op(self, request, cancel).await
     }
 
     pub async fn mentions(
@@ -793,7 +793,7 @@ impl FileStorage {
     ) -> Result<super::MentionsReply, FileError> {
         let cancel = self.stopping.child_token();
         let _guard = cancel.clone().drop_guard();
-        self.workspace_mentions_op(request, cancel).await
+        crate::file_storage::workspace::workspace_mentions_op(self, request, cancel).await
     }
 }
 
