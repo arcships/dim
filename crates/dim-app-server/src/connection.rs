@@ -1438,7 +1438,7 @@ impl Connection {
                     | Call::Fork(_)
                     | Call::AgentCreate(_)
                     | Call::Attach(_)
-                    | Call::Submit(_)
+                    | Call::Submit(..)
                     | Call::BranchCreate(_)
                     | Call::WebOpen(_)
                     | Call::WebToggle(_)
