@@ -226,6 +226,8 @@ jobs:
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache: false
+      # Anchored for the verify job; in this job bash resolves to Git for Windows bash,
+      # so self-hosted Windows runners need Git for Windows installed.
       - &sharing-modules
         name: Populate and verify the local Go module cache
         if: needs.changes.outputs.sharing == 'true'
