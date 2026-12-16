@@ -42,7 +42,7 @@ const rules=[
   [/^web\//,['web']],
   [/^runtime\/native-sharing\/|^crates\/dim-terminal-transport\//,['rust','sharing']],
   [/^crates\/dim-cli\/src\/(?:sharing|ui\/remote_access)\.rs$/,['rust','windows','sharing']],
-  [/^scripts\/(?:build-sharing|native-sharing-flow)\.mjs$/,['rust','scripts','sharing']],
+  [/^scripts\/(?:build-sharing|ci-sharing-modules|native-sharing-flow)\.mjs$/,['rust','scripts','sharing']],
   [/^scripts\/run-rust-test\.mjs$/,groups],
   [/^scripts\/test-macos-native(?:\.test)?\.mjs$/,['rust','scripts']],
   [/^scripts\/stage-web\.mjs$/,['scripts','web']],

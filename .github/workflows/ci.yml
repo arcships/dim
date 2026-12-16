@@ -226,21 +226,10 @@ jobs:
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache: false
-      # Anchored for the verify job; in this job bash resolves to Git for Windows bash,
-      # so self-hosted Windows runners need Git for Windows installed.
       - &sharing-modules
         name: Populate and verify the local Go module cache
         if: needs.changes.outputs.sharing == 'true'
-        shell: bash
-        working-directory: runtime/native-sharing
-        run: |
-          set -euo pipefail
-          GOTOOLCHAIN=local go mod download || {
-            sleep 3
-            GOTOOLCHAIN=local go mod download
-          }
-          GOPROXY=off GOTOOLCHAIN=local go mod verify
-          git diff --exit-code -- go.mod go.sum
+        run: node scripts/ci-sharing-modules.mjs
       - name: Verify concurrent pairing code redemption and file replacement on Windows
         if: needs.changes.outputs.sharing == 'true'
         working-directory: runtime/native-sharing
