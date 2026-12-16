@@ -31,7 +31,7 @@ jobs:
     # Self-hosted runners keep state between jobs, so they run only code from branches of this
     # repository; fork pull requests skip every job and fail ci-ok. See docs/rules/build-and-verification.md.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ci-lightweight]
     timeout-minutes: 5
     outputs:
       rust: ${{ steps.groups.outputs.rust }}
@@ -66,7 +66,7 @@ jobs:
         with:
           node-version-file: .node-version
           package-manager-cache: false
-      - name: Select check groups
+      - name: Select check groups for ${{ github.event.pull_request.number || github.ref_name }} at ${{ github.event.pull_request.base.sha || github.sha }}
         id: groups
         env:
           DIM_CI_PUSH_BEFORE: ${{ github.event.before }}
@@ -147,7 +147,7 @@ jobs:
   static-checks:
     needs: changes
     if: needs.changes.outputs.static == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ci-lightweight]
     timeout-minutes: 10
     env:
       CARGO_INCREMENTAL: "0"
@@ -205,7 +205,8 @@ jobs:
       - name: Provision portable CMake and NASM
         # aws-lc-sys builds C sources on Windows x64 and needs NASM and CMake.
         # The self-hosted runner has no installer rights, so unpack pinned
-        # portable archives under RUNNER_TEMP and expose them to this job only.
+        # portable archives verified against their hashes and expose them to
+        # this job only.
         if: needs.changes.outputs.windows_native == 'true' || needs.changes.outputs.sharing == 'true'
         shell: powershell
         env:
@@ -219,11 +220,25 @@ jobs:
         if: needs.changes.outputs.windows_native == 'true'
         shell: powershell
         run: node scripts/test-windows-native.mjs
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+      - &setup-sharing-go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         if: needs.changes.outputs.sharing == 'true'
         with:
           go-version-file: runtime/native-sharing/go.mod
           cache: false
+      - &sharing-modules
+        name: Populate and verify the local Go module cache
+        if: needs.changes.outputs.sharing == 'true'
+        shell: bash
+        working-directory: runtime/native-sharing
+        run: |
+          set -euo pipefail
+          GOTOOLCHAIN=local go mod download || {
+            sleep 3
+            GOTOOLCHAIN=local go mod download
+          }
+          GOPROXY=off GOTOOLCHAIN=local go mod verify
+          git diff --exit-code -- go.mod go.sum
       - name: Verify concurrent pairing code redemption and file replacement on Windows
         if: needs.changes.outputs.sharing == 'true'
         working-directory: runtime/native-sharing
@@ -278,7 +293,7 @@ jobs:
   scripts:
     needs: changes
     if: needs.changes.outputs.scripts == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ci-lightweight]
     timeout-minutes: 15
     env:
       CARGO_INCREMENTAL: "0"
@@ -494,11 +509,8 @@ jobs:
       - name: Verify downloaded Node runtime
         if: needs.changes.outputs.node == 'true' && github.event_name != 'pull_request'
         run: node scripts/run-rust-test.mjs target/test-artifacts.jsonl transport_flow runtime_manager::runtime_switches_from_system_to_downloaded_node --ignored --exact
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
-        if: needs.changes.outputs.sharing == 'true'
-        with:
-          go-version-file: runtime/native-sharing/go.mod
-          cache: false
+      - *setup-sharing-go
+      - *sharing-modules
       - name: Verify native sharing and App Server protocol parity
         if: needs.changes.outputs.sharing == 'true'
         shell: bash
@@ -707,7 +719,7 @@ jobs:
     # The one check to require: it passes when every selected job passed and skipped jobs were not needed.
     needs: [changes, dependencies, static-checks, windows-cli, web, scripts, verify, macos-native, acp-registry]
     if: always()
-    runs-on: [self-hosted, linux, x64]
+    runs-on: [self-hosted, linux, x64, ci-lightweight]
     timeout-minutes: 5
     steps:
       # A skipped changes job means a fork pull request, which this workflow does not verify.

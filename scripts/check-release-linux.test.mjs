@@ -149,3 +149,15 @@ test('release preflight wires checks: read and the main-dispatch Linux evidence 
   assert.ok(cron, 'ci.yml defines a daily schedule cron');
   assert.notEqual(cron[1].split(/\s+/)[0], '0', 'daily sweep cron should avoid :00 UTC contention');
 });
+
+test('PR check routes lightweight Linux jobs and workspace verification by label', () => {
+  const workflow = readFileSync(path.join(root, '.github/workflows/ci.yml'), 'utf8');
+  const routes = new Map();
+  for (const [, job, body] of workflow.matchAll(/^  ([\w-]+):\n((?:    .*\n)+)/gm)) {
+    routes.set(job, /^    runs-on: (.+)$/m.exec(body)?.[1]);
+  }
+  for (const job of ['changes', 'static-checks', 'scripts', 'ci-ok']) {
+    assert.equal(routes.get(job), '[self-hosted, linux, x64, ci-lightweight]', job);
+  }
+  assert.match(routes.get('verify'), /\["self-hosted","linux","x64","dim-verify"\]/);
+});

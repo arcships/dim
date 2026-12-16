@@ -1,0 +1,6 @@
+self-hosted-runner:
+  labels:
+    - ci-lightweight
+    - dim-verify
+    - node-1
+config-variables: null

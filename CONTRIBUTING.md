@@ -29,3 +29,5 @@ Follow [build and verification rules](docs/rules/build-and-verification.md) for 
 ## Run checks
 
 Use `./dev check` for local Rust formatting and Clippy checks, and run the checks covering your change from [AGENTS.md](AGENTS.md#verification-commands).
+
+After confirming a transient failure in **PR check**, run `node scripts/ci-rerun.mjs RUN_ID` with an authenticated GitHub CLI. Use the ID after `/actions/runs/` in the run URL. This requests only failed jobs and their dependents. GitHub reuses the original snapshot, so a code fix needs a new run on the updated commit.
