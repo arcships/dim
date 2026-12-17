@@ -388,6 +388,50 @@ export type MentionsReply = {
   candidates: MentionCandidate[]
 }
 
+export type TransferReadRequest = {
+  cwd: string
+  path: string
+  offset: number | bigint
+  maxBytes?: number | bigint | null
+  expectedSize?: number | bigint | null
+  expectedSha256?: string | null
+  boundary?: WorkspaceBoundary | null
+}
+
+export type TransferErrorCode =
+  | "invalid_input"
+  | "not_found"
+  | "is_directory"
+  | "symlink_not_supported"
+  | "not_regular_file"
+  | "outside_file_roots"
+  | "too_large"
+  | "permission_denied"
+  | "source_modified"
+  | "integrity_mismatch"
+  | "destination_exists"
+  | "write_error"
+
+export type TransferReadReply =
+  | { status: "chunk"; path: string; size: number | bigint; sha256?: string | null; offset: number | bigint; data: Bytes; eof: boolean }
+  | { status: "rejected"; code: TransferErrorCode; message: string; path?: string | null }
+
+export type TransferIfExists = "fail" | "overwrite" | "reconcile"
+
+export type TransferWriteRequest = {
+  cwd: string
+  path: string
+  expectedSize: number | bigint
+  expectedSha256: string
+  ifExists?: TransferIfExists
+  boundary?: WorkspaceBoundary | null
+}
+
+export type TransferWriteReply =
+  | { status: "transferred"; path: string; bytesWritten: number | bigint; sha256: string; overwritten: boolean }
+  | { status: "reconciled"; path: string; size: number | bigint; sha256: string }
+  | { status: "rejected"; code: TransferErrorCode; message: string; path?: string | null }
+
 export interface FileStorage {
   /** @throws {FileErrorThrown} */
   read(request: ReadRequest): Promise<ReadReply>
@@ -421,6 +465,10 @@ export interface FileStorage {
   grep(request: WorkspaceToolRequest): Promise<import('./plugin.js').ToolResult>
   /** @throws {FileErrorThrown} */
   mentions(request: MentionsRequest): Promise<MentionsReply>
+  /** @throws {FileErrorThrown} */
+  transferRead(request: TransferReadRequest): Promise<TransferReadReply>
+  /** @throws {FileErrorThrown} */
+  transferWrite(request: TransferWriteRequest, source: () => Bytes | null | Promise<Bytes | null>): Promise<TransferWriteReply>
 }
 
 export type CredentialVariablesReply = {

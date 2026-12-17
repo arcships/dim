@@ -640,6 +640,34 @@ pub(crate) async fn workspace_grep_op(
         .map_err(host_error)
 }
 
+pub(crate) async fn workspace_transfer_read_op(
+    storage: &FileStorage,
+    request: crate::workspace_tools::files::TransferReadRequest,
+    cancel: CancellationToken,
+) -> Result<crate::workspace_tools::files::TransferReadReply, FileError> {
+    workspace_tool_input_cwd(&request.cwd)?;
+    workspace_fs(storage, request.boundary.as_ref())
+        .await?
+        .transfer_read(request, cancel)
+        .await
+}
+
+pub(crate) async fn workspace_transfer_write_op<F>(
+    storage: &FileStorage,
+    request: crate::workspace_tools::files::TransferWriteRequest,
+    cancel: CancellationToken,
+    source: F,
+) -> Result<crate::workspace_tools::files::TransferWriteReply, FileError>
+where
+    F: FnMut() -> rutis::host::BoxFuture<'static, Result<Option<super::Bytes>, FileError>>,
+{
+    workspace_tool_input_cwd(&request.cwd)?;
+    workspace_fs(storage, request.boundary.as_ref())
+        .await?
+        .transfer_write(request, cancel, source)
+        .await
+}
+
 pub(crate) async fn workspace_mentions_op(
     storage: &FileStorage,
     request: MentionsRequest,

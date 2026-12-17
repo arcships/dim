@@ -733,6 +733,29 @@ impl FileStorage {
         let _guard = cancel.clone().drop_guard();
         crate::file_storage::workspace::workspace_mentions_op(self, request, cancel).await
     }
+
+    pub async fn transfer_read(
+        &self,
+        request: super::TransferReadRequest,
+    ) -> Result<super::TransferReadReply, FileError> {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        crate::file_storage::workspace::workspace_transfer_read_op(self, request, cancel).await
+    }
+
+    pub async fn transfer_write<F>(
+        &self,
+        request: super::TransferWriteRequest,
+        source: F,
+    ) -> Result<super::TransferWriteReply, FileError>
+    where
+        F: Fn() -> BoxFuture<'static, Result<Option<Bytes>, FileError>>,
+    {
+        let cancel = self.stopping.child_token();
+        let _guard = cancel.clone().drop_guard();
+        crate::file_storage::workspace::workspace_transfer_write_op(self, request, cancel, source)
+            .await
+    }
 }
 
 #[derive(Clone)]

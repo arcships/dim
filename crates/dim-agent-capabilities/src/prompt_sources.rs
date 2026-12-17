@@ -479,6 +479,10 @@ async fn render_session_environments(
             "File and command tools run in default environment `{}` unless you pass the optional `env` parameter matching one of the allowed environment IDs listed above.",
             snapshot.default_env
         ));
+        rules.push(
+            "Use the `transfer` tool to copy regular files explicitly between two different allowed environments."
+                .into(),
+        );
     }
     if !snapshot.envs.contains_key(&MountTarget::Local) {
         rules.push(

@@ -3001,3 +3001,1001 @@ async fn stalled_describe_does_not_block_detach_and_failed_describe_matches_snap
     server.shutdown();
     server.join().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_moves_binary_and_text_across_endpoints_with_explicit_conflict_and_type_checks() {
+    use sha2::Digest;
+
+    let home = Home::new();
+    std::fs::create_dir_all(home.local_dir().join("data")).unwrap();
+    std::fs::create_dir_all(home.worker_a().join("data")).unwrap();
+    std::fs::create_dir_all(home.worker_b().join("data")).unwrap();
+
+    let local_bin: Vec<u8> = (0u8..=255)
+        .cycle()
+        .take(4096)
+        .enumerate()
+        .map(|(i, b)| b ^ ((i & 0xff) as u8))
+        .collect();
+    let worker_a_same_path: Vec<u8> = b"worker-a-different-bytes-at-same-rel-path".to_vec();
+    let large_bin: Vec<u8> = (0u8..=255)
+        .cycle()
+        .take(600 * 1024)
+        .enumerate()
+        .map(|(i, b)| b.wrapping_add((i >> 8) as u8))
+        .collect();
+    let large_sha: String = sha2::Sha256::digest(&large_bin)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let local_sha: String = sha2::Sha256::digest(&local_bin)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+
+    std::fs::write(home.local_dir().join("data/sample.bin"), &local_bin).unwrap();
+    std::fs::write(home.worker_a().join("data/sample.bin"), &worker_a_same_path).unwrap();
+    std::fs::write(home.worker_a().join("data/large.bin"), &large_bin).unwrap();
+    std::fs::write(home.local_dir().join("target.txt"), b"inside-workspace").unwrap();
+    std::os::unix::fs::symlink(
+        home.local_dir().join("target.txt"),
+        home.local_dir().join("link-in-ws.txt"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        home.worker_a().join("data/sample.bin"),
+        home.worker_a().join("dest-link.bin"),
+    )
+    .unwrap();
+    let oversized_path = home.local_dir().join("oversized.bin");
+    std::fs::File::create(&oversized_path)
+        .unwrap()
+        .set_len(dim_agent_capabilities::file_storage::TRANSFER_MAX_BYTES + 1)
+        .unwrap();
+
+    let (model, requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model.clone(), false).await;
+    let (view_a, task_a) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    let (view_b, task_b) = mount_remote(&server, "worker-b", &home.worker_b()).await;
+
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    {"target": "local"},
+                    {"target": "worker-a", "cwd": home.worker_a()},
+                    {"target": "worker-b", "cwd": home.worker_b()}
+                ],
+                "defaultEnv": "local"
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let perm = client
+        .rpc(
+            "session.permission.get",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    let updated_perm = client
+        .rpc(
+            "session.permission.update",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "expectedVersion": perm["result"]["version"],
+                "policy": {"preset": "workspace-write"}
+            }),
+        )
+        .await;
+    assert!(updated_perm.get("error").is_none(), "{updated_perm}");
+
+    model.push_turn(vec![
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "data/sample.bin",
+                "destinationEnv": "worker-a",
+                "destinationPath": "out/copied.bin"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "worker-a",
+                "sourcePath": "data/large.bin",
+                "destinationEnv": "worker-b",
+                "destinationPath": "nested/large.bin"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "data/sample.bin",
+                "destinationEnv": "worker-a",
+                "destinationPath": "data/sample.bin"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "data/sample.bin",
+                "destinationEnv": "worker-a",
+                "destinationPath": "data/sample.bin",
+                "ifExists": "reconcile"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "data/sample.bin",
+                "destinationEnv": "worker-a",
+                "destinationPath": "out/copied.bin",
+                "ifExists": "reconcile",
+                "expectedSourceSha256": local_sha
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "data/sample.bin",
+                "destinationEnv": "worker-a",
+                "destinationPath": "data/sample.bin",
+                "ifExists": "overwrite"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "data/sample.bin",
+                "destinationEnv": "worker-b",
+                "destinationPath": "pinned.bin",
+                "expectedSourceSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "link-in-ws.txt",
+                "destinationEnv": "worker-a",
+                "destinationPath": "from-link.txt"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "target.txt",
+                "destinationEnv": "worker-a",
+                "destinationPath": "dest-link.bin",
+                "ifExists": "overwrite"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "data",
+                "destinationEnv": "worker-a",
+                "destinationPath": "dir-copy"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "data/sample.bin",
+                "destinationEnv": "local",
+                "destinationPath": "same-env.bin"
+            }),
+        )],
+        vec![(
+            "transfer",
+            json!({
+                "sourceEnv": "local",
+                "sourcePath": "oversized.bin",
+                "destinationEnv": "worker-a",
+                "destinationPath": "oversized.bin"
+            }),
+        )],
+    ]);
+    run_turn(&mut client, &session_id, "run transfer checks").await;
+
+    let advertised_transfer = {
+        let captured = requests.lock().unwrap();
+        captured.iter().any(|req| {
+            req.messages.iter().any(|msg| match &msg.content {
+                dim_agent_types::MessageContent::Text(text) => text.contains("`transfer`"),
+                dim_agent_types::MessageContent::Parts(parts) => parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        dim_agent_types::MessagePart::Text { text, .. }
+                            if text.contains("`transfer`")
+                    )
+                }),
+            })
+        })
+    };
+    assert!(
+        advertised_transfer,
+        "multi-env environment block must advertise transfer tool"
+    );
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 12, "{results:?}");
+
+    assert!(
+        !results[0].1,
+        "local -> worker-a binary transfer failed: {:?}",
+        results[0]
+    );
+    assert_eq!(
+        std::fs::read(home.worker_a().join("out/copied.bin")).unwrap(),
+        local_bin
+    );
+    assert!(results[0].2.contains(&local_sha), "{}", results[0].2);
+    assert_eq!(results[0].3.as_ref().unwrap()["outcome"], "transferred");
+    assert_eq!(results[0].3.as_ref().unwrap()["overwritten"], false);
+    assert_eq!(results[0].3.as_ref().unwrap()["sha256"], local_sha);
+
+    assert!(
+        !results[1].1,
+        "multi-chunk remote -> remote failed: {:?}",
+        results[1]
+    );
+    assert_eq!(
+        std::fs::read(home.worker_b().join("nested/large.bin")).unwrap(),
+        large_bin
+    );
+    assert_eq!(results[1].3.as_ref().unwrap()["sha256"], large_sha);
+    assert_eq!(results[1].3.as_ref().unwrap()["bytesWritten"], 600 * 1024);
+
+    assert!(results[2].1, "ifExists=fail must reject existing dest");
+    assert_eq!(results[2].3.as_ref().unwrap()["code"], "destination_exists");
+
+    assert!(
+        results[3].1,
+        "ifExists=reconcile must reject differing bytes"
+    );
+    assert_eq!(results[3].3.as_ref().unwrap()["code"], "destination_exists");
+
+    assert!(
+        !results[4].1,
+        "ifExists=reconcile must succeed on matching bytes: {:?}",
+        results[4]
+    );
+    assert_eq!(results[4].3.as_ref().unwrap()["outcome"], "reconciled");
+    assert_eq!(results[4].3.as_ref().unwrap()["bytesWritten"], 0);
+    assert_eq!(results[4].3.as_ref().unwrap()["alreadyMatched"], true);
+
+    assert!(
+        !results[5].1,
+        "ifExists=overwrite must replace differing dest: {:?}",
+        results[5]
+    );
+    assert_eq!(results[5].3.as_ref().unwrap()["overwritten"], true);
+    assert_eq!(
+        std::fs::read(home.worker_a().join("data/sample.bin")).unwrap(),
+        local_bin
+    );
+
+    assert!(results[6].1, "wrong expectedSourceSha256 must fail");
+    assert_eq!(results[6].3.as_ref().unwrap()["code"], "source_modified");
+    assert!(!home.worker_b().join("pinned.bin").exists());
+
+    assert!(results[7].1, "symlink source must be rejected");
+    assert_eq!(
+        results[7].3.as_ref().unwrap()["code"],
+        "symlink_not_supported"
+    );
+    assert!(!home.worker_a().join("from-link.txt").exists());
+
+    assert!(
+        results[8].1,
+        "symlink destination must be rejected even with overwrite"
+    );
+    assert_eq!(
+        results[8].3.as_ref().unwrap()["code"],
+        "symlink_not_supported"
+    );
+    assert!(
+        std::fs::symlink_metadata(home.worker_a().join("dest-link.bin"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    assert!(results[9].1, "directory source must be rejected");
+    assert_eq!(results[9].3.as_ref().unwrap()["code"], "is_directory");
+
+    assert!(results[10].1, "same-env transfer must be rejected");
+    assert_eq!(results[10].3.as_ref().unwrap()["code"], "invalid_input");
+
+    assert!(results[11].1, "oversized source must be rejected");
+    assert_eq!(results[11].3.as_ref().unwrap()["code"], "too_large");
+
+    let mut written_effects = Vec::new();
+    for event in &events {
+        if let EventKind::ToolResult(batch) = &event.kind {
+            for entry in &batch.results {
+                if let Some(effects) = &entry.result.effects {
+                    written_effects.extend(effects.iter().cloned());
+                }
+            }
+        }
+    }
+    assert_eq!(
+        written_effects.len(),
+        3,
+        "only transferred writes (not reconciled) emit FileWritten effects: {written_effects:?}"
+    );
+    assert!(written_effects.iter().any(|effect| matches!(
+        effect,
+        dim_agent_types::ToolEffect::FileWritten { path } if path.starts_with("worker-a:")
+    )));
+    assert!(written_effects.iter().any(|effect| matches!(
+        effect,
+        dim_agent_types::ToolEffect::FileWritten { path } if path.starts_with("worker-b:")
+    )));
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_b.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_b).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_enforces_independent_source_read_and_destination_write_authorization() {
+    let home = Home::new();
+    let outside_local = home.0.join("outside-local");
+    let outside_remote = home.0.join("outside-remote");
+    std::fs::create_dir_all(&outside_local).unwrap();
+    std::fs::create_dir_all(&outside_remote).unwrap();
+
+    std::fs::write(home.local_dir().join("in-ws.txt"), b"local-ws").unwrap();
+    std::fs::write(outside_local.join("secret.txt"), b"outside-secret").unwrap();
+    std::fs::write(outside_local.join("shared.txt"), b"read-only-grant-content").unwrap();
+    std::fs::write(outside_remote.join("remote-out.txt"), b"remote-outside").unwrap();
+
+    let (model, _requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model.clone(), false).await;
+    let (view_a, task_a) = mount_remote_with_roots(
+        &server,
+        "worker-a",
+        vec![home.worker_a(), outside_remote.clone()],
+    )
+    .await;
+
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.local_dir(),
+                "envs": [
+                    {"target": "local"},
+                    {"target": "worker-a", "cwd": home.worker_a()}
+                ],
+                "defaultEnv": "local"
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let attached = client
+        .rpc("session.attach", json!({"sessionId": session_id}))
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "local",
+            "sourcePath": "in-ws.txt",
+            "destinationEnv": "worker-a",
+            "destinationPath": "denied-ro.txt"
+        }),
+    )]]);
+    run_turn(&mut client, &session_id, "read-only denies transfer").await;
+    assert!(!home.worker_a().join("denied-ro.txt").exists());
+    let ro_results = tool_results(
+        &chain_events(&live_session(&server, &session_id), "main", ..)
+            .await
+            .unwrap(),
+    );
+    assert!(ro_results[0].1);
+    assert!(ro_results[0].2.contains("read-only"), "{}", ro_results[0].2);
+
+    let perm = client
+        .rpc(
+            "session.permission.get",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    let updated_perm = client
+        .rpc(
+            "session.permission.update",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "expectedVersion": perm["result"]["version"],
+                "policy": {"preset": "workspace-write"}
+            }),
+        )
+        .await;
+    assert!(updated_perm.get("error").is_none(), "{updated_perm}");
+
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "local",
+            "sourcePath": outside_local.join("secret.txt"),
+            "destinationEnv": "worker-a",
+            "destinationPath": "secret-copy.txt"
+        }),
+    )]]);
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session_id, "branchId": "main", "text": "outside read deny"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let approval = client
+        .next_notice(|msg| msg["method"] == "approval.request")
+        .await;
+    assert_eq!(approval["params"]["env"], "local -> worker-a", "{approval}");
+    assert!(
+        approval["params"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Reading outside"),
+        "{approval}"
+    );
+    let denied = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "requestId": approval["params"]["requestId"],
+                "decision": "deny"
+            }),
+        )
+        .await;
+    assert!(denied.get("error").is_none(), "{denied}");
+    let idle = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(idle.get("error").is_none(), "{idle}");
+    assert!(!home.worker_a().join("secret-copy.txt").exists());
+
+    let grant_add = client
+        .rpc(
+            "session.grants.add",
+            json!({
+                "sessionId": session_id,
+                "path": outside_local.join("shared.txt"),
+                "kind": "file",
+                "mode": "read"
+            }),
+        )
+        .await;
+    assert!(grant_add.get("error").is_none(), "{grant_add}");
+
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "local",
+            "sourcePath": outside_local.join("shared.txt"),
+            "destinationEnv": "worker-a",
+            "destinationPath": "from-grant.txt"
+        }),
+    )]]);
+    run_turn(&mut client, &session_id, "read grant allows source read").await;
+    assert_eq!(
+        std::fs::read(home.worker_a().join("from-grant.txt")).unwrap(),
+        b"read-only-grant-content"
+    );
+
+    std::fs::write(
+        home.worker_a().join("from-grant.txt"),
+        b"mutated-in-worker-a",
+    )
+    .unwrap();
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "worker-a",
+            "sourcePath": "from-grant.txt",
+            "destinationEnv": "local",
+            "destinationPath": outside_local.join("shared.txt"),
+            "ifExists": "overwrite"
+        }),
+    )]]);
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session_id, "branchId": "main", "text": "read grant must not authorize write"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let write_approval = client
+        .next_notice(|msg| msg["method"] == "approval.request")
+        .await;
+    assert_eq!(
+        write_approval["params"]["env"], "worker-a -> local",
+        "{write_approval}"
+    );
+    assert!(
+        write_approval["params"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Writing outside"),
+        "{write_approval}"
+    );
+    let _ = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "requestId": write_approval["params"]["requestId"],
+                "decision": "deny"
+            }),
+        )
+        .await;
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert_eq!(
+        std::fs::read(outside_local.join("shared.txt")).unwrap(),
+        b"read-only-grant-content",
+        "read grant on source must never authorize destination write"
+    );
+
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "worker-a",
+            "sourcePath": outside_remote.join("remote-out.txt"),
+            "destinationEnv": "local",
+            "destinationPath": "after-disconnect.txt"
+        }),
+    )]]);
+    let submitted = client
+        .rpc(
+            "session.submit",
+            json!({"sessionId": session_id, "branchId": "main", "text": "disconnect while approval pending"}),
+        )
+        .await;
+    assert!(submitted.get("error").is_none(), "{submitted}");
+    let pending_approval = client
+        .next_notice(|msg| msg["method"] == "approval.request")
+        .await;
+    assert_eq!(
+        pending_approval["params"]["env"], "worker-a -> local",
+        "{pending_approval}"
+    );
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    let envs = server
+        .service::<ExecutionEnvironments>()
+        .expect("ExecutionEnvironments");
+    envs.wait_removed(&MountTarget::remote("worker-a").unwrap(), WAIT_TIMEOUT)
+        .await
+        .unwrap();
+    let _ = client
+        .rpc(
+            "approval.respond",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "requestId": pending_approval["params"]["requestId"],
+                "decision": "allow"
+            }),
+        )
+        .await;
+    let _ = client
+        .rpc(
+            "session.idle",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    assert!(
+        !home.local_dir().join("after-disconnect.txt").exists(),
+        "endpoint going offline during approval must abort transfer"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transfer_rejects_midstream_source_mutation_interrupt_and_reconciles_lost_receipt() {
+    use rutis::host::CtxHost;
+    use rutis_bridge::session::{
+        Error as BridgeError, HostDispatch, Reply as BridgeReply, Value as BridgeValue, host_key,
+        settle,
+    };
+    use sha2::Digest;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct FaultState {
+        mutate_source_after_first_read: Mutex<Option<(PathBuf, usize, u8)>>,
+        drop_write_before_eof: AtomicBool,
+        drop_write_receipt_after_commit: AtomicBool,
+    }
+
+    struct ProxyFs {
+        inner: Arc<dyn HostDispatch>,
+        faults: Arc<FaultState>,
+    }
+
+    impl HostDispatch for ProxyFs {
+        fn methods(&self) -> Option<Value> {
+            self.inner.methods()
+        }
+
+        fn invoke(&self, method: &str, args: BridgeValue) -> BridgeReply {
+            let inner = self.inner.clone();
+            let faults = self.faults.clone();
+            let method_name = method.to_owned();
+            if method == "transferRead" {
+                let offset_zero = match &args {
+                    BridgeValue::List(items) => {
+                        items
+                            .first()
+                            .and_then(|item| item.clone().json().ok())
+                            .and_then(|val| val.get("offset").and_then(Value::as_u64))
+                            == Some(0)
+                    }
+                    _ => false,
+                };
+                let reply = inner.invoke(&method_name, args)?;
+                if !offset_zero {
+                    return Ok(reply);
+                }
+                return Ok(BridgeValue::future(async move {
+                    let settled = settle(reply).await?;
+                    if let Some((path, index, byte)) =
+                        faults.mutate_source_after_first_read.lock().unwrap().take()
+                    {
+                        let mut data = std::fs::read(&path).unwrap();
+                        data[index] = byte;
+                        std::fs::write(&path, data).unwrap();
+                    }
+                    Ok(settled)
+                }));
+            }
+            if method == "transferWrite" {
+                if faults.drop_write_before_eof.swap(false, Ordering::SeqCst) {
+                    return Ok(BridgeValue::future(async move {
+                        Err(BridgeError::binding(
+                            "disconnected",
+                            "simulated mid-stream disconnect before EOF".into(),
+                            None,
+                        ))
+                    }));
+                }
+                if faults
+                    .drop_write_receipt_after_commit
+                    .swap(false, Ordering::SeqCst)
+                {
+                    let reply = inner.invoke(&method_name, args)?;
+                    return Ok(BridgeValue::future(async move {
+                        let _committed = settle(reply).await?;
+                        Err(BridgeError::binding(
+                            "disconnected",
+                            "simulated lost completion receipt after commit".into(),
+                            None,
+                        ))
+                    }));
+                }
+            }
+            inner.invoke(&method_name, args)
+        }
+    }
+
+    struct ProxyManifest {
+        target: &'static str,
+        root: PathBuf,
+    }
+    impl HostDispatch for ProxyManifest {
+        fn methods(&self) -> Option<Value> {
+            Some(json!({"describe": "async"}))
+        }
+        fn invoke(&self, _method: &str, _args: BridgeValue) -> BridgeReply {
+            Ok(BridgeValue::from(json!({
+                "target": self.target,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "home": self.root.to_string_lossy(),
+                "roots": [self.root.to_string_lossy()],
+                "services": ["fsHost", "hostPlatform"]
+            })))
+        }
+    }
+
+    struct ProxyEnvPlugin {
+        target: &'static str,
+        root: PathBuf,
+        fs: Arc<dyn HostDispatch>,
+        platform: Arc<dyn HostDispatch>,
+    }
+    impl rutis::host::DynPlugin for ProxyEnvPlugin {
+        fn name(&self) -> &str {
+            "proxy-env"
+        }
+        fn apply<'a>(
+            &'a self,
+            ctx: &'a rutis::Ctx,
+        ) -> rutis::host::BoxFuture<'a, rutis::Result<rutis::host::Effect>> {
+            let target = self.target;
+            let root = self.root.clone();
+            let fs = self.fs.clone();
+            let platform = self.platform.clone();
+            Box::pin(async move {
+                ctx.provide_at::<dyn HostDispatch>(host_key(&format!("fsHost@{target}")), fs)?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("hostPlatform@{target}")),
+                    platform,
+                )?;
+                ctx.provide_at::<dyn HostDispatch>(
+                    host_key(&format!("env@{target}")),
+                    Arc::new(ProxyManifest { target, root }),
+                )?;
+                Ok(rutis::host::Effect::Done)
+            })
+        }
+    }
+
+    let home = Home::new();
+    let payload: Vec<u8> = (0u8..=255)
+        .cycle()
+        .take(600 * 1024)
+        .enumerate()
+        .map(|(i, b)| b ^ ((i >> 5) as u8))
+        .collect();
+    let payload_sha: String = sha2::Sha256::digest(&payload)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let src_path = home.worker_a().join("stream.bin");
+    std::fs::write(&src_path, &payload).unwrap();
+
+    let (model, _requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model.clone(), false).await;
+    let (view_a, task_a) = mount_remote(&server, "worker-a", &home.worker_a()).await;
+    let (view_b, task_b) = mount_remote(&server, "worker-b", &home.worker_b()).await;
+
+    let faults = Arc::new(FaultState {
+        mutate_source_after_first_read: Mutex::new(None),
+        drop_write_before_eof: AtomicBool::new(false),
+        drop_write_receipt_after_commit: AtomicBool::new(false),
+    });
+    let root_ctx = server.root();
+    let real_fs_a = root_ctx
+        .get_at::<dyn HostDispatch>(&host_key("fsHost@worker-a"))
+        .unwrap();
+    let real_plat_a = root_ctx
+        .get_at::<dyn HostDispatch>(&host_key("hostPlatform@worker-a"))
+        .unwrap();
+    let real_fs_b = root_ctx
+        .get_at::<dyn HostDispatch>(&host_key("fsHost@worker-b"))
+        .unwrap();
+    let real_plat_b = root_ctx
+        .get_at::<dyn HostDispatch>(&host_key("hostPlatform@worker-b"))
+        .unwrap();
+
+    let proxy_a = root_ctx.plugin(ProxyEnvPlugin {
+        target: "proxy-a",
+        root: home.worker_a(),
+        fs: Arc::new(ProxyFs {
+            inner: real_fs_a,
+            faults: faults.clone(),
+        }),
+        platform: real_plat_a,
+    });
+    let proxy_b = root_ctx.plugin(ProxyEnvPlugin {
+        target: "proxy-b",
+        root: home.worker_b(),
+        fs: Arc::new(ProxyFs {
+            inner: real_fs_b,
+            faults: faults.clone(),
+        }),
+        platform: real_plat_b,
+    });
+    wait_fiber_active(&proxy_a).await;
+    wait_fiber_active(&proxy_b).await;
+
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": home.worker_a(),
+                "envs": [
+                    {"target": "proxy-a", "cwd": home.worker_a()},
+                    {"target": "proxy-b", "cwd": home.worker_b()}
+                ],
+                "defaultEnv": "proxy-a"
+            }),
+        )
+        .await;
+    let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let perm = client
+        .rpc(
+            "session.permission.get",
+            json!({"sessionId": session_id, "branchId": "main"}),
+        )
+        .await;
+    let _ = client
+        .rpc(
+            "session.permission.update",
+            json!({
+                "sessionId": session_id,
+                "branchId": "main",
+                "expectedVersion": perm["result"]["version"],
+                "policy": {"preset": "workspace-write"}
+            }),
+        )
+        .await;
+
+    let flipped = payload[550 * 1024] ^ 0xff;
+    *faults.mutate_source_after_first_read.lock().unwrap() =
+        Some((src_path.clone(), 550 * 1024, flipped));
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "proxy-a",
+            "sourcePath": "stream.bin",
+            "destinationEnv": "proxy-b",
+            "destinationPath": "mutated-dest.bin"
+        }),
+    )]]);
+    run_turn(&mut client, &session_id, "mid-transfer source mutation").await;
+    assert!(!home.worker_b().join("mutated-dest.bin").exists());
+    assert!(
+        std::fs::read_dir(home.worker_b())
+            .unwrap()
+            .filter_map(Result::ok)
+            .all(|entry| !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".dim-transfer-")),
+        "mid-transfer failure must not leave temporary files"
+    );
+
+    std::fs::write(&src_path, &payload).unwrap();
+    faults.drop_write_before_eof.store(true, Ordering::SeqCst);
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "proxy-a",
+            "sourcePath": "stream.bin",
+            "destinationEnv": "proxy-b",
+            "destinationPath": "interrupted-dest.bin"
+        }),
+    )]]);
+    run_turn(&mut client, &session_id, "disconnect before EOF").await;
+    assert!(!home.worker_b().join("interrupted-dest.bin").exists());
+
+    faults
+        .drop_write_receipt_after_commit
+        .store(true, Ordering::SeqCst);
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "proxy-a",
+            "sourcePath": "stream.bin",
+            "destinationEnv": "proxy-b",
+            "destinationPath": "receipt-lost.bin"
+        }),
+    )]]);
+    run_turn(&mut client, &session_id, "lost completion receipt").await;
+    assert_eq!(
+        std::fs::read(home.worker_b().join("receipt-lost.bin")).unwrap(),
+        payload
+    );
+
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "proxy-a",
+            "sourcePath": "stream.bin",
+            "destinationEnv": "proxy-b",
+            "destinationPath": "receipt-lost.bin",
+            "ifExists": "reconcile",
+            "expectedSourceSha256": payload_sha
+        }),
+    )]]);
+    run_turn(&mut client, &session_id, "reconcile after lost receipt").await;
+
+    std::fs::write(home.worker_b().join("receipt-lost.bin"), b"foreign-content").unwrap();
+    model.push_turn(vec![vec![(
+        "transfer",
+        json!({
+            "sourceEnv": "proxy-a",
+            "sourcePath": "stream.bin",
+            "destinationEnv": "proxy-b",
+            "destinationPath": "receipt-lost.bin",
+            "ifExists": "reconcile",
+            "expectedSourceSha256": payload_sha
+        }),
+    )]]);
+    run_turn(
+        &mut client,
+        &session_id,
+        "reconcile refuses foreign content",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(home.worker_b().join("receipt-lost.bin")).unwrap(),
+        b"foreign-content"
+    );
+
+    let events = chain_events(&live_session(&server, &session_id), "main", ..)
+        .await
+        .unwrap();
+    let results = tool_results(&events);
+    assert_eq!(results.len(), 5, "{results:?}");
+
+    assert!(results[0].1);
+    assert_eq!(results[0].3.as_ref().unwrap()["code"], "source_modified");
+
+    assert!(results[1].1);
+    assert_eq!(results[1].3.as_ref().unwrap()["code"], "env_offline");
+
+    assert!(results[2].1);
+    assert_eq!(
+        results[2].3.as_ref().unwrap()["code"],
+        "transfer_outcome_unknown"
+    );
+    assert!(results[2].2.contains(&payload_sha), "{}", results[2].2);
+    assert!(results[2].2.contains("reconcile"), "{}", results[2].2);
+
+    assert!(
+        !results[3].1,
+        "reconcile retry must succeed: {:?}",
+        results[3]
+    );
+    assert_eq!(results[3].3.as_ref().unwrap()["outcome"], "reconciled");
+    assert_eq!(results[3].3.as_ref().unwrap()["bytesWritten"], 0);
+    assert_eq!(results[3].3.as_ref().unwrap()["sha256"], payload_sha);
+
+    assert!(results[4].1);
+    assert_eq!(results[4].3.as_ref().unwrap()["code"], "destination_exists");
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, proxy_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, proxy_b.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_a.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_a).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view_b.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task_b).await;
+    server.shutdown();
+    server.join().await.unwrap();
+}

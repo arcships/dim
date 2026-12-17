@@ -867,10 +867,55 @@ impl BoundEnv {
     }
 }
 
+enum BoundEnvs {
+    Single(BoundEnv),
+    Transfer {
+        source: BoundEnv,
+        destination: BoundEnv,
+    },
+}
+
+impl BoundEnvs {
+    fn verify(&self, ctx: &Ctx) -> Result<(), AdmissionFailure> {
+        match self {
+            Self::Single(bound) => bound.verify(ctx),
+            Self::Transfer {
+                source,
+                destination,
+            } => {
+                source.verify(ctx)?;
+                destination.verify(ctx)?;
+                Ok(())
+            }
+        }
+    }
+
+    fn approval_label(&self) -> String {
+        match self {
+            Self::Single(bound) => bound.resolved.target.as_str().to_owned(),
+            Self::Transfer {
+                source,
+                destination,
+            } => format!(
+                "{} -> {}",
+                source.resolved.target.as_str(),
+                destination.resolved.target.as_str()
+            ),
+        }
+    }
+
+    fn single_cwd(self) -> Option<String> {
+        match self {
+            Self::Single(bound) => Some(bound.resolved.cwd),
+            Self::Transfer { .. } => None,
+        }
+    }
+}
+
 struct Admitted {
     adoption: AdoptionId,
     call: ToolCall,
-    bound_env: Option<BoundEnv>,
+    bound_envs: Option<BoundEnvs>,
 }
 
 impl Admitted {
@@ -879,7 +924,7 @@ impl Admitted {
         ctx: &Ctx,
         how: &mut Option<SettlementDisposition>,
     ) -> Option<(ToolResult, &'static str)> {
-        let bound = self.bound_env.as_ref()?;
+        let bound = self.bound_envs.as_ref()?;
         match bound.verify(ctx) {
             Ok(()) => None,
             Err(AdmissionFailure::Rejected(result)) => Some((*result, "failure")),
@@ -902,6 +947,40 @@ enum AdmissionFailure {
 impl From<HostError> for AdmissionFailure {
     fn from(error: HostError) -> Self {
         Self::Failed(error)
+    }
+}
+
+fn bind_session_env(
+    ctx: &Ctx,
+    environments: &Arc<SessionEnvironments>,
+    requested: Option<&str>,
+) -> Result<BoundEnv, AdmissionFailure> {
+    match environments.get().resolve(requested) {
+        Ok(resolved) => {
+            let mount = if resolved.target.is_local() {
+                crate::environment::EnvMountIdentity::Local
+            } else {
+                match crate::environment::env_mount_identity(ctx, &resolved.target) {
+                    Some(identity) => identity,
+                    None => {
+                        return Err(AdmissionFailure::Rejected(Box::new(env_offline_result(
+                            &resolved.target,
+                        ))));
+                    }
+                }
+            };
+            Ok(BoundEnv {
+                environments: environments.clone(),
+                resolved,
+                mount,
+            })
+        }
+        Err(SessionEnvError::NotAllowed { target }) => Err(AdmissionFailure::Rejected(Box::new(
+            env_not_allowed_result(&target),
+        ))),
+        Err(error) => Err(AdmissionFailure::Failed(HostError::failed(
+            error.to_string(),
+        ))),
     }
 }
 
@@ -938,7 +1017,52 @@ async fn admit(
             }
         })?;
     let mut call = call;
-    let bound_env = if is_env_routed_tool(&call.name)
+    let bound_envs = if call.name == "transfer"
+        && let Some(environments) = ctx.get_at(environments_key)
+    {
+        let source_raw = match call.input.get("sourceEnv") {
+            Some(serde_json::Value::String(value)) if !value.trim().is_empty() => value.trim(),
+            _ => {
+                return Err(AdmissionFailure::Rejected(Box::new(
+                    crate::workspace_tools::files::transfer::missing_env_result("sourceEnv"),
+                )));
+            }
+        };
+        let dest_raw = match call.input.get("destinationEnv") {
+            Some(serde_json::Value::String(value)) if !value.trim().is_empty() => value.trim(),
+            _ => {
+                return Err(AdmissionFailure::Rejected(Box::new(
+                    crate::workspace_tools::files::transfer::missing_env_result("destinationEnv"),
+                )));
+            }
+        };
+        let source = bind_session_env(ctx, &environments, Some(source_raw))?;
+        let destination = bind_session_env(ctx, &environments, Some(dest_raw))?;
+        if source.resolved.target == destination.resolved.target {
+            return Err(AdmissionFailure::Rejected(Box::new(ToolResult {
+                is_error: Some(true),
+                structured_content: Some(serde_json::Map::from_iter([(
+                    "code".into(),
+                    serde_json::Value::String("invalid_input".into()),
+                )])),
+                ..ToolResult::text(
+                    "transfer requires two different execution environments (sourceEnv and destinationEnv must differ).",
+                )
+            })));
+        }
+        call.input.insert(
+            "sourceEnv".into(),
+            serde_json::Value::String(source.resolved.target.as_str().to_owned()),
+        );
+        call.input.insert(
+            "destinationEnv".into(),
+            serde_json::Value::String(destination.resolved.target.as_str().to_owned()),
+        );
+        Some(BoundEnvs::Transfer {
+            source,
+            destination,
+        })
+    } else if is_env_routed_tool(&call.name)
         && let Some(environments) = ctx.get_at(environments_key)
     {
         let requested = match call.input.get("env") {
@@ -950,47 +1074,16 @@ async fn admit(
                 )));
             }
         };
-        match environments.get().resolve(requested) {
-            Ok(resolved) => {
-                let mount = if resolved.target.is_local() {
-                    crate::environment::EnvMountIdentity::Local
-                } else {
-                    match crate::environment::env_mount_identity(ctx, &resolved.target) {
-                        Some(identity) => identity,
-                        None => {
-                            return Err(AdmissionFailure::Rejected(Box::new(env_offline_result(
-                                &resolved.target,
-                            ))));
-                        }
-                    }
-                };
-                call.input.insert(
-                    "env".into(),
-                    serde_json::Value::String(resolved.target.as_str().to_owned()),
-                );
-                Some(BoundEnv {
-                    environments,
-                    resolved,
-                    mount,
-                })
-            }
-            Err(SessionEnvError::NotAllowed { target }) => {
-                return Err(AdmissionFailure::Rejected(Box::new(
-                    env_not_allowed_result(&target),
-                )));
-            }
-            Err(error) => {
-                return Err(AdmissionFailure::Failed(HostError::failed(
-                    error.to_string(),
-                )));
-            }
-        }
+        let bound = bind_session_env(ctx, &environments, requested)?;
+        call.input.insert(
+            "env".into(),
+            serde_json::Value::String(bound.resolved.target.as_str().to_owned()),
+        );
+        Some(BoundEnvs::Single(bound))
     } else {
         None
     };
-    let resolved_env = bound_env
-        .as_ref()
-        .map(|bound| bound.resolved.target.as_str().to_owned());
+    let resolved_env = bound_envs.as_ref().map(BoundEnvs::approval_label);
     let adoption = binding
         .adoption(&context.request_id)
         .map_err(|message| AdmissionFailure::Failed(HostError::failed(message)))?;
@@ -1039,13 +1132,13 @@ async fn admit(
                 HostError::classified(HostErrorKind::OwnerClosed, CAPABILITY_RELOADING)
             }
         })?;
-    if let Some(bound) = &bound_env {
+    if let Some(bound) = &bound_envs {
         bound.verify(ctx)?;
     }
     Ok(Admitted {
         adoption,
         call,
-        bound_env,
+        bound_envs,
     })
 }
 
@@ -1056,7 +1149,7 @@ async fn run(
     cancel: CancellationToken,
     publication: Option<ToolCallPublication>,
 ) -> Result<ToolResult, HostError> {
-    context.env_cwd = admitted.bound_env.map(|bound| bound.resolved.cwd);
+    context.env_cwd = admitted.bound_envs.and_then(BoundEnvs::single_cwd);
     let request = RunCall {
         adoption: admitted.adoption,
         call: admitted.call,

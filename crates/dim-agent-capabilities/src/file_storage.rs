@@ -15,6 +15,10 @@ use uuid::Uuid;
 mod service;
 pub(crate) mod workspace;
 use crate::workspace_tools::files::{FileToolBoundary, WorkspaceFs};
+pub use crate::workspace_tools::files::{
+    TRANSFER_CHUNK_BYTES, TRANSFER_MAX_BYTES, TransferErrorCode, TransferIfExists,
+    TransferReadReply, TransferReadRequest, TransferWriteReply, TransferWriteRequest,
+};
 use crate::workspace_tools::mentions::MentionIndex;
 pub use service::{
     AddRoot, AddedRoot, Bytes, CHUNK_LIMIT, Entry, FileError, FileStorageRoots, ImportRequest,

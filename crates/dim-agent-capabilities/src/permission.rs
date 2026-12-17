@@ -384,6 +384,9 @@ impl Permission {
         cancel: &CancellationToken,
         pinned: Option<&LegacyAlias>,
     ) -> Result<Decision, DecisionError> {
+        if call.name == "transfer" {
+            return self.judge_transfer_call(call, risk, cancel, pinned).await;
+        }
         let category = PermissionRisk::of(risk);
         let write = category == PermissionRisk::WriteFilesystem;
         let resolved_env = if matches!(
@@ -746,6 +749,423 @@ impl Permission {
             }
             decision => decision,
         })
+    }
+
+    async fn local_home(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<Result<Option<PathBuf>, Decision>, DecisionError> {
+        let from_facts = if let Some(facts) = self.ctx.get_at(&self.facts) {
+            tokio::select! {
+                result = facts.0.home(cancel.clone()) => result.ok().flatten(),
+                _ = cancel.cancelled() => {
+                    return Err(DecisionError::Cancelled {
+                        reason: CANCELLED.into(),
+                    });
+                }
+            }
+        } else {
+            None
+        };
+        match (from_facts, self.ctx.get_at(&self.platform)) {
+            (Some(home), _) => Ok(Ok(Some(home))),
+            (None, Some(platform)) => match platform.info().await {
+                Ok(info) => Ok(Ok(Some(PathBuf::from(info.home)))),
+                Err(error) => Ok(Err(Decision::Deny {
+                    reason: format!("Host home could not be read: {error}"),
+                })),
+            },
+            (None, None) => Ok(Ok(None)),
+        }
+    }
+
+    async fn judge_transfer_call(
+        &self,
+        call: &ApprovalCallData,
+        risk: Option<&str>,
+        cancel: &CancellationToken,
+        pinned: Option<&LegacyAlias>,
+    ) -> Result<Decision, DecisionError> {
+        let legacy = match pinned {
+            Some(pinned) => pinned.clone(),
+            None => legacy_alias(self.ctx.get_at(&self.binding).as_ref(), &call.name),
+        };
+        let dispatched = self.state.get();
+        let policy = dispatched.policy;
+        let access = policy.preset.file_access();
+        let name = &call.name;
+        let alias = legacy.spelling();
+        let unique = legacy.unique();
+        let matches_allow = |item: &String| {
+            (item == name && !crate::mcp_names::is_legacy_spelling(item))
+                || Some(item.as_str()) == unique
+        };
+        let matches_deny = |item: &String| item == name || Some(item.as_str()) == alias;
+        if policy.disallowed_tools.iter().any(matches_deny) {
+            return Ok(Decision::Deny {
+                reason: format!("Tool `{name}` is disallowed by the permission policy"),
+            });
+        }
+        if access == FileAccess::ReadOnly {
+            return Ok(Decision::Deny {
+                reason: "File writes are not allowed by the read-only preset".into(),
+            });
+        }
+        let Some(source_env_raw) = call
+            .input
+            .get("sourceEnv")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(Decision::Deny {
+                reason: "transfer requires a non-empty sourceEnv".into(),
+            });
+        };
+        let Some(dest_env_raw) = call
+            .input
+            .get("destinationEnv")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(Decision::Deny {
+                reason: "transfer requires a non-empty destinationEnv".into(),
+            });
+        };
+        let Some(source_path) = call
+            .input
+            .get("sourcePath")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(Decision::Deny {
+                reason: "transfer requires a non-empty sourcePath".into(),
+            });
+        };
+        let Some(dest_path) = call
+            .input
+            .get("destinationPath")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(Decision::Deny {
+                reason: "transfer requires a non-empty destinationPath".into(),
+            });
+        };
+        let (source_env, dest_env) = if let Some(envs) = self.ctx.get_at(&self.environments) {
+            let state = envs.get();
+            let source_env = match state.resolve(Some(source_env_raw)) {
+                Ok(env) => env,
+                Err(error) => {
+                    return Ok(Decision::Deny {
+                        reason: error.to_string(),
+                    });
+                }
+            };
+            let dest_env = match state.resolve(Some(dest_env_raw)) {
+                Ok(env) => env,
+                Err(error) => {
+                    return Ok(Decision::Deny {
+                        reason: error.to_string(),
+                    });
+                }
+            };
+            (source_env, dest_env)
+        } else {
+            let parse_local = |raw: &str| -> Result<ResolvedSessionEnv, Decision> {
+                if raw == crate::environment::LOCAL_TARGET {
+                    let cwd = self.cwd.to_str().ok_or_else(|| Decision::Deny {
+                        reason: "Session workspace path is not valid UTF-8".into(),
+                    })?;
+                    Ok(ResolvedSessionEnv {
+                        target: crate::environment::MountTarget::Local,
+                        cwd: cwd.to_owned(),
+                    })
+                } else {
+                    Err(Decision::Deny {
+                        reason: format!("environment `{raw}` is not allowed in this session"),
+                    })
+                }
+            };
+            let source_env = match parse_local(source_env_raw) {
+                Ok(env) => env,
+                Err(decision) => return Ok(decision),
+            };
+            let dest_env = match parse_local(dest_env_raw) {
+                Ok(env) => env,
+                Err(decision) => return Ok(decision),
+            };
+            (source_env, dest_env)
+        };
+        if source_env.target == dest_env.target {
+            return Ok(Decision::Deny {
+                reason: "transfer requires two different execution environments".into(),
+            });
+        }
+        if access == FileAccess::Unrestricted {
+            return Ok(decide(&policy, name, risk, &matches_allow));
+        }
+        let home = if source_env.target.is_local() || dest_env.target.is_local() {
+            match self.local_home(cancel).await? {
+                Ok(home) => home,
+                Err(decision) => return Ok(decision),
+            }
+        } else {
+            None
+        };
+
+        let source_decision = if source_env.target.is_local() {
+            let target = self
+                .resolve_target(
+                    PermissionRisk::ReadFilesystem,
+                    Some(source_path),
+                    home.clone(),
+                    true,
+                    Some(std::path::Path::new(&source_env.cwd)),
+                    cancel,
+                )
+                .await?;
+            if let Some(facts) = self.ctx.get_at(&self.facts) {
+                let target = match &target {
+                    Some(Ok((_, target))) => target,
+                    Some(Err(reason)) => {
+                        return Ok(Decision::Deny {
+                            reason: reason.clone(),
+                        });
+                    }
+                    None => {
+                        return Ok(Decision::Deny {
+                            reason: "A file read without a resolved target cannot be allowed"
+                                .into(),
+                        });
+                    }
+                };
+                let facts = tokio::select! {
+                    result = facts.0.facts(
+                        &self.session_id,
+                        access,
+                        target,
+                        GrantMode::Read,
+                        cancel.clone(),
+                    ) => result,
+                    _ = cancel.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
+                };
+                let facts = match facts {
+                    Ok(facts) => facts,
+                    Err(HostError::Cancelled(reason)) => {
+                        return Err(DecisionError::Cancelled { reason });
+                    }
+                    Err(error) => {
+                        return Ok(Decision::Deny {
+                            reason: format!("File access facts could not be read: {error}"),
+                        });
+                    }
+                };
+                if self.state.get().version != dispatched.version {
+                    return Box::pin(self.judge_transfer_call(call, risk, cancel, pinned)).await;
+                }
+                if facts.workspace || facts.system || facts.owned || facts.grant {
+                    Decision::Allow
+                } else {
+                    Decision::Ask {
+                        reason: format!(
+                            "Reading outside the session workspace on `local` requires approval: {}{}",
+                            target.display(),
+                            facts
+                                .discovery_error
+                                .as_ref()
+                                .map(|error| format!(" (worktree discovery: {error})"))
+                                .unwrap_or_default()
+                        ),
+                    }
+                }
+            } else {
+                match target {
+                    Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
+                        Decision::Allow
+                    }
+                    Some(Ok((_, target))) => Decision::Ask {
+                        reason: format!(
+                            "Reading outside the session workspace on `local` requires approval: {}",
+                            target.display()
+                        ),
+                    },
+                    Some(Err(reason)) => Decision::Deny { reason },
+                    None => Decision::Deny {
+                        reason: "A file read without a resolved target cannot be allowed".into(),
+                    },
+                }
+            }
+        } else {
+            let resolved = match self
+                .resolve_remote_facts(&source_env, source_path, cancel)
+                .await?
+            {
+                Ok(resolved) => resolved,
+                Err(decision) => return Ok(decision),
+            };
+            if self.state.get().version != dispatched.version {
+                return Box::pin(self.judge_transfer_call(call, risk, cancel, pinned)).await;
+            }
+            if resolved.workspace || resolved.system {
+                Decision::Allow
+            } else {
+                Decision::Ask {
+                    reason: format!(
+                        "Reading outside the session workspace on `{}` requires approval: {}",
+                        source_env.target, resolved.path
+                    ),
+                }
+            }
+        };
+
+        let dest_decision = if dest_env.target.is_local() {
+            let target = self
+                .resolve_target(
+                    PermissionRisk::WriteFilesystem,
+                    Some(dest_path),
+                    home,
+                    true,
+                    Some(std::path::Path::new(&dest_env.cwd)),
+                    cancel,
+                )
+                .await?;
+            if let Some(facts) = self.ctx.get_at(&self.facts) {
+                let target = match &target {
+                    Some(Ok((_, target))) => target,
+                    Some(Err(reason)) => {
+                        return Ok(Decision::Deny {
+                            reason: reason.clone(),
+                        });
+                    }
+                    None => {
+                        return Ok(Decision::Ask {
+                            reason:
+                                "A file write without a verified workspace target requires approval"
+                                    .into(),
+                        });
+                    }
+                };
+                let facts = tokio::select! {
+                    result = facts.0.facts(
+                        &self.session_id,
+                        access,
+                        target,
+                        GrantMode::Write,
+                        cancel.clone(),
+                    ) => result,
+                    _ = cancel.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
+                };
+                let facts = match facts {
+                    Ok(facts) => facts,
+                    Err(HostError::Cancelled(reason)) => {
+                        return Err(DecisionError::Cancelled { reason });
+                    }
+                    Err(error) => {
+                        return Ok(Decision::Deny {
+                            reason: format!("File access facts could not be read: {error}"),
+                        });
+                    }
+                };
+                if self.state.get().version != dispatched.version {
+                    return Box::pin(self.judge_transfer_call(call, risk, cancel, pinned)).await;
+                }
+                if facts.system {
+                    Decision::Deny {
+                        reason:
+                            "Writing to a system path is not allowed by the workspace-write preset"
+                                .into(),
+                    }
+                } else if facts.owned {
+                    Decision::Deny {
+                        reason:
+                            "Writing to a session-owned file is not allowed by the workspace-write preset"
+                                .into(),
+                    }
+                } else if facts.workspace || facts.grant {
+                    Decision::Allow
+                } else {
+                    Decision::Ask {
+                        reason: format!(
+                            "Writing outside the session workspace on `local` requires approval: {}{}",
+                            target.display(),
+                            facts
+                                .discovery_error
+                                .as_ref()
+                                .map(|error| format!(" (worktree discovery: {error})"))
+                                .unwrap_or_default()
+                        ),
+                    }
+                }
+            } else {
+                match target {
+                    Some(Ok((workspace, target))) if target.starts_with(&workspace) => {
+                        Decision::Allow
+                    }
+                    Some(Ok((_, target))) => Decision::Ask {
+                        reason: format!(
+                            "Writing outside the session workspace on `local` requires approval: {}",
+                            target.display()
+                        ),
+                    },
+                    Some(Err(reason)) => Decision::Deny { reason },
+                    None => Decision::Ask {
+                        reason:
+                            "A file write without a verified workspace target requires approval"
+                                .into(),
+                    },
+                }
+            }
+        } else {
+            let resolved = match self
+                .resolve_remote_facts(&dest_env, dest_path, cancel)
+                .await?
+            {
+                Ok(resolved) => resolved,
+                Err(decision) => return Ok(decision),
+            };
+            if self.state.get().version != dispatched.version {
+                return Box::pin(self.judge_transfer_call(call, risk, cancel, pinned)).await;
+            }
+            if resolved.system {
+                Decision::Deny {
+                    reason: "Writing to a system path is not allowed by the workspace-write preset"
+                        .into(),
+                }
+            } else if resolved.workspace {
+                Decision::Allow
+            } else {
+                Decision::Ask {
+                    reason: format!(
+                        "Writing outside the session workspace on `{}` requires approval: {}",
+                        dest_env.target, resolved.path
+                    ),
+                }
+            }
+        };
+
+        match (source_decision, dest_decision) {
+            (Decision::Deny { reason }, _) | (_, Decision::Deny { reason }) => {
+                Ok(Decision::Deny { reason })
+            }
+            (Decision::Ask { reason: src }, Decision::Ask { reason: dst }) => Ok(Decision::Ask {
+                reason: format!("{src}; {dst}"),
+            }),
+            (Decision::Ask { reason }, Decision::Allow)
+            | (Decision::Allow, Decision::Ask { reason }) => Ok(Decision::Ask { reason }),
+            (Decision::Allow, Decision::Allow) => Ok(decide(&policy, name, risk, &matches_allow)),
+        }
     }
 
     async fn resolve_remote_facts(

@@ -7,9 +7,14 @@ mod codec;
 mod edit;
 mod read;
 mod search;
+pub(crate) mod transfer;
 mod write;
 
 pub use read::WorkspaceReadReply;
+pub use transfer::{
+    TRANSFER_CHUNK_BYTES, TRANSFER_MAX_BYTES, TransferErrorCode, TransferIfExists,
+    TransferReadReply, TransferReadRequest, TransferWriteReply, TransferWriteRequest,
+};
 pub use write::WorkspaceWriteReply;
 
 use super::file_reads::{FileReads, TextFileBinding, WriteBinding};
@@ -168,6 +173,29 @@ impl WorkspaceFs {
         cancel: CancellationToken,
     ) -> Result<ToolResult, HostError> {
         search::op_grep(self, cwd, input, cancel).await
+    }
+
+    pub async fn transfer_read(
+        &self,
+        request: TransferReadRequest,
+        cancel: CancellationToken,
+    ) -> Result<TransferReadReply, crate::file_storage::FileError> {
+        transfer::op_read(self, request, cancel).await
+    }
+
+    pub async fn transfer_write<F>(
+        &self,
+        request: TransferWriteRequest,
+        cancel: CancellationToken,
+        source: F,
+    ) -> Result<TransferWriteReply, crate::file_storage::FileError>
+    where
+        F: FnMut() -> rutis::host::BoxFuture<
+            'static,
+            Result<Option<crate::file_storage::Bytes>, crate::file_storage::FileError>,
+        >,
+    {
+        transfer::op_write(self, request, cancel, source).await
     }
 }
 
@@ -400,6 +428,52 @@ impl FsHost {
                 .map_err(remote_host_error),
         }
     }
+
+    pub(crate) async fn transfer_read(
+        &self,
+        request: TransferReadRequest,
+        cancel: CancellationToken,
+    ) -> Result<TransferReadReply, FsHostError> {
+        match self {
+            Self::Local(storage) => {
+                crate::file_storage::workspace::workspace_transfer_read_op(storage, request, cancel)
+                    .await
+                    .map_err(|error| FsHostError::Host(file_host_error(error)))
+            }
+            Self::Remote(client) => client
+                .transfer_read(&request, &cancel)
+                .await
+                .map_err(remote_host_error),
+        }
+    }
+
+    pub(crate) async fn transfer_write(
+        &self,
+        request: TransferWriteRequest,
+        source: Arc<
+            dyn Fn() -> rutis::host::BoxFuture<
+                    'static,
+                    Result<Option<crate::file_storage::Bytes>, crate::file_storage::FileError>,
+                > + Send
+                + Sync,
+        >,
+        cancel: CancellationToken,
+    ) -> Result<TransferWriteReply, FsHostError> {
+        match self {
+            Self::Local(storage) => crate::file_storage::workspace::workspace_transfer_write_op(
+                storage,
+                request,
+                cancel,
+                move || source(),
+            )
+            .await
+            .map_err(|error| FsHostError::Host(file_host_error(error))),
+            Self::Remote(client) => client
+                .transfer_write(&request, source, &cancel)
+                .await
+                .map_err(remote_host_error),
+        }
+    }
 }
 
 fn file_host_error(error: crate::file_storage::FileError) -> HostError {
@@ -546,6 +620,14 @@ impl FileTools {
         self.fs
             .boundary()
             .map(crate::file_storage::WorkspaceBoundary::from)
+    }
+
+    pub(crate) fn transfer_fs(&self) -> Arc<WorkspaceFs> {
+        Arc::new(WorkspaceFs::with_locks(
+            self.fs.home().to_owned(),
+            self.fs.locks.clone(),
+            self.fs.boundary().cloned(),
+        ))
     }
 
     pub fn definitions() -> Vec<ToolDefinition> {
@@ -1334,6 +1416,18 @@ impl Parent {
 }
 
 impl Target {
+    pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Path(path) => Ok(Self::Path(path.clone())),
+            #[cfg(unix)]
+            Self::Handle(parent) => Ok(Self::Handle(Parent {
+                path: parent.path.clone(),
+                dir: parent.dir.try_clone()?,
+                name: parent.name.clone(),
+            })),
+        }
+    }
+
     pub(crate) fn path(&self) -> &Path {
         match self {
             Self::Path(path) => path,

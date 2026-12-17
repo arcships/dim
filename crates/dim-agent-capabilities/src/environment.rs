@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::file_storage::{
-    MentionsReply, MentionsRequest, ReadReply, ReadRequest, WorkspaceEditRequest,
+    Bytes, FileError, MentionsReply, MentionsRequest, ReadReply, ReadRequest, TransferReadReply,
+    TransferReadRequest, TransferWriteReply, TransferWriteRequest, WorkspaceEditRequest,
     WorkspaceResolveReply, WorkspaceResolveRequest, WorkspaceToolRequest, WorkspaceWriteRequest,
 };
 use crate::host_platform::command::OutputTail;
@@ -789,6 +790,83 @@ impl RemoteFsClient {
         cancel: &CancellationToken,
     ) -> Result<MentionsReply, RemoteEnvError> {
         self.call("mentions", request, Some(cancel)).await
+    }
+
+    pub async fn transfer_read(
+        &self,
+        request: &TransferReadRequest,
+        cancel: &CancellationToken,
+    ) -> Result<TransferReadReply, RemoteEnvError> {
+        self.call("transferRead", request, Some(cancel)).await
+    }
+
+    pub async fn transfer_write(
+        &self,
+        request: &TransferWriteRequest,
+        source: Arc<dyn Fn() -> BoxFuture<'static, Result<Option<Bytes>, FileError>> + Send + Sync>,
+        cancel: &CancellationToken,
+    ) -> Result<TransferWriteReply, RemoteEnvError> {
+        if cancel.is_cancelled() {
+            return Err(RemoteEnvError::Cancelled);
+        }
+        let value = serde_json::to_value(request).map_err(|error| RemoteEnvError::CallFailed {
+            target: self.target.clone(),
+            service: SERVICE_FS_HOST,
+            method: "transferWrite",
+            message: error.to_string(),
+        })?;
+        let callback = SessionValue::callback(move |_| {
+            let source = source.clone();
+            Ok(SessionValue::future(async move {
+                match (source)().await {
+                    Ok(Some(chunk)) => {
+                        let json = serde_json::to_value(chunk).map_err(|error| {
+                            SessionError::binding("invalid", error.to_string(), None)
+                        })?;
+                        Ok(SessionValue::from(json))
+                    }
+                    Ok(None) => Ok(SessionValue::from(serde_json::Value::Null)),
+                    Err(FileError::Cancelled { message }) => {
+                        Err(SessionError::binding("cancelled", message, None))
+                    }
+                    Err(FileError::Rejected { reason, message }) => {
+                        let code = match reason.as_str() {
+                            "source_modified" => "source_modified",
+                            "source_offline" => "source_offline",
+                            "cancelled" => "cancelled",
+                            _ => "rejected",
+                        };
+                        Err(SessionError::binding(code, message, None))
+                    }
+                    Err(error) => Err(SessionError::binding("io", error.to_string(), None)),
+                }
+            }))
+        });
+        let reply = self
+            .dispatch
+            .invoke(
+                "transferWrite",
+                SessionValue::List(vec![value.into(), callback]),
+            )
+            .map_err(|error| {
+                map_session_error(&self.target, SERVICE_FS_HOST, "transferWrite", error)
+            })?;
+        let settled = tokio::select! {
+            settled = settle(reply) => settled,
+            _ = cancel.cancelled() => return Err(RemoteEnvError::Cancelled),
+        }
+        .map_err(|error| {
+            map_session_error(&self.target, SERVICE_FS_HOST, "transferWrite", error)
+        })?;
+        let json = settled.json().map_err(|error| {
+            map_session_error(&self.target, SERVICE_FS_HOST, "transferWrite", error)
+        })?;
+        serde_json::from_value(json).map_err(|error| RemoteEnvError::CallFailed {
+            target: self.target.clone(),
+            service: SERVICE_FS_HOST,
+            method: "transferWrite",
+            message: error.to_string(),
+        })
     }
 }
 

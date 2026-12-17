@@ -28,7 +28,16 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
-pub const TOOL_NAMES: [&str; 7] = ["read", "write", "edit", "glob", "grep", "exec", "exec_stop"];
+pub const TOOL_NAMES: [&str; 8] = [
+    "read",
+    "write",
+    "edit",
+    "glob",
+    "grep",
+    "transfer",
+    "exec",
+    "exec_stop",
+];
 const OUTPUT_METHOD: &str = "session.exec.output";
 const PAGE_OUTPUT_METHOD: &str = "session.exec.output.page";
 const OUTPUT_PAGE_BYTES: u64 = background::OUTPUT_PAGE_BYTES;
@@ -214,6 +223,8 @@ impl WorkspaceTools {
                     line_owner::<background::BackgroundExec>(&self.scope, &context.branch_id)
                         .map_err(|error| HostError::from_agent(error.into()))?;
                 exec::stop(&background, &call, &combined).await
+            } else if call.name == "transfer" {
+                self.run_transfer(&call.input, combined.clone()).await
             } else if FileTools::handles(&call.name) {
                 let reads = line_owner::<FileReads>(&self.scope, &context.branch_id)
                     .map_err(|error| HostError::from_agent(error.into()))?;
@@ -275,6 +286,80 @@ impl WorkspaceTools {
         Ok(result)
     }
 
+    async fn resolve_transfer_endpoint(
+        &self,
+        env: ResolvedSessionEnv,
+        cancel: &CancellationToken,
+    ) -> Result<files::transfer::TransferEndpoint, Box<ToolResult>> {
+        if env.target.is_local() {
+            let host = match self.files.resolve_fs_host(cancel).await {
+                Some(host) => files::transfer::TransferHost::Host(host),
+                None => files::transfer::TransferHost::Direct(self.files.transfer_fs()),
+            };
+            let boundary = self.files.wire_boundary();
+            return Ok(files::transfer::TransferEndpoint {
+                env,
+                host,
+                boundary,
+            });
+        }
+        match crate::environment::RemoteFsClient::resolve(&self.ctx, &env.target) {
+            Ok(client) => Ok(files::transfer::TransferEndpoint {
+                env,
+                host: files::transfer::TransferHost::Host(files::FsHost::Remote(client)),
+                boundary: None,
+            }),
+            Err(crate::environment::RemoteEnvError::Offline { target }) => {
+                Err(Box::new(files::env_offline_result(&target)))
+            }
+            Err(error) => Err(Box::new(ToolResult::error(error.to_string()))),
+        }
+    }
+
+    async fn run_transfer(
+        &self,
+        input: &JsonObject,
+        cancel: CancellationToken,
+    ) -> Result<ToolResult, HostError> {
+        let Some(source_env_raw) = input
+            .get("sourceEnv")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(files::transfer::missing_env_result("sourceEnv"));
+        };
+        let Some(destination_env_raw) = input
+            .get("destinationEnv")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return Ok(files::transfer::missing_env_result("destinationEnv"));
+        };
+        let envs = self.environments().get();
+        let source_env = match envs.resolve(Some(source_env_raw)) {
+            Ok(resolved) => resolved,
+            Err(error) => return Ok(files::transfer::resolve_transfer_env_error(error)),
+        };
+        let destination_env = match envs.resolve(Some(destination_env_raw)) {
+            Ok(resolved) => resolved,
+            Err(error) => return Ok(files::transfer::resolve_transfer_env_error(error)),
+        };
+        let source = match self.resolve_transfer_endpoint(source_env, &cancel).await {
+            Ok(endpoint) => endpoint,
+            Err(result) => return Ok(*result),
+        };
+        let destination = match self
+            .resolve_transfer_endpoint(destination_env, &cancel)
+            .await
+        {
+            Ok(endpoint) => endpoint,
+            Err(result) => return Ok(*result),
+        };
+        files::transfer::run_transfer(input, source, destination, cancel).await
+    }
+
     async fn register_output(&self, result: &ToolResult) -> Result<(), HostError> {
         let Some(owner) = &self.owner else {
             return Ok(());
@@ -313,6 +398,10 @@ impl WorkspaceTools {
 impl ToolDriver for WorkspaceTools {
     fn definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions = FileTools::definitions();
+        definitions.push(
+            serde_json::from_value(files::transfer::definition())
+                .expect("built-in transfer tool definition is valid"),
+        );
         definitions.push(exec::definition_for(&self.host));
         definitions.push(exec::stop_definition());
         definitions
@@ -365,6 +454,48 @@ impl ToolDriver for WorkspaceTools {
                     call.input.insert(
                         "env".into(),
                         serde_json::Value::String(resolved.target.as_str().to_owned()),
+                    );
+                }
+            } else if call.name == "transfer" {
+                let envs = self.environments().get();
+                if let Some(source_env) = call
+                    .input
+                    .get("sourceEnv")
+                    .and_then(serde_json::Value::as_str)
+                    && let Ok(resolved) = envs.resolve(Some(source_env))
+                    && let Some(source_path) = call
+                        .input
+                        .get("sourcePath")
+                        .and_then(serde_json::Value::as_str)
+                    && let Ok(normalized) =
+                        files::transfer::normalize_transfer_input_path(&resolved.cwd, source_path)
+                {
+                    call.input.insert(
+                        "sourceEnv".into(),
+                        serde_json::Value::String(resolved.target.as_str().to_owned()),
+                    );
+                    call.input
+                        .insert("sourcePath".into(), serde_json::Value::String(normalized));
+                }
+                if let Some(dest_env) = call
+                    .input
+                    .get("destinationEnv")
+                    .and_then(serde_json::Value::as_str)
+                    && let Ok(resolved) = envs.resolve(Some(dest_env))
+                    && let Some(dest_path) = call
+                        .input
+                        .get("destinationPath")
+                        .and_then(serde_json::Value::as_str)
+                    && let Ok(normalized) =
+                        files::transfer::normalize_transfer_input_path(&resolved.cwd, dest_path)
+                {
+                    call.input.insert(
+                        "destinationEnv".into(),
+                        serde_json::Value::String(resolved.target.as_str().to_owned()),
+                    );
+                    call.input.insert(
+                        "destinationPath".into(),
+                        serde_json::Value::String(normalized),
                     );
                 }
             }
