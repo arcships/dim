@@ -1,8 +1,9 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, ErrorKind, FiberState};
@@ -201,14 +202,75 @@ pub fn go_resolver(dirs: &[PathBuf], catalog: &ServiceCatalog) -> Arc<BinaryReso
 }
 
 pub fn go_spawner() -> Spawn {
-    Arc::new(|name: &str, launcher: Launcher, anchor: &Path| {
-        let runtime = GoBinaryRuntime::new(name, launcher, anchor);
-        Spawned {
-            handle: runtime.handle(),
-            processes: runtime.processes(),
-            plugin: Box::new(runtime),
+    PluginStderr::DebugOnly.spawner()
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PluginStderr {
+    DebugOnly,
+    Endpoint,
+}
+
+impl PluginStderr {
+    pub(super) fn spawner(self) -> Spawn {
+        Arc::new(move |name: &str, launcher: Launcher, anchor: &Path| {
+            let launcher = launcher.stderr(self.pipe(name.to_owned()));
+            let runtime = GoBinaryRuntime::new(name, launcher, anchor);
+            Spawned {
+                handle: runtime.handle(),
+                processes: runtime.processes(),
+                plugin: Box::new(runtime),
+            }
+        })
+    }
+
+    fn pipe(self, name: String) -> Stdio {
+        Stdio::Pipe(Arc::new(move || {
+            let (reader, writer) = std::io::pipe()?;
+            let label = name.clone();
+            std::thread::Builder::new()
+                .name(format!("{label} stderr"))
+                .spawn(move || {
+                    self.forward(&label, std::io::BufReader::new(reader), Instant::now)
+                })?;
+            Ok(writer.into())
+        }))
+    }
+
+    fn forward(self, label: &str, mut reader: impl BufRead, mut now: impl FnMut() -> Instant) {
+        const WINDOW: Duration = Duration::from_secs(30);
+        const MAX_RECENT_WARNINGS: usize = 64;
+
+        let mut recent = VecDeque::<(Instant, String)>::new();
+        let mut line = Vec::new();
+        while let Ok(Some(truncated)) =
+            read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
+        {
+            let sanitized = sanitize_stderr_line(&String::from_utf8_lossy(&line), truncated);
+            if sanitized.is_empty() {
+                continue;
+            }
+            tracing::debug!(runtime = %label, "{sanitized}");
+            if matches!(self, Self::DebugOnly) || !tracing::enabled!(tracing::Level::WARN) {
+                continue;
+            }
+            let now = now();
+            while recent
+                .front()
+                .is_some_and(|(at, _)| now.duration_since(*at) >= WINDOW)
+            {
+                recent.pop_front();
+            }
+            if recent.iter().any(|(_, text)| *text == sanitized) {
+                continue;
+            }
+            if recent.len() == MAX_RECENT_WARNINGS {
+                recent.pop_front();
+            }
+            tracing::warn!(runtime = %label, "{sanitized}");
+            recent.push_back((now, sanitized));
         }
-    })
+    }
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -288,7 +350,7 @@ fn strip_control_and_ansi(input: &str) -> String {
     out
 }
 
-fn redact_url_userinfo(text: &str) -> String {
+fn redact_url_userinfo(text: &str, truncated: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     while let Some(rel) = text[cursor..].find("://") {
@@ -299,7 +361,9 @@ fn redact_url_userinfo(text: &str) -> String {
             .find(|ch: char| ch.is_whitespace() || matches!(ch, '/' | '?' | '#' | '"' | '\''))
             .unwrap_or(rest.len());
         let authority = &rest[..authority_end];
-        if let Some(at) = authority.rfind('@') {
+        if truncated && authority_end == rest.len() {
+            out.push_str("[REDACTED]");
+        } else if let Some(at) = authority.rfind('@') {
             out.push_str("[REDACTED]@");
             out.push_str(&authority[at + 1..]);
         } else {
@@ -311,121 +375,95 @@ fn redact_url_userinfo(text: &str) -> String {
     out
 }
 
-fn is_secret_key(key: &str) -> bool {
-    matches!(
-        key.to_ascii_lowercase().as_str(),
-        "token"
-            | "access_token"
-            | "refresh_token"
-            | "id_token"
-            | "api_key"
-            | "apikey"
-            | "password"
-            | "passwd"
-            | "secret"
-            | "authorization"
-            | "cookie"
-            | "private_key"
-    )
+fn secret_value_start(text: &str) -> Option<usize> {
+    const KEYS: &[&str] = &[
+        "token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "secret",
+        "authorization",
+        "cookie",
+        "private_key",
+        "access-token",
+        "refresh-token",
+        "id-token",
+        "api-key",
+        "private-key",
+    ];
+    let after_key = KEYS.iter().find_map(|key| {
+        if !text.get(..key.len())?.eq_ignore_ascii_case(key) {
+            return None;
+        }
+        let tail = text[key.len()..]
+            .trim_start_matches(['"', '\''])
+            .trim_start();
+        if tail.starts_with("://") {
+            return None;
+        }
+        tail.strip_prefix(['=', ':']).map(str::trim_start)
+    });
+    let value = after_key.unwrap_or(text);
+    for scheme in ["bearer ", "basic "] {
+        if value
+            .get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+        {
+            return Some(text.len() - value[scheme.len()..].trim_start().len());
+        }
+    }
+    after_key.map(|value| text.len() - value.len())
 }
 
-fn is_value_boundary(ch: char) -> bool {
-    ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | ')' | ']' | '}')
+fn secret_value_len(value: &str) -> usize {
+    if !value.starts_with(['"', '\'', '[']) {
+        return value
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | ')' | ']' | '}'))
+            .unwrap_or(value.len());
+    }
+    let mut quote = None;
+    let mut depth = 0;
+    let mut bytes = value.bytes().enumerate();
+    while let Some((index, byte)) = bytes.next() {
+        match byte {
+            b'\\' => {
+                bytes.next();
+            }
+            _ if quote == Some(byte) => quote = None,
+            _ if quote.is_some() => continue,
+            b'\'' | b'"' => quote = Some(byte),
+            b'[' => depth += 1,
+            b']' => depth -= 1,
+            _ => continue,
+        }
+        if quote.is_none() && depth == 0 {
+            return index + 1;
+        }
+    }
+    value.len()
 }
 
 fn redact_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
-    let bytes = text.as_bytes();
-    while cursor < bytes.len() {
+    while cursor < text.len() {
         let rest = &text[cursor..];
-        let lower_prefix_6 = rest.get(..6).map(str::to_ascii_lowercase);
-        let lower_prefix_7 = rest.get(..7).map(str::to_ascii_lowercase);
-        let prev_is_word = cursor > 0
-            && text[..cursor]
-                .chars()
-                .next_back()
-                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
-        if !prev_is_word && matches!(lower_prefix_7.as_deref(), Some("bearer ")) {
-            out.push_str(&rest[..7]);
-            let after = &rest[7..];
-            let trimmed_ws = after.len() - after.trim_start().len();
-            out.push_str(&after[..trimmed_ws]);
-            let value = &after[trimmed_ws..];
-            let end = value.find(is_value_boundary).unwrap_or(value.len());
-            if end > 0 {
+        let prev_is_word = text[..cursor]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+        if !prev_is_word && let Some(start) = secret_value_start(rest) {
+            out.push_str(&rest[..start]);
+            let len = secret_value_len(&rest[start..]);
+            if len > 0 {
                 out.push_str("[REDACTED]");
             }
-            cursor += 7 + trimmed_ws + end;
+            cursor += start + len;
             continue;
-        }
-        if !prev_is_word && matches!(lower_prefix_6.as_deref(), Some("basic ")) {
-            out.push_str(&rest[..6]);
-            let after = &rest[6..];
-            let trimmed_ws = after.len() - after.trim_start().len();
-            out.push_str(&after[..trimmed_ws]);
-            let value = &after[trimmed_ws..];
-            let end = value.find(is_value_boundary).unwrap_or(value.len());
-            if end > 0 {
-                out.push_str("[REDACTED]");
-            }
-            cursor += 6 + trimmed_ws + end;
-            continue;
-        }
-        if !prev_is_word {
-            let key_len = rest
-                .bytes()
-                .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                .count();
-            if key_len > 0 && is_secret_key(&rest[..key_len]) {
-                let after_key = &rest[key_len..];
-                let has_sep = after_key.starts_with('=')
-                    || (after_key.starts_with(':') && !after_key.starts_with("://"));
-                if has_sep {
-                    let sep_len = 1;
-                    out.push_str(&rest[..key_len + sep_len]);
-                    let after_sep = &after_key[sep_len..];
-                    let ws_len = after_sep.len() - after_sep.trim_start().len();
-                    out.push_str(&after_sep[..ws_len]);
-                    let value = &after_sep[ws_len..];
-                    let scheme_len = value
-                        .get(..7)
-                        .filter(|prefix| prefix.eq_ignore_ascii_case("bearer "))
-                        .map(|_| 7)
-                        .or_else(|| {
-                            value
-                                .get(..6)
-                                .filter(|prefix| prefix.eq_ignore_ascii_case("basic "))
-                                .map(|_| 6)
-                        })
-                        .unwrap_or(0);
-                    let extra_ws = if scheme_len > 0 {
-                        out.push_str(&value[..scheme_len]);
-                        let after_scheme = &value[scheme_len..];
-                        let ws = after_scheme.len() - after_scheme.trim_start().len();
-                        out.push_str(&after_scheme[..ws]);
-                        ws
-                    } else {
-                        0
-                    };
-                    let secret_part = &value[scheme_len + extra_ws..];
-                    let end = if let Some(quoted) = secret_part.strip_prefix('"') {
-                        quoted
-                            .find('"')
-                            .map(|idx| idx + 2)
-                            .unwrap_or(secret_part.len())
-                    } else {
-                        secret_part
-                            .find(is_value_boundary)
-                            .unwrap_or(secret_part.len())
-                    };
-                    if end > 0 {
-                        out.push_str("[REDACTED]");
-                    }
-                    cursor += key_len + sep_len + ws_len + scheme_len + extra_ws + end;
-                    continue;
-                }
-            }
         }
         let ch = rest.chars().next().unwrap_or(' ');
         out.push(ch);
@@ -436,7 +474,7 @@ fn redact_tokens(text: &str) -> String {
 
 fn sanitize_stderr_line(raw: &str, truncated: bool) -> String {
     let cleaned = strip_control_and_ansi(raw);
-    let redacted = redact_tokens(&redact_url_userinfo(&cleaned));
+    let redacted = redact_tokens(&redact_url_userinfo(&cleaned, truncated));
     let trimmed = redacted.trim();
     if truncated {
         if trimmed.is_empty() {
@@ -447,29 +485,6 @@ fn sanitize_stderr_line(raw: &str, truncated: bool) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-fn log_stderr(name: String) -> Stdio {
-    Stdio::Pipe(Arc::new(move || {
-        let (reader, writer) = std::io::pipe()?;
-        let label = name.clone();
-        std::thread::Builder::new()
-            .name(format!("{label} stderr"))
-            .spawn(move || {
-                let mut reader = std::io::BufReader::new(reader);
-                let mut line = Vec::new();
-                while let Ok(Some(truncated)) =
-                    read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
-                {
-                    let text = String::from_utf8_lossy(&line);
-                    let sanitized = sanitize_stderr_line(&text, truncated);
-                    if !sanitized.is_empty() {
-                        tracing::debug!(runtime = %label, "{sanitized}");
-                    }
-                }
-            })?;
-        Ok(writer.into())
-    }))
 }
 
 struct GoBinaryRuntime {
@@ -484,10 +499,7 @@ impl GoBinaryRuntime {
     fn new(name: &str, launcher: Launcher, anchor: &Path) -> Self {
         let processes = Processes::default();
         let states = RuntimeStates::new(name, anchor).processes(processes.clone());
-        let launcher = launcher
-            .stdin(Stdio::Null)
-            .stdout(Stdio::Null)
-            .stderr(log_stderr(name.to_owned()));
+        let launcher = launcher.stdin(Stdio::Null).stdout(Stdio::Null);
         Self {
             row: name.to_owned(),
             launcher,
@@ -626,6 +638,175 @@ impl DynPlugin for GoBinaryRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_diagnostics_hide_credentials_split_at_the_line_limit() {
+        for (secret, tail, redacted) in [
+            (
+                "https://user:private",
+                "@host.test/path",
+                "https://[REDACTED]",
+            ),
+            ("token='private value", "'", "token=[REDACTED]"),
+            (r#"token="private value"#, "\"", "token=[REDACTED]"),
+            (
+                "Authorization:[Bearer private",
+                "]",
+                "Authorization:[REDACTED]",
+            ),
+        ] {
+            let prefix = ".".repeat(MAX_STDERR_LINE_BYTES - 1 - secret.len());
+            let input = format!("{prefix} {secret}{tail}\nhost-b refused\n");
+            let mut reader = input.as_bytes();
+            let mut line = Vec::new();
+            for expected in [
+                format!("{prefix} {redacted} ...[truncated]"),
+                "host-b refused".to_owned(),
+            ] {
+                let truncated = read_bounded_line(&mut reader, &mut line, MAX_STDERR_LINE_BYTES)
+                    .unwrap()
+                    .unwrap();
+                assert!(line.len() <= MAX_STDERR_LINE_BYTES);
+                let log = sanitize_stderr_line(std::str::from_utf8(&line).unwrap(), truncated);
+                assert_eq!(log, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn plugin_diagnostics_keep_context_around_credentials() {
+        for raw in ["token://host", "token=, host-b refused"] {
+            assert_eq!(sanitize_stderr_line(raw, false), raw);
+        }
+        for (raw, expected) in [
+            ("X-API-Key='sample TEST_QUOTED'", "X-API-Key=[REDACTED]"),
+            ("{'x-api-key': 'TEST_HEADER'}", "{'x-api-key': [REDACTED]}"),
+            (
+                r#"{"api-key":"sample\"TEST_ESCAPED"}"#,
+                r#"{"api-key":[REDACTED]}"#,
+            ),
+            (r"token='sample\' TEST_SINGLE'", "token=[REDACTED]"),
+            (r#"Bearer "sample TEST_BEARER""#, "Bearer [REDACTED]"),
+            ("Basic 'sample TEST_BASIC'", "Basic [REDACTED]"),
+            (
+                "map[Authorization:[Bearer TEST_AUTH] X-Api-Key:[TEST_KEY]]",
+                "map[Authorization:[REDACTED] X-Api-Key:[REDACTED]]",
+            ),
+            (
+                "map[Authorization:[Basic TEST_BASIC]]",
+                "map[Authorization:[REDACTED]]",
+            ),
+            (r#"token=["a]b", "TEST_LIST"]"#, "token=[REDACTED]"),
+        ] {
+            assert_eq!(
+                sanitize_stderr_line(&format!("{raw} host-b refused"), false),
+                format!("{expected} host-b refused"),
+            );
+        }
+    }
+
+    fn capture_plugin_logs(run: impl FnOnce()) -> String {
+        struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let logs = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || Capture(sink.clone()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, run);
+        String::from_utf8(logs.lock().unwrap().clone()).unwrap()
+    }
+
+    #[test]
+    fn plugin_stderr_warns_per_process_and_sanitized_line_only_for_endpoints() {
+        let logs = capture_plugin_logs(|| {
+            let start = Instant::now();
+            let mut offsets = [0, 1, 2, 3, 29_999, 29_999, 30_000].into_iter();
+            let attempts = b"host-a refused token=first\nhost-a refused token=second\n\
+                host-a timeout\nhost-b refused\nhost-a refused token=third\n\
+                host-c refused\nhost-a refused token=fourth\n";
+            PluginStderr::Endpoint.forward("link", &attempts[..], || {
+                start + Duration::from_millis(offsets.next().unwrap())
+            });
+            let repeated = b"host-a refused token=first\n";
+            PluginStderr::Endpoint.forward("link", &repeated[..], || start);
+            PluginStderr::DebugOnly.forward("server", &repeated[..], || start);
+        });
+        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(logs.matches("DEBUG").count(), 9, "{logs}");
+        assert_eq!(logs.matches("token=[REDACTED]").count(), 9, "{logs}");
+        assert_eq!(warnings.len(), 6, "{logs}");
+        assert!(warnings[0].contains("host-a refused"), "{logs}");
+        assert!(warnings[1].contains("host-a timeout"), "{logs}");
+        assert!(warnings[2].contains("host-b refused"), "{logs}");
+        assert!(warnings[3].contains("host-c refused"), "{logs}");
+        assert!(
+            warnings[4..]
+                .iter()
+                .all(|line| line.contains("host-a refused"))
+        );
+        assert!(warnings.iter().all(|line| !line.contains("server")));
+    }
+
+    #[test]
+    fn plugin_stderr_evicts_only_the_oldest_warning_when_full() {
+        use std::fmt::Write;
+
+        let mut burst = String::new();
+        for i in 0..64 {
+            writeln!(burst, "row-{i} ready").unwrap();
+        }
+        burst.push_str(
+            "row-0 ready\nhost-b refused\nrow-1 ready\nrow-0 ready\n\
+             row-0 ready\nrow-1 ready\nhost-b refused\n",
+        );
+        let logs = capture_plugin_logs(|| {
+            let now = Instant::now();
+            PluginStderr::Endpoint.forward("link", burst.as_bytes(), || now);
+        });
+        let warnings: Vec<_> = logs.lines().filter(|line| line.contains("WARN")).collect();
+        assert_eq!(logs.matches("DEBUG").count(), 71);
+        assert_eq!(warnings.len(), 67);
+        assert!(warnings[64].contains("host-b refused"));
+        assert!(warnings[65].contains("row-0 ready"));
+        assert!(warnings[66].contains("row-1 ready"));
+    }
+
+    #[test]
+    fn plugin_diagnostics_redact_hyphenated_credentials() {
+        for key in [
+            "api-key",
+            "X-API-Key",
+            "access-token",
+            "refresh-token",
+            "id-token",
+            "private-key",
+        ] {
+            for prefix in [
+                format!("{key}="),
+                format!("{key}: "),
+                format!("\"{key}\": "),
+            ] {
+                let raw = format!("{prefix}\"test value\" next");
+                assert_eq!(
+                    sanitize_stderr_line(&raw, false),
+                    format!("{prefix}[REDACTED] next")
+                );
+            }
+        }
+    }
 
     #[test]
     fn sanitize_stderr_strips_ansi_and_redacts_secrets() {
