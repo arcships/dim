@@ -37,6 +37,7 @@ type mobileBusiness struct {
 	mobileRead       bool
 	modelQuery       bool
 	controls         []string
+	readOnly         bool
 	input            *mobileInputStore
 	attachments      *mobileAttachmentStore
 	fileImport       mobileFileImport
@@ -179,7 +180,7 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 			reply.Result, err = b.historySync(read, request.Params)
 		}
 	case "session.send_input", "session.send_status":
-		if b.input == nil {
+		if b.input == nil || b.readOnly && request.Method == "session.send_input" {
 			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
 		} else if request.Method == "session.send_input" {
 			reply.Result, err = b.sendInput(read, request.Params)

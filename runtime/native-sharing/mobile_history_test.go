@@ -43,7 +43,7 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 				result = fmt.Sprintf(`{"sessions":[{"sessionId":%q,"cwd":%q,"title":"Example","createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, params.SessionIDs[0], workspace)
 			case "session.attach":
 				var params v4MobileAttach
-				if err := json.Unmarshal(request.Params, &params); err != nil || !params.Mobile || params.Cwd != workspace {
+				if err := json.Unmarshal(request.Params, &params); err != nil || !params.Portable || params.Cwd != workspace {
 					t.Errorf("invalid attach: %s", request.Params)
 					return
 				}
@@ -53,12 +53,12 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 					result = `{"sessionId":"another-session"}`
 				} else {
 					replayApprovals = params.SessionID == "a"
-					result = fmt.Sprintf(`{"sessionId":%q,"cwd":%q,"defaultBranch":{"branchId":"selected","sequence":20},"mobileApprovalReplay":%t}`, params.SessionID, workspace, replayApprovals)
+					result = fmt.Sprintf(`{"sessionId":%q,"cwd":%q,"defaultBranch":{"branchId":"selected","sequence":20},"approvalReplay":%t}`, params.SessionID, workspace, replayApprovals)
 				}
-			case "session.history.mobile":
+			case "session.history.display":
 				historyCalls++
 				var params v4MobileHistoryParams
-				if err := json.Unmarshal(request.Params, &params); err != nil || params.BranchID != "selected" {
+				if err := json.Unmarshal(request.Params, &params); err != nil || params.PortableBytes != mobileReplyBytes || params.BranchID != "selected" {
 					t.Errorf("history lost its selected branch: %s", request.Params)
 					return
 				}
@@ -69,20 +69,20 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 					}
 					frames <- mobileBackendMessage{Method: "approval.cancelled", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","requestId":"same"}`)}
 					// 22 is already in the initial history, 23 must follow the reply.
-					frames <- mobileBackendMessage{Method: "session.mobile.event", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","event":{"id":"text-2","sequence":22,"createAt":1720000000000,"kind":"text","delta":"world","requestId":"new"}}`)}
-					frames <- mobileBackendMessage{Method: "session.mobile.event", Params: json.RawMessage(`{"sessionId":"a","branchId":"sibling","event":{"id":"sibling","sequence":90,"createAt":1720000000000,"kind":"text","delta":"private sibling","requestId":"new"}}`)}
-					frames <- mobileBackendMessage{Method: "session.mobile.event", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","event":{"id":"text-3","sequence":23,"createAt":1720000000001,"kind":"text","delta":"!","requestId":"new"}}`)}
-					result = `{"items":[{"id":"new-user","sequence":19,"createAt":1720000000000,"kind":"user","text":["new question"]},{"id":"new-turn","sequence":20,"createAt":1720000000000,"kind":"turn_start","turnId":"new-turn"},{"id":"text-1","sequence":21,"createAt":1720000000000,"kind":"text","requestId":"new","delta":"hello "},{"id":"text-2","sequence":22,"createAt":1720000000000,"kind":"text","requestId":"new","delta":"world"}],"through":22,"nextAfter":22,"nextBefore":19,"done":false,"historySource":"live_owner","execution":"running"}`
+					frames <- mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","event":{"id":"text-2","sequence":22,"createAt":1720000000000,"kind":"text","delta":"world","requestId":"new"}}`)}
+					frames <- mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(`{"sessionId":"a","branchId":"sibling","event":{"id":"sibling","sequence":90,"createAt":1720000000000,"kind":"text","delta":"private sibling","requestId":"new"}}`)}
+					frames <- mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","event":{"id":"text-3","sequence":23,"createAt":1720000000001,"kind":"text","delta":"!","requestId":"new"}}`)}
+					result = `{"items":[{"id":"new-user","sequence":19,"createAt":1720000000000,"kind":"user","content":[{"type":"text","text":"new question"}]},{"id":"new-turn","sequence":20,"createAt":1720000000000,"kind":"turn_start","turnId":"new-turn"},{"id":"text-1","sequence":21,"createAt":1720000000000,"kind":"text","requestId":"new","delta":"hello "},{"id":"text-2","sequence":22,"createAt":1720000000000,"kind":"text","requestId":"new","delta":"world"}],"through":22,"nextAfter":22,"nextBefore":19,"done":false,"historySource":"live_owner","execution":"running"}`
 				case 2:
 					if params.Before == nil || *params.Before != 19 || params.Through == nil || *params.Through != 22 {
 						t.Errorf("history continuation changed H or its exclusive cursor: %s", request.Params)
 					}
-					result = `{"items":[{"id":"old-user","sequence":10,"createAt":1720000000000,"kind":"user","text":["old question"]},{"id":"old-turn","sequence":11,"createAt":1720000000000,"kind":"turn_start","turnId":"old-turn"},{"id":"old-text","sequence":12,"createAt":1720000000000,"kind":"text","requestId":"old","delta":"old answer"}],"through":22,"nextAfter":22,"nextBefore":10,"done":true,"historySource":"live_owner"}`
+					result = `{"items":[{"id":"old-user","sequence":10,"createAt":1720000000000,"kind":"user","content":[{"type":"text","text":"old question"},{"type":"image"},{"type":"attachment","name":"notes.md"}]},{"id":"old-turn","sequence":11,"createAt":1720000000000,"kind":"turn_start","turnId":"old-turn"},{"id":"old-text","sequence":12,"createAt":1720000000000,"kind":"text","requestId":"old","delta":"old answer"}],"through":22,"nextAfter":22,"nextBefore":10,"done":true,"historySource":"live_owner"}`
 				case 3:
 					if params.SessionID != "b" || params.Through != nil {
 						t.Errorf("a second session reused old history: %s", request.Params)
 					}
-					frames <- mobileBackendMessage{Method: "session.mobile.event", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","event":{"id":"stale","sequence":24,"createAt":1720000000001,"kind":"text","delta":"stale","requestId":"new"}}`)}
+					frames <- mobileBackendMessage{Method: "session.transcript.event", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","event":{"id":"stale","sequence":24,"createAt":1720000000001,"kind":"text","delta":"stale","requestId":"new"}}`)}
 					result = `{"items":[],"through":20,"nextAfter":20,"done":true,"historySource":"live_owner","execution":"idle"}`
 				default:
 					t.Errorf("unexpected history backend call: %s", request.Params)
@@ -106,9 +106,9 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 			if replayApprovals {
 				for _, frame := range []mobileBackendMessage{
 					{Method: "approval.request", Params: json.RawMessage(`{"sessionId":"a","branchId":"selected","requestId":"same","call":{"name":"first","input":{}}}`)},
-					{Method: "session.mobile.approvals_ready", Params: json.RawMessage(`{"sessionId":"unrelated"}`)},
+					{Method: "session.approval.replay_complete", Params: json.RawMessage(`{"sessionId":"unrelated"}`)},
 					{Method: "approval.request", Params: json.RawMessage(`{"sessionId":"a","branchId":"child","requestId":"same","call":{"name":"second","input":{}}}`)},
-					{Method: "session.mobile.approvals_ready", Params: json.RawMessage(`{"sessionId":"a"}`)},
+					{Method: "session.approval.replay_complete", Params: json.RawMessage(`{"sessionId":"a"}`)},
 				} {
 					select {
 					case frames <- frame:
@@ -132,7 +132,7 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 	}
 	var notices []mobileNotification
 	send := func(notice mobileNotification) error { notices = append(notices, notice); return nil }
-	if err := business.flushNotices(send); err != nil || len(notices) != 2 ||
+	if err := business.flushNotices(t.Context(), send); err != nil || len(notices) != 2 ||
 		notices[0].Method != "event/permission:requested" || notices[1].Method != "event/text:delta" {
 		t.Fatalf("attachment replayed a settled approval, omitted a pending approval, or reordered history: %+v, %v", notices, err)
 	}
@@ -149,7 +149,9 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 	older := request("session.messages.load_older", fmt.Sprintf(`{"sessionId":"a","beforeMessageId":%q,"limit":8}`, window.BeforeMessageID))
 	olderResult, ok := older.Result.(mobileLoadReply)
 	if !ok || older.Error != nil || olderResult.HasMore || len(olderResult.Messages) != 3 ||
-		*olderResult.Messages[0].Parts[0].Text != "old question" || *olderResult.Messages[2].Parts[0].Text != "new question" {
+		len(olderResult.Messages[0].Parts) != 3 || *olderResult.Messages[0].Parts[0].Text != "old question" ||
+		*olderResult.Messages[0].Parts[1].Text != "[Image attachment]" || *olderResult.Messages[0].Parts[2].Text != "[Attachment: notes.md]" ||
+		*olderResult.Messages[2].Parts[0].Text != "new question" {
 		t.Fatalf("incomplete or incorrectly ordered older page: %#v", older)
 	}
 	second := request("session.load", `{"sessionId":"b"}`)
@@ -157,15 +159,15 @@ func TestMobileConversationHistoryAndSubscription(t *testing.T) {
 	if err != nil || second.Error != nil || (!strings.Contains(string(wire), `"messages":[]`) || !strings.Contains(string(wire), `"executionStatus":"idle"`)) || strings.Contains(string(wire), workspace) {
 		t.Fatalf("invalid empty history: %s, %v", wire, err)
 	}
-	if err := business.flushNotices(send); err != nil || len(notices) != 2 {
+	if err := business.flushNotices(t.Context(), send); err != nil || len(notices) != 2 {
 		t.Fatalf("old subscription survived newer load: %+v, %v", notices, err)
 	}
 	known := request("session.load", `{"sessionId":"rejected"}`)
-	if known.Error == nil || strings.Contains(known.Error.Message, "PRIVATE") || business.active.SessionID != "b" || business.flushNotices(send) != nil {
+	if known.Error == nil || strings.Contains(known.Error.Message, "PRIVATE") || business.active.SessionID != "b" || business.flushNotices(t.Context(), send) != nil {
 		t.Fatalf("an explicit owner rejection disrupted the active subscription or leaked owner data: %+v", known)
 	}
 	unknown := request("session.load", `{"sessionId":"unknown-attach"}`)
-	if unknown.Error == nil || business.flushNotices(send) == nil {
+	if unknown.Error == nil || business.flushNotices(t.Context(), send) == nil {
 		t.Fatalf("an unconfirmed attach left the old subscription usable: %+v", unknown)
 	}
 }
@@ -174,7 +176,7 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 	target := v4MobileTarget{SessionID: "session", BranchID: "branch"}
 	created := uint64(1720000000000)
 	raw := func(what string) json.RawMessage { return json.RawMessage(what) }
-	call := v4MobileCall{ID: "call", Name: "fixture", Input: raw(`{"query":"test"}`)}
+	call := v4MobileCall{ID: "call", Name: "read", Input: raw(`{"path":"notes.md"}`)}
 	textResult := v4MobileToolResult{CallID: "call", Content: raw(`"1\tdim2446-fixture-tool-output"`), Structured: raw(`{"kind":"text","size":28}`)}
 	facts := []v4MobileFact{
 		{ID: "turn", Sequence: 1, Created: &created, Kind: "turn_start", TurnID: "turn"},
@@ -184,8 +186,16 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 		{ID: "completion", Sequence: 5, Created: &created, Kind: "tool_completed", RequestID: "request", CallEventID: "dispatch", ToolResult: &textResult},
 		{ID: "batch", Sequence: 6, Created: &created, Kind: "tool_results", RequestID: "request", CallEventID: "dispatch", Results: []v4MobileToolResult{textResult}},
 	}
+	wire, err := json.Marshal(facts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts = nil
+	if err := json.Unmarshal(wire, &facts); err != nil {
+		t.Fatal(err)
+	}
 	rows, err := mobileHistoryRows(target, facts)
-	if err != nil || len(rows) != 2 || rows[0].Role != "assistant" || len(rows[0].Parts) != 1 || rows[0].Parts[0].Name != "fixture" || rows[1].Role != "tool_result" {
+	if err != nil || len(rows) != 2 || rows[0].Role != "assistant" || len(rows[0].Parts) != 1 || rows[0].Parts[0].Name != "read" || string(rows[0].Parts[0].Input) != `{"path":"notes.md"}` || rows[1].Role != "tool_result" {
 		t.Fatalf("tool history is incomplete or contains duplicate calls: %+v, %v", rows, err)
 	}
 	toolID := rows[0].Parts[0].CallID
@@ -203,12 +213,47 @@ func TestMobileConversationToolsKeepTheSameCallAcrossHistoryAndLive(t *testing.T
 		business.notices = append(business.notices, v4MobileNotice{v4MobileTarget: target, Fact: fact})
 	}
 	var notices []mobileNotification
-	if err := business.flushNotices(func(n mobileNotification) error { notices = append(notices, n); return nil }); err != nil || len(notices) != 2 ||
+	if err := business.flushNotices(t.Context(), func(n mobileNotification) error { notices = append(notices, n); return nil }); err != nil || len(notices) != 2 ||
 		notices[0].Method != "event/tool:started" || notices[1].Method != "event/tool:completed" {
 		t.Fatalf("wrong real start/terminal handoff: %+v, %v", notices, err)
 	}
-	if start, end := notices[0].Params.(mobileToolNotice), notices[1].Params.(mobileToolNotice); start.CallID != toolID || end.CallID != toolID || start.Input != `{"query":"test"}` || end.Result != "1	dim2446-fixture-tool-output" {
+	if start, end := notices[0].Params.(mobileToolNotice), notices[1].Params.(mobileToolNotice); start.CallID != toolID || end.CallID != toolID || start.Input != `{"path":"notes.md"}` || end.Result != "1	dim2446-fixture-tool-output" {
 		t.Fatalf("live tool identity or payload differs from history: %+v, %+v", start, end)
+	}
+	for _, tc := range []struct {
+		name, metadata, want string
+	}{
+		{"exec", `{"exitCode":0}`, "Exit code: 0"},
+		{"exec", `{"exitCode":1}`, "Exit code: 1"},
+		{"edit", `{"path":"notes.md","diff":"-old\n+new"}`, "-old\n+new"},
+		{"read", `{"kind":"text","size":28}`, "Additional tool output is available on the host."},
+	} {
+		var settled v4MobileFact
+		wire := fmt.Sprintf(`{"id":"other","sequence":7,"createAt":1720000000001,"kind":"tool_results","requestId":"request","callEventId":"dispatch","results":[{"callId":"call","content":null,"structuredContent":%s}]}`, tc.metadata)
+		if err := json.Unmarshal([]byte(wire), &settled); err != nil {
+			t.Fatal(err)
+		}
+		projected, err := mobileHistoryRows(target, []v4MobileFact{settled})
+		want, _ := json.Marshal(tc.want)
+		if err != nil || len(projected) != 1 || string(projected[0].Parts[0].Content) != string(want) || string(projected[0].Parts[0].Structured) != tc.metadata {
+			t.Fatalf("incorrect history for %s: %+v, %v", tc.name, projected, err)
+		}
+		active := mobileSubscription{v4MobileTarget: target}
+		dispatch := facts[2]
+		dispatch.Calls = []v4MobileCall{{ID: "call", Name: tc.name, Input: raw("{}")}}
+		if err := active.toolFacts(dispatch, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := active.toolFacts(facts[3], nil); err != nil {
+			t.Fatal(err)
+		}
+		var completed []mobileToolNotice
+		if err := active.toolFacts(settled, func(n mobileNotification) error {
+			completed = append(completed, n.Params.(mobileToolNotice))
+			return nil
+		}); err != nil || len(completed) != 1 || completed[0].Result != tc.want {
+			t.Fatalf("incorrect live result for %s: %+v, %v", tc.name, completed, err)
+		}
 	}
 	if rows, err := mobileHistoryRows(target, append(facts, v4MobileFact{Kind: "incomplete"})); err == nil || rows != nil {
 		t.Fatalf("an unrepresentable native result yielded a successful partial page: %+v, %v", rows, err)

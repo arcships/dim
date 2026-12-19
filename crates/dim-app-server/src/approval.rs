@@ -77,3 +77,9 @@ pub(crate) async fn pending(
     }
     pending
 }
+
+pub(crate) fn portable_summary(request: &mut ApprovalRequestData) {
+    request.call.input =
+        crate::transcript::operation_summary(&request.call.name, &request.call.input);
+    request.reason.clear();
+}

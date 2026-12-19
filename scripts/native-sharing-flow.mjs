@@ -1432,7 +1432,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
     const readyBy = Date.now() + 15_000;
     while (!client && Date.now() < readyBy && child.exitCode === null && child.signalCode === null) {
       try {
-        client = await rpc(appSocket);
+        client = await rpc(appSocket, ['session.submit.authorization.binding', 'session.submit.authorization', 'session.attach.approvalReplay']);
       } catch {
         await delay(30);
       }
@@ -1445,6 +1445,8 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   }
   const initialApp = await startAppServer();
   let native = initialApp.client;
+  assert.ok(native.hello.features.includes('session.submit.authorization.binding'));
+  assert.equal(native.hello.features.includes('session.model.update.expectedModel'), product);
 
   if (product) {
     const providerId = '018ec73f-0000-7000-8000-000000000201';
@@ -1476,10 +1478,12 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   }), { mode: 0o600 });
 
   let writesAllowed = true;
+  let executionChecks = 0;
+  let delayEligibility = false;
   const storePolicy = {
     owner: 'fixture-owner',
     providerId: 'dimcode-api-oauth',
-    clientPolicy: { name: 'ios_store_v1', issuer: 'https://account.example.test', subject: 'fixture' },
+    clientPolicy: { name: 'ios_store_v1', issuer: 'https://account.example.test', subject: 'account' },
     allowedModels: ['fixture-model'],
   };
   async function plugin() {
@@ -1503,9 +1507,15 @@ async function exerciseStandaloneMobilePlugin(t, product) {
         if (frame.type === 'check') {
           const store = frame.request.admissionId === 'store-admission';
           const allowed = (store || frame.request.admissionId === 'test-admission') &&
-            (!frame.request.write || !store && writesAllowed);
-          const result = allowed ? { eligibility: store ? storePolicy : null } : null;
-          write({ type: 'admitted', id: frame.id, result });
+            (!frame.request.write || writesAllowed);
+          if (store && frame.request.write) executionChecks++;
+          const identity = frame.request.write ? storePolicy : { ...storePolicy, allowedModels: [] };
+          const result = allowed ? { eligibility: store ? identity : null } : null;
+          if (frame.request.write && delayEligibility) {
+            setTimeout(() => write({ type: 'admitted', id: frame.id, result }), 1500);
+          } else {
+            write({ type: 'admitted', id: frame.id, result });
+          }
           continue;
         }
         const request = pending.get(frame.id);
@@ -1536,7 +1546,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   }
 
   const admission = {
-    admissionId: 'test-admission', accountId: 'account', computerId: 'computer',
+    admissionId: 'test-admission', source: 'ordinary', accountId: 'account', computerId: 'computer',
     deviceId: 'device', grantId: 'grant', generation: 'one', input: true,
     controls: ['input_resume_v1', 'attachment_slot_resume_v1', 'worktree_group_read_v1', 'catalog_merge_v1', 'approval_withdraw_v1', 'history_resume_v1', 'question_replay_v1', 'session_fork_v1', 'session_fork_anchor_v1', 'permission_preset_read_v1'],
   };
@@ -1566,7 +1576,7 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   assert.equal(firstLink.ping.capabilities.includes('worktree_group_read_v1'),
     ['worktree.list', 'session.catalog.workspaces'].every(feature => native.hello.features.includes(feature)));
   assert.equal(firstLink.ping.capabilities.includes('approval_withdraw_v1'),
-    native.hello.features.includes('session.attach.mobile.approvals'));
+    native.hello.features.includes('session.attach.approvalReplay'));
   assert.ok(firstLink.ping.capabilities.includes('history_resume_v1'));
   assert.ok(firstLink.ping.capabilities.includes('question_replay_v1'));
   assert.ok(firstLink.ping.capabilities.includes('session_fork_v1'));
@@ -1611,7 +1621,8 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   const copy = await reply(first, firstLink.connectionId,
     await receive(first, firstLink.connectionId, 'session.fork', { sessionId }));
   assert.ok(copy.session.id && copy.session.id !== sessionId);
-  const copiedHistory = await native.call('session.history.mobile', {
+  const copiedHistory = await native.call('session.history.display', {
+    portableBytes: 512 * 1024,
     sessionId: copy.session.id, branchId: actualBranch,
   });
   assert.ifError(copiedHistory.error);
@@ -1835,8 +1846,17 @@ async function exerciseStandaloneMobilePlugin(t, product) {
   assert.deepEqual(rejectedCheckpoint, { kind: 'reset', reason: 'checkpoint_invalid' });
   await second.call('close', { connectionId: replacement.connectionId });
 
-  const storeAdmission = { ...admission, admissionId: 'store-admission', input: false };
-  if (native.hello.features.includes('provider.models.query')) {
+  writesAllowed = true;
+  const storeAdmission = { ...admission, admissionId: 'store-admission', source: 'restricted', input: false };
+  for (const mismatch of [
+    { ...admission, source: undefined },
+    { ...admission, source: 'restricted' },
+    { ...storeAdmission, source: 'ordinary' },
+  ]) {
+    await assert.rejects(second.call('open', mismatch), /Rutis open failed/);
+  }
+  {
+    const beforeRead = executionChecks;
     const store = await second.call('open', storeAdmission);
     assert.ok(!store.ping.capabilities.includes('input_accepted_v1'));
     assert.ok(!store.ping.capabilities.includes('attachment_slot_resume_v1'));
@@ -1856,17 +1876,79 @@ async function exerciseStandaloneMobilePlugin(t, product) {
       break;
     }
     await second.call('close', { connectionId: store.connectionId });
+    assert.equal(executionChecks, beforeRead);
+
+    delayEligibility = true;
+    const delayed = await second.call('open', { ...storeAdmission, input: true });
+    delayEligibility = false;
+    assert.ok(!delayed.ping.capabilities.includes('input_accepted_v1'));
+    await delay(1550);
+    const afterTimeout = await reply(second, delayed.connectionId,
+      await receive(second, delayed.connectionId, 'session.load', { sessionId }));
+    assert.ok(afterTimeout.messages.some(row => row.role === 'user'));
+    await second.call('close', { connectionId: delayed.connectionId });
+
+    writesAllowed = false;
+    const expired = await second.call('open', { ...storeAdmission, input: true });
+    for (const capability of ['input_accepted_v1', 'attachment_slot_resume_v1', 'approval_withdraw_v1']) {
+      assert.ok(!expired.ping.capabilities.includes(capability), capability);
+    }
+    const beforeHistory = executionChecks;
+    const history = await reply(second, expired.connectionId,
+      await receive(second, expired.connectionId, 'session.load', { sessionId }));
+    assert.ok(history.messages.some(row => row.role === 'user'));
+    const foreignReceipt = await reply(second, expired.connectionId,
+      await receive(second, expired.connectionId, 'session.send_status', { clientMessageId: intent.clientMessageId }));
+    assert.equal(foreignReceipt.state, 'unknown');
+    assert.equal(executionChecks, beforeHistory);
+    await second.call('close', { connectionId: expired.connectionId });
+
+    writesAllowed = true;
     const storeWithInput = await second.call('open', { ...storeAdmission, input: true });
-    assert.ok(storeWithInput.ping.capabilities.includes('permission_preset_read_v1'));
+    assert.ok(!native.hello.features.includes('session.submit.authorization'));
+    const { providerId, owner, clientPolicy } = storePolicy;
+    const bound = await rpc(appSocket, ['session.submit.authorization'], { providerId, claims: { owner, clientPolicy } });
+    bound.stream.destroy();
+    const authorized = bound.hello.features.includes('session.submit.authorization');
+    assert.equal(storeWithInput.ping.capabilities.includes('input_accepted_v1'), authorized);
+    assert.equal(storeWithInput.ping.capabilities.includes('attachment_slot_resume_v1'), authorized);
+    assert.equal(storeWithInput.ping.capabilities.includes('permission_preset_read_v1'), authorized);
     await reply(second, storeWithInput.connectionId,
       await receive(second, storeWithInput.connectionId, 'session.load', { sessionId }));
-    const storeSettings = await reply(second, storeWithInput.connectionId,
-      await receive(second, storeWithInput.connectionId, 'model.list', { sessionId }));
-    assert.equal(storeSettings.permissionPreset, permissionPreset);
-    assert.deepEqual(storeSettings.providers, []);
+    if (authorized) {
+      const storeSettings = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'model.list', { sessionId }));
+      assert.equal(storeSettings.permissionPreset, permissionPreset);
+      assert.deepEqual(storeSettings.providers, []);
+      const blocked = { ...intent, clientMessageId: randomUUID(), message: 'must not use the ordinary provider' };
+      writesAllowed = false;
+      const expiredSend = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'session.send_input', blocked));
+      assert.equal(expiredSend.state, 'notWritten');
+      const priorChecks = executionChecks;
+      const retained = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'session.load', { sessionId }));
+      assert.ok(retained.messages.some(row => row.role === 'user'));
+      assert.equal(executionChecks, priorChecks);
+      writesAllowed = true;
+      const decision = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'session.send_input', blocked));
+      assert.ok(['notWritten', 'executionRejected'].includes(decision.state), JSON.stringify(decision));
+      const restrictedHistory = await reply(second, storeWithInput.connectionId,
+        await receive(second, storeWithInput.connectionId, 'session.load', { sessionId }));
+      assert.ok(!restrictedHistory.messages.some(row => row.parts.some(part => part.text === blocked.message)));
+    } else {
+      const denied = await receive(second, storeWithInput.connectionId, 'session.send_input', {
+        ...intent, clientMessageId: randomUUID(),
+      });
+      for (;;) {
+        const message = await second.call('next', { connectionId: storeWithInput.connectionId });
+        if (message.frame.id !== denied) continue;
+        assert.equal(message.frame.error.code, -32601);
+        break;
+      }
+    }
     await second.call('close', { connectionId: storeWithInput.connectionId });
-  } else {
-    await assert.rejects(second.call('open', storeAdmission), /Rutis open failed/);
   }
   await second.call('close', { connectionId: secondLink.connectionId });
   assert.deepEqual(await second.call('next', { connectionId: secondLink.connectionId }), { ended: true });
