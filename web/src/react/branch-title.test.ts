@@ -25,6 +25,9 @@ vi.hoisted(() => {
       value: { escape: (value: string) => value },
     })
   }
+  if (!Range.prototype.getClientRects) Object.assign(Range.prototype, {
+    getClientRects: () => [], getBoundingClientRect: () => new DOMRect(),
+  })
   if (typeof globalThis.ResizeObserver === "undefined") {
     globalThis.ResizeObserver = class ResizeObserver {
       constructor(private readonly callback: ResizeObserverCallback) {}
@@ -59,6 +62,7 @@ import type { LineView } from "../lines"
 import { readHello } from "../rpc/read"
 import { BRANCH_CREATE_TITLE_FEATURE, ROOT_BRANCH_ID, type SessionSummary } from "../rpc/protocol"
 import type { SessionView } from "../stores/chat"
+import { Composer } from "./composer"
 import { readDelegationInventory } from "./delegations"
 import { chat, connection, sessions } from "./stores"
 import { Timeline } from "./timeline"
@@ -175,6 +179,95 @@ describe("workspace UI", () => {
       root.render(node)
     })
   }
+
+  it("reloads Home Skills from the palette or submit button without creating a session", async () => {
+    connection.hello = makeHello(["skills.catalog", "skills.refresh"])
+    window.history.replaceState(null, "", "/chat/new?cwd=/repo")
+    const create = vi.spyOn(sessions, "create")
+    const submit = vi.spyOn(chat, "submit")
+    const initial = deferred()
+    const refreshed: unknown[] = []
+    vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+      if (method === "skills.refresh") {
+        refreshed.push(params.cwd)
+        return read({})
+      }
+      if (method === "skills.catalog") {
+        const name = `review-${refreshed.length}`
+        if (name === "review-0") await initial.promise
+        const skill = { name, description: "Review", enabled: true, id: name, allowedTools: [], filePath: "/repo/SKILL.md" }
+        return read({ version: 1, issues: [], entries: [skill, { ...skill, name: "off", enabled: false },
+          { ...skill, name: "hidden", userInvocable: false }, { ...skill, name: "shadowed", shadowedBy: name }] })
+      }
+      throw new Error(`Unexpected RPC: ${method}`)
+    })
+    await render(createElement(WorkspaceApp))
+    const field = container.querySelector<HTMLTextAreaElement>(".rw-home-composer textarea")!
+    const type = (text: string) => act(async () => { field.focus(); setInputValue(field, text) })
+    const press = (key: string) => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) })
+    const send = () => act(async () => { field.form!.querySelector<HTMLButtonElement>('button[type="submit"]')!.click() })
+    const choices = () => [...container.querySelectorAll(".rw-command-palette code")].map(item => item.textContent)
+    await type("/rel")
+    expect(choices()[0]).toBe("/reload-skills")
+    await act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true })) })
+    expect(refreshed).toEqual([])
+    await press("Tab")
+    expect(field.value).toBe("/reload-skills")
+    await press("Enter")
+    expect(field.value).toBe("")
+    await act(async () => { initial.resolve() })
+    await type("/skill:")
+    expect(choices()).toEqual(["/skill:review-1"])
+    await type("/RELOAD-SKILLS")
+    await send()
+    await type("/skill:")
+    expect(choices()).toEqual(["/skill:review-2"])
+    await act(async () => { connection.hello = makeHello(["skills.catalog"]) })
+    await type("/reload-skills")
+    expect(choices()).toEqual([])
+    await send()
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("This command is unavailable here.")
+    expect(refreshed).toEqual(["/repo", "/repo"])
+    expect(create).not.toHaveBeenCalled()
+    expect(submit).not.toHaveBeenCalled()
+    expect(location.pathname).toBe("/chat/new")
+  })
+
+  it("refreshes the current workspace and offers only invocable Skills on the selected branch", async () => {
+    connection.hello = makeHello(["session.skills", "skills.refresh", "schedule.list"])
+    sessions.byId.set("s-1", { sessionId: "s-1", cwd: "/repo", createdAt: 1, updatedAt: 1, running: false, sequence: 0,
+      title: "Session", titleSource: "manual", titleRevision: 1, model: { providerId: "p", modelId: "m" } })
+    const line = { status: "ready" as const, rows: [], model: undefined, running: false, stopping: false, retry: undefined,
+      queued: [], error: "", lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined }
+    const session: SessionView = { ...line, sessionId: "s-1", defaultBranchId: ROOT_BRANCH_ID, sessionRunning: false,
+      approvals: [], questions: [], methods: [], delegationRevision: 0, permission: undefined, permissionVersion: undefined,
+      toolMode: undefined, environments: undefined, goal: undefined, lines: [], branches: { child: line } }
+    const scheduled = vi.fn()
+    const submit = vi.spyOn(chat, "submit")
+    const calls: unknown[] = []
+    let name = "old"
+    vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+      calls.push([method, params])
+      if (method === "skills.refresh") { name = "new"; return read({}) }
+      if (method === "session.skills") return read({ skills: [{ name, description: "Review" }, { name: "hidden", description: "", userInvocable: false }] })
+      throw new Error(`Unexpected RPC: ${method}`)
+    })
+    await render(createElement(Composer, { session, connected: true, branchId: "child", actions: { newSession: vi.fn(), scheduled, settings: vi.fn() } }))
+    const field = container.querySelector<HTMLElement>('[contenteditable="true"]')!
+    const type = (text: string) => act(async () => { field.focus(); field.querySelector("p")!.textContent = text })
+    const enter = () => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 13, bubbles: true, cancelable: true })) })
+    await type("/rel")
+    expect(container.querySelector(".rw-command-palette code")?.textContent).toBe("/reload-skills")
+    await enter()
+    await type("/skill:")
+    expect([...container.querySelectorAll(".rw-command-palette code")].map(item => item.textContent)).toEqual(["/skill:new"])
+    expect(calls).toContainEqual(["skills.refresh", { cwd: "/repo" }])
+    expect(calls.at(-1)).toEqual(["session.skills", { sessionId: "s-1", branchId: "child" }])
+    await type("/schedule ")
+    await enter()
+    expect(scheduled).toHaveBeenCalledOnce()
+    expect(submit).not.toHaveBeenCalled()
+  })
 
   it("explains a fixed file profile in the new composer and Agent settings only without catalog switching", async () => {
     const daemonProfile = { kind: "configured", modelConfigSha256: "a".repeat(64) }
