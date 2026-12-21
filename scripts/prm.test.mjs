@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {
+  PrmError,
   computePriority,
   detectSiblingOverlaps,
   evaluateTriggers,
   extractAuthorActivity,
+  main,
   renderBrief,
+  resumeRecord,
   validatePublish,
 } from './prm.mjs';
 
@@ -37,12 +43,13 @@ function baseRecord(overrides = {}) {
     lastVerified: { head: HEAD_A, at: '2026-12-20T00:00:00Z', snapshotAt: '2026-12-20T00:00:00Z' },
     observed: { baseRef: 'main', draft: false, myStanding: null },
     rcHeads: [],
+    manualResume: false,
     ciSeen: {},
     ...overrides,
   };
 }
 
-test('peer comments and CI failures do not retrigger review on another author PR', () => {
+test('peer comments, CI failures, and own PRs do not trigger automated review', () => {
   const pr = basePr({
     comments: {
       nodes: [
@@ -50,19 +57,25 @@ test('peer comments and CI failures do not retrigger review on another author PR
       ],
     },
   });
-  const record = baseRecord();
   const authorActs = extractAuthorActivity(pr, 'reviewer-a', '2026-12-20T00:00:00Z');
   const res = evaluateTriggers({
-    record,
+    record: baseRecord(),
     pr,
     actor: 'reviewer-a',
-    nowIso: '2026-12-20T02:00:00Z',
     ci: { commit: HEAD_A, failing: [{ name: 'linux' }], pending: 0 },
     authorActs,
-    otherActs: [{ kind: 'comment', who: 'peer-reviewer', at: '2026-12-20T01:00:00Z', url: 'u1', text: 'confirmed' }],
   });
   assert.deepEqual(res.triggers, []);
   assert.equal(res.needsHumanReason, null);
+
+  const ownRes = evaluateTriggers({
+    record: baseRecord({ author: 'reviewer-a', own: true, lastVerified: null }),
+    pr: basePr({ author: { __typename: 'User', login: 'reviewer-a' } }),
+    actor: 'reviewer-a',
+    ci: { commit: HEAD_A, failing: [{ name: 'linux' }], pending: 0 },
+    authorActs: [],
+  });
+  assert.deepEqual(ownRes.triggers, []);
 });
 
 test('author reply triggers review on existing head', () => {
@@ -78,10 +91,8 @@ test('author reply triggers review on existing head', () => {
     record: baseRecord(),
     pr,
     actor: 'reviewer-a',
-    nowIso: '2026-12-20T02:00:00Z',
     ci: { commit: HEAD_A, failing: [], pending: 0 },
     authorActs,
-    otherActs: authorActs,
   });
   assert.deepEqual(res.triggers, ['author_reply x1']);
   assert.equal(res.needsHumanReason, null);
@@ -97,49 +108,60 @@ test('two-round convergence stop escalates PR to needs_human instead of queuing 
     record,
     pr,
     actor: 'reviewer-a',
-    nowIso: '2026-12-20T02:00:00Z',
     ci: { commit: HEAD_C, failing: [], pending: 0 },
     authorActs: [],
-    otherActs: [],
     maxRcRounds: 2,
   });
   assert.match(res.needsHumanReason || '', /2-round convergence limit/);
 });
 
-test('needs_human decision PR stays paused until a non-author maintainer replies', () => {
+test('needs_human stays paused on arbitrary comments (including maintainer chatter) until explicit resume', () => {
   const record = baseRecord({
     status: 'needs_human',
     decisionPending: true,
     needsHumanReason: 'awaiting API shape decision',
     needsHumanSince: '2026-12-20T01:00:00Z',
+    rcHeads: [HEAD_A, HEAD_B],
   });
-  const paused = evaluateTriggers({
-    record,
-    pr: basePr(),
-    actor: 'reviewer-a',
-    nowIso: '2026-12-20T02:00:00Z',
-    ci: { commit: HEAD_A, failing: [], pending: 0 },
-    authorActs: [{ kind: 'comment', who: 'alice', at: '2026-12-20T01:30:00Z', url: 'u', text: 'bump' }],
-    otherActs: [{ kind: 'comment', who: 'alice', at: '2026-12-20T01:30:00Z', url: 'u', text: 'bump' }],
+  const prWithComments = basePr({
+    headRefOid: HEAD_B,
+    comments: {
+      nodes: [
+        { author: { __typename: 'User', login: 'alice' }, createdAt: '2026-12-20T01:30:00Z', url: 'u1', bodyText: 'bump' },
+        { author: { __typename: 'User', login: 'maintainer' }, createdAt: '2026-12-20T02:00:00Z', url: 'u2', bodyText: 'will look tonight' },
+        { author: { __typename: 'User', login: 'outsider' }, createdAt: '2026-12-20T02:15:00Z', url: 'u3', bodyText: 'looks fine to me' },
+      ],
+    },
   });
-  assert.deepEqual(paused.triggers, []);
-  assert.equal(paused.needsHumanReason, 'awaiting API shape decision');
 
-  const resumed = evaluateTriggers({
+  const stillPaused = evaluateTriggers({
     record,
-    pr: basePr(),
+    pr: prWithComments,
     actor: 'reviewer-a',
-    nowIso: '2026-12-20T03:00:00Z',
+    ci: { commit: HEAD_B, failing: [], pending: 0 },
+    authorActs: extractAuthorActivity(prWithComments, 'reviewer-a', '2026-12-20T00:00:00Z'),
+  });
+  assert.deepEqual(stillPaused.triggers, []);
+  assert.equal(stillPaused.needsHumanReason, 'awaiting API shape decision');
+
+  resumeRecord(record, { note: 'Option A confirmed by maintainer', resumedAt: '2026-12-20T03:00:00Z' });
+  assert.equal(record.status, 'queued');
+  assert.equal(record.manualResume, true);
+  assert.deepEqual(record.rcHeads, []);
+
+  const afterResume = evaluateTriggers({
+    record,
+    pr: basePr({ headRefOid: HEAD_A }),
+    actor: 'reviewer-a',
     ci: { commit: HEAD_A, failing: [], pending: 0 },
     authorActs: [],
-    otherActs: [{ kind: 'comment', who: 'maintainer', at: '2026-12-20T02:30:00Z', url: 'u', text: 'Option A looks good' }],
   });
-  assert.deepEqual(resumed.triggers, ['maintainer_decision_reply']);
-  assert.equal(resumed.needsHumanReason, null);
-  assert.equal(computePriority({ ...record, triggers: resumed.triggers }), 0);
+  assert.ok(afterResume.triggers.includes('maintainer_resumed'));
+  assert.equal(afterResume.needsHumanReason, null);
+  assert.equal(computePriority({ ...record, triggers: afterResume.triggers }), 0);
 });
 
-test('validatePublish blocks repeat same-head formal verdicts and allows needs_decision COMMENT', () => {
+test('validatePublish blocks repeat same-head verdicts and allows needs_decision COMMENT', () => {
   const record = baseRecord();
   const existing = [{ id: 1, user: { login: 'reviewer-a' }, commit_id: HEAD_A, state: 'CHANGES_REQUESTED', html_url: 'https://example/1' }];
 
@@ -204,6 +226,20 @@ test('validatePublish blocks repeat same-head formal verdicts and allows needs_d
   assert.equal(selfApprove.ok, false);
 });
 
+test('prm CLI exposes no branch-pushing command', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prm-test-'));
+  const prevRoot = process.env.PRM_ROOT;
+  try {
+    fs.writeFileSync(path.join(tmpRoot, 'state.json'), JSON.stringify({ version: 2, repo: 'arcships/dim', prs: { '100': baseRecord() } }));
+    process.env.PRM_ROOT = tmpRoot;
+    assert.throws(() => main(['push', '100']), (err) => err instanceof PrmError && /unknown command push/.test(err.message));
+  } finally {
+    if (prevRoot === undefined) delete process.env.PRM_ROOT;
+    else process.env.PRM_ROOT = prevRoot;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 test('detectSiblingOverlaps ranks overlapping open PRs by shared file count', () => {
   const map = new Map([
     ['100', ['a.rs', 'b.rs', 'c.rs']],
@@ -224,7 +260,6 @@ test('renderBrief stays concise and surfaces pure rebase and sibling overlaps', 
     title: 'fix(cli): clarify error',
     url: 'https://github.com/arcships/dim/pull/42',
     author: 'alice',
-    own: false,
     cross: false,
     headRepo: 'arcships/dim',
     headRef: 'fix/error',
