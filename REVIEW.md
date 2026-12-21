@@ -12,7 +12,7 @@ Match review depth to **what changes**, not diff size:
 - **Design / doc PR** (no code): review scope, public promises and consistency with active rules and decisions; keep wording tweaks non-blocking.
 - **Contract, state, permission, or multi-subsystem code PR** (any size): trace real callers, failure and recovery paths, compatibility, and whether any deleted integration or E2E test was downgraded to mocks.
 
-**Scope anchor:** judge against the linked issue's agreed scope and current codebase invariants. Do not block a PR on pre-existing defects or out-of-scope improvements unless they directly break the PR's core promise; note them as non-blocking follow-ups instead.
+**Scope anchor:** judge against the linked issue's agreed scope and current codebase invariants, preferring the simplest change that satisfies the contract without duplicate state or unnecessary abstraction. Do not block a PR on pre-existing defects or out-of-scope improvements unless they directly break the PR's core promise; note them as non-blocking follow-ups instead.
 
 ## 2. High Bar for Blocking Findings
 
@@ -41,7 +41,7 @@ Before merging, run `git log --no-use-mailmap --format=fuller <base-sha>..<head-
 
 ## 4. Practical Verification and Fast Convergence
 
-- **Verify concretely:** run the smallest targeted checks covering the change (using an isolated `DIMCODE_HOME`, never building or running untrusted fork code locally). Locally test merging `origin/<base>` to flag conflicts early, and mention overlapping open PRs editing the same area. For bug fixes, confirm when practical that the new regression test fails on `<base>` and passes on `<head>`. State clearly what was run and what could not be verified (such as another OS or live external services).
+- **Verify concretely:** run the smallest targeted checks covering the change (using an isolated `DIMCODE_HOME`, never building or running cross-repo fork code locally). Locally test merging `origin/<base>` to flag conflicts early, and mention overlapping open PRs editing the same area. For in-repo bug fixes, confirm when practical that the new regression test fails on `<base>` and passes on `<head>`. State clearly what was run, distinguish reproduced behavior from mocks or assumptions, and note what could not be verified (such as another OS or live external services).
 - **One review per head:** do not submit repeat formal verdicts on the same commit SHA when no new commit or decisive counterexample landed.
 - **Delta-focused re-review:** on Round 2+, verify that prior `Important` items are resolved (or explicitly withdrawn) and check for fix-induced regressions. Do not move the goalposts by blocking on minor issues that already existed in Round 1.
 - **Two-round convergence stop:** if a PR still has unresolved blocking disagreements after two rounds of `REQUEST_CHANGES`—or repeats the same root cause twice—stop automated back-and-forth and escalate to a human maintainer to align direction.

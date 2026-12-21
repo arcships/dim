@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {
   PrmError,
+  applyReviewOutcome,
   computePriority,
   detectSiblingOverlaps,
   evaluateTriggers,
   extractAuthorActivity,
+  loadState,
   main,
+  patchIdOf,
   renderBrief,
   resumeRecord,
   validatePublish,
@@ -78,7 +82,7 @@ test('peer comments, CI failures, and own PRs do not trigger automated review', 
   assert.deepEqual(ownRes.triggers, []);
 });
 
-test('author reply triggers review on existing head', () => {
+test('author reply triggers on CHANGES_REQUESTED head but stays quiet on already-APPROVED head', () => {
   const pr = basePr({
     comments: {
       nodes: [
@@ -87,15 +91,24 @@ test('author reply triggers review on existing head', () => {
     },
   });
   const authorActs = extractAuthorActivity(pr, 'reviewer-a', '2026-12-20T00:00:00Z');
-  const res = evaluateTriggers({
-    record: baseRecord(),
+
+  const onRc = evaluateTriggers({
+    record: baseRecord({ observed: { baseRef: 'main', draft: false, myStanding: { state: 'CHANGES_REQUESTED', head: HEAD_A } } }),
     pr,
     actor: 'reviewer-a',
     ci: { commit: HEAD_A, failing: [], pending: 0 },
     authorActs,
   });
-  assert.deepEqual(res.triggers, ['author_reply x1']);
-  assert.equal(res.needsHumanReason, null);
+  assert.deepEqual(onRc.triggers, ['author_reply x1']);
+
+  const onApproved = evaluateTriggers({
+    record: baseRecord({ observed: { baseRef: 'main', draft: false, myStanding: { state: 'APPROVED', head: HEAD_A } } }),
+    pr,
+    actor: 'reviewer-a',
+    ci: { commit: HEAD_A, failing: [], pending: 0 },
+    authorActs,
+  });
+  assert.deepEqual(onApproved.triggers, []);
 });
 
 test('two-round convergence stop escalates PR to needs_human instead of queuing round 3', () => {
@@ -144,6 +157,16 @@ test('needs_human stays paused on arbitrary comments (including maintainer chatt
   assert.deepEqual(stillPaused.triggers, []);
   assert.equal(stillPaused.needsHumanReason, 'awaiting API shape decision');
 
+  const blockedPublish = validatePublish({
+    record,
+    actor: 'reviewer-a',
+    event: 'APPROVE',
+    head: HEAD_B,
+    existingReviews: [],
+  });
+  assert.equal(blockedPublish.ok, false);
+  assert.match(blockedPublish.error, /needs_human/);
+
   resumeRecord(record, { note: 'Option A confirmed by maintainer', resumedAt: '2026-12-20T03:00:00Z' });
   assert.equal(record.status, 'queued');
   assert.equal(record.manualResume, true);
@@ -161,7 +184,7 @@ test('needs_human stays paused on arbitrary comments (including maintainer chatt
   assert.equal(computePriority({ ...record, triggers: afterResume.triggers }), 0);
 });
 
-test('validatePublish blocks repeat same-head verdicts and allows needs_decision COMMENT', () => {
+test('validatePublish blocks repeat same-head verdicts, allows state transitions, and allows needs_decision COMMENT', () => {
   const record = baseRecord();
   const existing = [{ id: 1, user: { login: 'reviewer-a' }, commit_id: HEAD_A, state: 'CHANGES_REQUESTED', html_url: 'https://example/1' }];
 
@@ -226,17 +249,89 @@ test('validatePublish blocks repeat same-head verdicts and allows needs_decision
   assert.equal(selfApprove.ok, false);
 });
 
-test('prm CLI exposes no branch-pushing command', () => {
+test('applyReviewOutcome counts recovered REQUEST_CHANGES once per head and resets on APPROVE', () => {
+  const record = baseRecord();
+  applyReviewOutcome(record, { event: 'REQUEST_CHANGES', outcome: 'request_changes', head: HEAD_A });
+  applyReviewOutcome(record, { event: 'REQUEST_CHANGES', outcome: 'request_changes', head: HEAD_A });
+  applyReviewOutcome(record, { event: 'REQUEST_CHANGES', outcome: 'request_changes', head: HEAD_B });
+  assert.deepEqual(record.rcHeads, [HEAD_A, HEAD_B]);
+
+  const override = applyReviewOutcome(record, { event: 'COMMENT', outcome: 'needs_decision', head: HEAD_B, reason: 'API choice' });
+  assert.equal(override, 'needs_human');
+  assert.equal(record.decisionPending, true);
+
+  applyReviewOutcome(record, { event: 'APPROVE', outcome: 'approve', head: HEAD_B });
+  assert.deepEqual(record.rcHeads, []);
+  assert.equal(record.decisionPending, false);
+});
+
+test('prm CLI exposes no push command, refuses prepare while running, and rejects state repo/actor mismatch', () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prm-test-'));
   const prevRoot = process.env.PRM_ROOT;
+  const prevActor = process.env.PRM_ACTOR;
   try {
-    fs.writeFileSync(path.join(tmpRoot, 'state.json'), JSON.stringify({ version: 2, repo: 'arcships/dim', prs: { '100': baseRecord() } }));
+    const stateFile = path.join(tmpRoot, 'state.json');
+    fs.writeFileSync(
+      stateFile,
+      JSON.stringify({
+        version: 2,
+        repo: 'arcships/dim',
+        actor: 'reviewer-a',
+        prs: {
+          '100': baseRecord({ status: 'running', task: { head: HEAD_A, kind: 'review' } }),
+        },
+      }),
+    );
     process.env.PRM_ROOT = tmpRoot;
+    process.env.PRM_ACTOR = 'reviewer-a';
+
     assert.throws(() => main(['push', '100']), (err) => err instanceof PrmError && /unknown command push/.test(err.message));
+    assert.throws(() => main(['prepare', '100']), (err) => err instanceof PrmError && /already has a task running/.test(err.message));
+    assert.throws(
+      () => loadState({ stateFile, repo: 'other/repo', actor: 'reviewer-a' }),
+      (err) => err instanceof PrmError && /belongs to repo/.test(err.message),
+    );
+    assert.throws(
+      () => loadState({ stateFile, repo: 'arcships/dim', actor: 'reviewer-b' }),
+      (err) => err instanceof PrmError && /belongs to actor/.test(err.message),
+    );
   } finally {
     if (prevRoot === undefined) delete process.env.PRM_ROOT;
     else process.env.PRM_ROOT = prevRoot;
+    if (prevActor === undefined) delete process.env.PRM_ACTOR;
+    else process.env.PRM_ACTOR = prevActor;
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('patchIdOf distinguishes whitespace changes inside string literals', () => {
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'prm-patchid-'));
+  const git = (args) => execFileSync('git', args, { cwd: tmpRepo, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }).trim();
+  try {
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 'test@example.com']);
+    git(['config', 'user.name', 'Test']);
+    fs.writeFileSync(path.join(tmpRepo, 'sample.txt'), 'const s = "x";\n');
+    git(['add', 'sample.txt']);
+    git(['commit', '-m', 'base']);
+    const base = git(['rev-parse', 'HEAD']);
+
+    git(['checkout', '-b', 'branch-a']);
+    fs.writeFileSync(path.join(tmpRepo, 'sample.txt'), 'const s = "a b";\n');
+    git(['commit', '-am', 'spaced']);
+    const headA = git(['rev-parse', 'HEAD']);
+
+    git(['checkout', '-b', 'branch-b', base]);
+    fs.writeFileSync(path.join(tmpRepo, 'sample.txt'), 'const s = "ab";\n');
+    git(['commit', '-am', 'compact']);
+    const headB = git(['rev-parse', 'HEAD']);
+
+    const pidA = patchIdOf(tmpRepo, base, headA);
+    const pidB = patchIdOf(tmpRepo, base, headB);
+    assert.ok(pidA && pidB);
+    assert.notEqual(pidA, pidB);
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 });
 
@@ -254,7 +349,7 @@ test('detectSiblingOverlaps ranks overlapping open PRs by shared file count', ()
   ]);
 });
 
-test('renderBrief stays concise and surfaces pure rebase and sibling overlaps', () => {
+test('renderBrief stays concise and surfaces patch-id hint and sibling overlaps', () => {
   const text = renderBrief({
     prNumber: 42,
     title: 'fix(cli): clarify error',
@@ -285,7 +380,7 @@ test('renderBrief stays concise and surfaces pure rebase and sibling overlaps', 
     actor: 'reviewer-a',
     generatedAt: '2026-12-21T00:00:00Z',
   });
-  assert.match(text, /PURE_REBASE_EQUIVALENT/);
+  assert.match(text, /PATCH_ID_MATCH/);
   assert.match(text, /#45 \(1 files: crates\/dim-cli\/src\/lib\.rs\)/);
   assert.match(text, /AI review on behalf of @reviewer-a/);
   assert.ok(text.split('\n').length < 40);
