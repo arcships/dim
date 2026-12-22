@@ -129,9 +129,10 @@ export function commandChoices(draft: string, available: ReadonlySet<CommandName
     const score = available.has(command.name) ? rank(command, name) : undefined
     return score === undefined ? [] : [{ name: command.name, score }]
   }).sort((a, b) => a.score - b.score)
+  const skillNamePrefix = SKILL_TOKEN_PREFIX.startsWith(draft.toLowerCase()) ? "" : name
   return [
     ...matches.map(({ name }) => ({ name } as const)),
-    ...skills.filter((skill) => namesSkillToken(skill.name) && skill.name.toLowerCase().startsWith(name))
+    ...skills.filter((skill) => namesSkillToken(skill.name) && skill.name.toLowerCase().startsWith(skillNamePrefix))
       .map((skill) => ({ ...skill, skill: true } as const)),
   ]
 }
