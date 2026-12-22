@@ -1046,9 +1046,9 @@ impl HostPlatform {
             confined::ConfinedError::InvalidPath { path, reason } => {
                 match path.into_os_string().into_string() {
                     Ok(path) => HostPlatformError::InvalidPath { path, reason },
-                    Err(_) => HostPlatformError::InvalidPath {
+                    Err(raw) => HostPlatformError::InvalidPath {
                         path: String::new(),
-                        reason: format!("non-UTF-8 path: {reason}"),
+                        reason: format!("non-UTF-8 path {raw:?}: {reason}"),
                     },
                 }
             }
