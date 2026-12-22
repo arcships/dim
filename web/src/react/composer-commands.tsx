@@ -230,14 +230,14 @@ export function useCommandPalette(draft: string, enabled: boolean, slash: boolea
       return
     }
     const command = namedCommand(choice.name)!
-    const space = command.argument === "required" || command.argument === "optional"
+    const space = command.argument !== undefined
     if (complete || space) options.fill(`/${command.name}${space ? " " : ""}`)
     else dispatch(command, "")
   }
 
-  function keyDown(event: KeyboardEvent, dismissSlash = false) {
+  function keyDown(event: KeyboardEvent) {
     if (!open) return false
-    if (event.key === "Escape" && (skill || dismissSlash)) {
+    if (event.key === "Escape" && skill) {
       setDismissed(key)
       event.stopPropagation()
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {

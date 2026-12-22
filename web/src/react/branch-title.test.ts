@@ -270,6 +270,68 @@ describe("workspace UI", () => {
     expect(submit).not.toHaveBeenCalled()
   })
 
+  it("completes /effort with a trailing space and lets Escape disarm Home slash commands", async () => {
+    connection.hello = makeHello(["provider.models.query", "session.model.update"])
+    window.history.replaceState(null, "", "/chat/new?cwd=/repo")
+    const create = vi.spyOn(sessions, "create").mockResolvedValue("s-created")
+    const submit = vi.spyOn(chat, "submit").mockResolvedValue("in-1")
+    const calls: Array<[string, Record<string, unknown>]> = []
+    vi.spyOn(connection.client, "call").mockImplementation(async (method, params, read) => {
+      calls.push([method, params])
+      if (method === "provider.models.query") {
+        const reply = {
+          models: [{
+            providerId: "p", providerName: "P", disabled: false,
+            model: { id: "m", name: "M", capabilities: { reasoning: true }, metadata: { reasoning: { supported: true, effortOptions: ["low", "high"] } } },
+          }],
+          next: null,
+        }
+        return read ? read(reply) : reply
+      }
+      if (method === "session.model.preview") return { model: { providerId: "p", modelId: "m" } }
+      if (method === "session.model.update") return read ? read({ model: { providerId: "p", modelId: "m", reasoningEffort: "low" } }) : {}
+      return {}
+    })
+    await render(createElement(WorkspaceApp))
+    const homeField = container.querySelector<HTMLTextAreaElement>(".rw-home-composer textarea")!
+    const homeType = (text: string) => act(async () => { homeField.focus(); setInputValue(homeField, text) })
+    const homePress = (key: string) => act(async () => { homeField.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })) })
+    await homeType("/settings")
+    expect(container.querySelector(".rw-command-palette code")?.textContent).toBe("/settings")
+    await homePress("Escape")
+    expect(homeField.value).toBe("/")
+    expect(container.querySelector(".rw-command-palette")).not.toBeNull()
+    await homePress("Escape")
+    expect(container.querySelector(".rw-command-palette")).toBeNull()
+    await homeType("/settings")
+    await homePress("Enter")
+    expect(location.pathname).not.toBe("/settings")
+    expect(create).toHaveBeenCalledOnce()
+    expect(submit).toHaveBeenCalledWith("s-created", ROOT_BRANCH_ID, "/settings", undefined, "queue", expect.any(String))
+
+    submit.mockClear()
+    const line = { status: "ready" as const, rows: [], model: { providerId: "p", modelId: "m" }, running: false, stopping: false, retry: undefined,
+      queued: [], error: "", lastTurnEnd: undefined, earlier: false, loadingEarlier: false, historyError: undefined }
+    const session: SessionView = { ...line, sessionId: "s-1", defaultBranchId: ROOT_BRANCH_ID, sessionRunning: false,
+      approvals: [], questions: [], methods: [], delegationRevision: 0, permission: undefined, permissionVersion: undefined,
+      toolMode: undefined, environments: undefined, goal: undefined, lines: [], branches: { [ROOT_BRANCH_ID]: line } }
+    await render(createElement(Composer, { session, connected: true, branchId: ROOT_BRANCH_ID, actions: { newSession: vi.fn(), scheduled: vi.fn(), settings: vi.fn() } }))
+    const field = container.querySelector<HTMLElement>('[contenteditable="true"]')!
+    const type = (text: string) => act(async () => { field.focus(); field.querySelector("p")!.textContent = text })
+    const press = (key: string) => act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key, keyCode: key === "Enter" ? 13 : key === "Tab" ? 9 : 0, bubbles: true, cancelable: true })) })
+    await type("/eff")
+    await waitForDom(container, () => container.querySelector(".rw-command-palette code")?.textContent === "/effort")
+    await press("Enter")
+    expect(field.textContent).toBe("/effort ")
+    await type("/eff")
+    await press("Tab")
+    expect(field.textContent).toBe("/effort ")
+    await type("/effort low")
+    await press("Enter")
+    expect(calls).toContainEqual(["session.model.update", { sessionId: "s-1", branchId: ROOT_BRANCH_ID, modelPreferences: { reasoningEffort: "low" } }])
+    expect(submit).not.toHaveBeenCalled()
+  })
+
   it("explains a fixed file profile in the new composer and Agent settings only without catalog switching", async () => {
     const daemonProfile = { kind: "configured", modelConfigSha256: "a".repeat(64) }
     connection.hello = readHello({ ...makeHello([]), daemonProfile })

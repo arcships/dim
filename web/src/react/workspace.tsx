@@ -1167,8 +1167,16 @@ function NewSession({ workspaces, preferredWorkspace, enabled, onCreated, openSe
         onCompositionEnd={() => setComposing(false)}
         onKeyDown={(event) => {
           if (event.nativeEvent.isComposing || event.keyCode === 229 || composing || busy) return
-          if (event.key === "Escape" && draft === "/") setLiteralSlash(true)
-          if (mentions.keyDown(event.nativeEvent) || palette.keyDown(event.nativeEvent, true)) { event.preventDefault(); return }
+          if (mentions.keyDown(event.nativeEvent) || palette.keyDown(event.nativeEvent)) { event.preventDefault(); return }
+          if (event.key === "Escape" && draft.startsWith("/") && !literalSlash) {
+            event.preventDefault()
+            event.stopPropagation()
+            if (palette.open && draft !== "/") {
+              setDraft("/")
+              palette.update({ before: "/", at: 1, spaceAfter: false })
+            } else setLiteralSlash(true)
+            return
+          }
           if (event.key !== "Enter" || event.shiftKey || event.altKey) return
           event.preventDefault()
           if (palette.open) palette.choose(palette.selected)
