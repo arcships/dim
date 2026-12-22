@@ -466,6 +466,7 @@ pub(crate) struct Connection {
     pub(crate) id: String,
     pub(crate) version: OnceLock<u32>,
     pub(crate) features: OnceLock<Vec<String>>,
+    submission_authorization: OnceLock<crate::managed_provider::ExecutionAuthorization>,
     pub(crate) instance: OnceLock<String>,
     client: OnceLock<ClientIdentity>,
     pub(crate) entry: Entry,
@@ -645,6 +646,7 @@ impl Connection {
             id: uuid::Uuid::new_v4().to_string(),
             version: OnceLock::new(),
             features: OnceLock::new(),
+            submission_authorization: OnceLock::new(),
             instance: OnceLock::new(),
             client: OnceLock::new(),
             entry,
@@ -724,7 +726,9 @@ impl Connection {
             if !hello {
                 match request.call {
                     Call::Hello(params)
-                        if (1..=PROTOCOL_VERSION).contains(&params.protocol_version)
+                        if (params.submission_authorization.is_none()
+                            || (self.entry == Entry::Local && params.protocol_version == 4))
+                            && (1..=PROTOCOL_VERSION).contains(&params.protocol_version)
                             && (self.entry != Entry::Web
                                 || params.protocol_version == PROTOCOL_VERSION) =>
                     {
@@ -768,6 +772,12 @@ impl Connection {
                                                 .expect("first handshake");
                                             Ok((
                                                 instance,
+                                                params
+                                                    .submission_authorization
+                                                    .as_ref()
+                                                    .is_some_and(|auth| {
+                                                        rpc.supports_submission(auth)
+                                                    }),
                                                 rpc.management
                                                     .listed()
                                                     .into_iter()
@@ -780,7 +790,7 @@ impl Connection {
                                 }
                             }
                         };
-                        let (instance_id, methods) = match handshake {
+                        let (instance_id, authorized_submit, methods) = match handshake {
                             Ok(instance) => instance,
                             Err((closing, error)) => {
                                 if closing {
@@ -881,19 +891,6 @@ impl Connection {
                                             if self.hub.config().product_home.is_some() {
                                                 features
                                                     .push("session.create.clearModelPreferences");
-                                                if self.entry == Entry::Local
-                                                    && params.protocol_version == 4
-                                                {
-                                                    use crate::protocol::{
-                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
-                                                        STORE_SUBMIT_METHOD,
-                                                    };
-                                                    features.extend([
-                                                        "session.model.update.expectedModel",
-                                                        STORE_SUBMIT_METHOD,
-                                                        STORE_SUBMIT_ATTACHMENTS_FEATURE,
-                                                    ]);
-                                                }
                                             }
                                             if self.hub.config().database_path.is_some()
                                                 && self.hub.config().product_home.is_some()
@@ -935,17 +932,30 @@ impl Connection {
                                                         .push("session.history.display.transcript");
                                                     features
                                                         .push("session.history.display.entries");
-                                                    if local && params.protocol_version == 4 {
-                                                        features.push("session.history.mobile");
-                                                        features.push("session.fork.resolve");
-                                                        features
-                                                            .push("session.history.mobile.forward");
-                                                        features.push(
-                                                            "session.attach.mobile.approvals",
-                                                        );
-                                                        features.push(
-                                                            "session.attach.mobile.questions",
-                                                        );
+                                                }
+                                            }
+                                            if local && params.protocol_version == 4 {
+                                                let config = self.hub.config();
+                                                let stored = config.database_path.is_some();
+                                                if config.product_home.is_some() {
+                                                    features
+                                                        .push("session.model.update.expectedModel");
+                                                }
+                                                for (name, available) in [
+                                                    ("session.submit.authorization.binding", true),
+                                                    (
+                                                        "session.submit.authorization",
+                                                        authorized_submit,
+                                                    ),
+                                                    ("session.fork.resolve", stored),
+                                                ] {
+                                                    if available
+                                                        && params
+                                                            .features
+                                                            .iter()
+                                                            .any(|feature| feature == name)
+                                                    {
+                                                        features.push(name);
                                                     }
                                                 }
                                             }
@@ -997,6 +1007,12 @@ impl Connection {
                                                 })
                                                 .filter(|_| trusted),
                                         );
+                                        if params.submission_authorization.is_some() {
+                                            features.retain(|name| {
+                                                BoundAccess::feature(name)
+                                                    .allowed(authorized_submit)
+                                            });
+                                        }
                                         features
                                     }),
                                 })),
@@ -1006,6 +1022,9 @@ impl Connection {
                         self.version
                             .set(params.protocol_version)
                             .expect("first handshake");
+                        if let Some(binding) = params.submission_authorization {
+                            assert!(self.submission_authorization.set(binding).is_ok());
+                        }
                         self.features.set(params.features).expect("first handshake");
                         hello = true;
                     }
@@ -1334,6 +1353,18 @@ impl Connection {
         )?;
         Ok((accepted, usage))
     }
+    pub(crate) fn require_bound_access(
+        &self,
+        rpc: &RpcService,
+        access: BoundAccess,
+    ) -> Result<(), RpcError> {
+        if let Some(auth) = self.submission_authorization.get()
+            && !access.allowed(rpc.supports_submission(auth))
+        {
+            return Err(RpcError::unknown_method());
+        }
+        Ok(())
+    }
     fn admit_entry(&self, rpc: &RpcService, call: &Call) -> Result<(), RpcError> {
         if matches!(call, Call::Contributed { method, .. } if method == "attachment.import")
             && self.entry != Entry::Local
@@ -1343,6 +1374,50 @@ impl Connection {
                 "local_transport_required",
                 "File-path import requires a local connection",
             ));
+        }
+        if self.submission_authorization.get().is_some()
+            && let Call::ApprovalRespond(params) = call
+            && params.grant_scope.is_some()
+        {
+            return Err(RpcError::invalid(
+                "Bound connections only support one-time approval decisions",
+            ));
+        }
+        if let (Some(auth), Call::Create(create)) = (self.submission_authorization.get(), call) {
+            let Create {
+                cwd: _,
+                launch_id: _,
+                interactive: Some(true),
+                model:
+                    Some(ModelSelection {
+                        provider: Some(provider),
+                        model_id: Some(model),
+                    }),
+                envs: None,
+                default_env: None,
+                model_from_session: None,
+                model_preferences: None,
+                startup: None,
+                system_prompt: None,
+                append_system_prompt: None,
+                tools: None,
+                permission_policy: None,
+                agent_id: None,
+                origin: None,
+                language: None,
+                tool_mode: None,
+                worktree: None,
+            } = create.as_ref()
+            else {
+                return Err(RpcError::invalid(
+                    "Expected a plain interactive session with an explicit model",
+                ));
+            };
+            if provider != &auth.provider_id || model.is_empty() {
+                return Err(RpcError::invalid(
+                    "Session model does not match the connection authorization",
+                ));
+            }
         }
         match self.entry {
             Entry::Local => Ok(()),
@@ -1551,16 +1626,6 @@ impl Connection {
         {
             return Err(integration_pending());
         }
-        if matches!(
-            call,
-            Call::HistoryDisplay(_, crate::protocol::DisplayOptions { mobile: true, .. })
-                | Call::Attach(Attach { mobile: true, .. })
-        ) && (self.protocol_version() != 4 || self.entry != Entry::Local)
-        {
-            return Err(RpcError::invalid(
-                "Mobile projection requires a local v4 connection",
-            ));
-        }
         if self.protocol_version() < 3
             && matches!(
                 call,
@@ -1609,16 +1674,10 @@ impl Connection {
             ));
         }
         let (session_id, branch) = match call {
-            Call::Submit(p, identity) => {
-                if identity.is_some()
-                    && (self.entry != Entry::Local
-                        || self.protocol_version() != 4
-                        || rpc.config.product_home.is_none())
-                {
-                    return Err(RpcError::app(
-                        -32601,
-                        "unknown_method",
-                        "Store submission requires a local v4 product connection",
+            Call::Submit(p) => {
+                if self.submission_authorization.get() != p.authorization.as_ref() {
+                    return Err(RpcError::invalid(
+                        "Submission authorization does not match this connection",
                     ));
                 }
                 if p.submission_id.is_some() && self.protocol_version() < 3 {
@@ -4012,8 +4071,14 @@ impl ConnectionHub {
             .take()
     }
     #[cfg(feature = "testing")]
-    pub(crate) fn hold_next_attach_publish(&self) -> Arc<crate::AttachPublishHold> {
-        let hold = Arc::new(crate::AttachPublishHold::default());
+    pub(crate) fn hold_next_attach_publish(
+        &self,
+        after_reply: bool,
+    ) -> Arc<crate::AttachPublishHold> {
+        let hold = Arc::new(crate::AttachPublishHold {
+            after_reply,
+            ..Default::default()
+        });
         *self
             .attach_publish_hold
             .lock()
@@ -4162,6 +4227,18 @@ pub(crate) struct RpcService {
 }
 
 impl RpcService {
+    fn supports_submission(&self, auth: &crate::managed_provider::ExecutionAuthorization) -> bool {
+        !auth.read_only
+            && self.config.session_execution
+            && self.config.product_home.is_some()
+            && self
+                .ctx
+                .get_at(&crate::managed_provider::owner_key())
+                .is_some_and(|owner| {
+                    owner.supports_execution_authorization(&auth.provider_id, &self.stopping)
+                })
+    }
+
     pub(crate) fn request(self: &Arc<Self>, connection: &Arc<Connection>, request: Request) {
         let id = request.id.clone();
         let admitted = (|| -> Result<(), RpcError> {
@@ -4172,9 +4249,10 @@ impl RpcService {
                 return Err(RpcError::reloading());
             }
             let guard = connection.admit(&request)?;
+            connection.require_bound_access(self, request.bound_access)?;
             connection.admit_entry(self, &request.call)?;
             let this = connection.clone();
-            let Request { id, call } = request;
+            let Request { id, call, .. } = request;
             if let Call::Contributed { method, params } = call {
                 if connection.protocol_version() >= 3 && session_candidate(self, &method, &params) {
                     if self.stopping.is_cancelled() {
@@ -4337,7 +4415,7 @@ impl RpcService {
             return Some(connection.ui(call).await);
         }
         let session_id = match &call {
-            Call::Submit(p, _) => Some(&p.session_id),
+            Call::Submit(p) => Some(&p.session_id),
             Call::InputLookup(p) => Some(&p.session_id),
             Call::History(p) | Call::HistoryDisplay(p, ..) => Some(&p.session_id),
             Call::HistoryDetail(p) => Some(&p.session_id),
@@ -4778,7 +4856,7 @@ impl RpcService {
                 }
                 Ok(Reply::empty())
             }
-            Call::Submit(params, identity) => connection.submit(self, params, identity).await,
+            Call::Submit(params) => connection.submit(self, params).await,
             Call::InputLookup(params) => connection.input_lookup(self, params).await,
             Call::History(params) => {
                 connection
@@ -5003,7 +5081,13 @@ impl RpcService {
                 &self.management,
                 &usage.expect("session.methods pins its Session").session,
             )
-            .map(|methods| Reply::SessionMethods(SessionMethodsResult { methods })),
+            .map(|mut methods| {
+                if let Some(auth) = connection.submission_authorization.get() {
+                    let writes = self.supports_submission(auth);
+                    methods.retain(|decl| BoundAccess::method(&decl.name).allowed(writes));
+                }
+                Reply::SessionMethods(SessionMethodsResult { methods })
+            }),
             Call::AgentCreate(params) => self
                 .index
                 .create(uuid::Uuid::new_v4(), params.profile, None)
