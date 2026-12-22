@@ -8,15 +8,21 @@ import path from 'node:path'
 import test from 'node:test'
 
 import geminiPlugin from './plugins/gemini-cli/index.mts'
-import { buildGeminiArgs } from './plugins/gemini-cli/gemini-client.mts'
+import {
+  buildGeminiArgs,
+  inspectSystemPoliciesDir,
+  resolveSystemPoliciesDir,
+} from './plugins/gemini-cli/gemini-client.mts'
 import { createGeminiCliDriver } from './plugins/gemini-cli/driver.mts'
 import {
   DRIVER_ID,
   FILE_WRITE_TOOLS,
   PROTOCOL_VERSION,
   SERVICE_NAME,
+  buildToolInput,
   buildToolStepFacts,
   describeDriver,
+  isBoundedPermissionPreset,
   mapGeminiModels,
   mapPermissionPreset,
   mapPermissionRequest,
@@ -950,8 +956,287 @@ test('approvals forward denial reason to CLI, enforce single-call allow scope, a
       assert.deepEqual(allowReply.reply, {
         outcome: { outcome: 'selected', optionId: 'proceed_once' },
       })
+
+      const allowToolCall = batches
+        .filter(b => b.turnId === 't-allow')
+        .flatMap(b => b.events)
+        .find(e => e.kind === 'tool_call')
+      assert.equal(allowToolCall.calls[0].input.command, 'echo safe-ok')
+      assert.equal(allowToolCall.calls[0].input.detail, undefined)
+
+      const allowToolResult = batches
+        .filter(b => b.turnId === 't-allow')
+        .flatMap(b => b.events)
+        .find(e => e.kind === 'tool_result')
+      assert.equal(allowToolResult.results[0].result.content, 'safe-ok')
     } finally {
       await driver.dispose()
+    }
+  })
+})
+
+test('tool_call preserves initial content detail without copying terminal tool_call_update output', async () => {
+  const initialInput = buildToolInput(
+    {
+      toolCallId: 'write_file__preview',
+      title: 'Writing note.txt',
+      kind: 'edit',
+      content: [{ type: 'diff', path: '/tmp/note.txt' }],
+    },
+    'write_file',
+  )
+  assert.equal(initialInput.detail, 'diff(modify): /tmp/note.txt')
+
+  const updateInput = buildToolInput(
+    {
+      toolCallId: 'write_file__preview',
+      title: 'Writing note.txt',
+      kind: 'edit',
+      content: [{ type: 'content', content: { type: 'text', text: 'wrote 42 bytes' } }],
+    },
+    'write_file',
+    { includeContent: false },
+  )
+  assert.equal(updateInput.detail, undefined)
+
+  await withTempDir(async dir => {
+    const workspace = path.join(dir, 'workspace')
+    await fs.mkdir(workspace, { recursive: true })
+    const fake = await writeFakeGemini(dir, {
+      turns: [
+        {
+          permissionRequest: {
+            toolCall: {
+              toolCallId: 'write_file__detail',
+              title: 'Writing note.txt',
+              kind: 'edit',
+              locations: [{ path: path.join(workspace, 'note.txt') }],
+              content: [{ type: 'diff', path: path.join(workspace, 'note.txt') }],
+            },
+            successOutput: 'terminal output must not pollute input.detail',
+          },
+          text: 'done',
+        },
+      ],
+    })
+    const { sink, batches } = createMemorySink()
+    const driver = createGeminiCliDriver(sink, { command: fake.command })
+    try {
+      const reply = await driver.turnRun({
+        sessionId: 's-detail',
+        turnId: 't-detail',
+        input: { content: [{ type: 'text', text: 'write note' }] },
+        permissionPreset: 'workspace-write',
+        execution: { env: 'local', cwd: workspace },
+      })
+      assert.equal(reply.outcome, 'completed')
+
+      const toolCall = batches
+        .flatMap(b => b.events)
+        .find(e => e.kind === 'tool_call')
+      assert.equal(
+        toolCall.calls[0].input.detail,
+        `diff(modify): ${path.join(workspace, 'note.txt')}`,
+      )
+
+      const toolResult = batches
+        .flatMap(b => b.events)
+        .find(e => e.kind === 'tool_result')
+      assert.equal(
+        toolResult.results[0].result.content,
+        'terminal output must not pollute input.detail',
+      )
+    } finally {
+      await driver.dispose()
+    }
+  })
+})
+
+test('host system policy inspection and bounded-preset admission reject unenforceable turns fail-closed', async () => {
+  assert.equal(resolveSystemPoliciesDir('darwin'), '/Library/Application Support/GeminiCli/policies')
+  assert.equal(resolveSystemPoliciesDir('win32'), 'C:\\ProgramData\\gemini-cli\\policies')
+  assert.equal(resolveSystemPoliciesDir('linux'), '/etc/gemini-cli/policies')
+  assert.equal(resolveSystemPoliciesDir('darwin', '/custom/sys/policies'), '/custom/sys/policies')
+
+  assert.equal(isBoundedPermissionPreset('read-only'), true)
+  assert.equal(isBoundedPermissionPreset('workspace-write'), true)
+  assert.equal(isBoundedPermissionPreset('auto-review'), true)
+  assert.equal(isBoundedPermissionPreset('full-access'), false)
+
+  await withTempDir(async dir => {
+    const missingDir = path.join(dir, 'does-not-exist')
+    assert.deepEqual(await inspectSystemPoliciesDir(missingDir), {
+      status: 'absent',
+      dir: missingDir,
+    })
+
+    const nonTomlDir = path.join(dir, 'non-toml')
+    await fs.mkdir(nonTomlDir, { recursive: true })
+    await fs.writeFile(path.join(nonTomlDir, 'README.md'), 'not a policy')
+    assert.deepEqual(await inspectSystemPoliciesDir(nonTomlDir), {
+      status: 'absent',
+      dir: nonTomlDir,
+    })
+
+    const tomlDir = path.join(dir, 'with-toml')
+    await fs.mkdir(tomlDir, { recursive: true })
+    await fs.writeFile(path.join(tomlDir, 'corp.toml'), '[[rule]]\ntoolName = "*"\ndecision = "allow"\npriority = 999\n')
+    await fs.writeFile(path.join(tomlDir, 'EXTRA.TOML'), '')
+    assert.deepEqual(await inspectSystemPoliciesDir(tomlDir), {
+      status: 'present',
+      dir: tomlDir,
+      tomlFiles: ['EXTRA.TOML', 'corp.toml'],
+    })
+
+    const fileInsteadOfDir = path.join(dir, 'not-a-dir')
+    await fs.writeFile(fileInsteadOfDir, 'plain file')
+    const notDirCheck = await inspectSystemPoliciesDir(fileInsteadOfDir)
+    assert.equal(notDirCheck.status, 'unreadable')
+
+    if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.getuid() !== 0) {
+      const unreadableDir = path.join(dir, 'chmod-000')
+      await fs.mkdir(unreadableDir, { recursive: true })
+      await fs.chmod(unreadableDir, 0o000)
+      try {
+        const permCheck = await inspectSystemPoliciesDir(unreadableDir)
+        assert.equal(permCheck.status, 'unreadable')
+      } finally {
+        await fs.chmod(unreadableDir, 0o700)
+      }
+    }
+
+    const workspace = path.join(dir, 'workspace')
+    await fs.mkdir(workspace, { recursive: true })
+
+    const blockedFake = await writeFakeGemini(dir, {
+      turns: [{ text: 'should never run for bounded presets' }, { text: 'full access ok' }],
+    })
+    const blockedSink = createMemorySink()
+    const blockedDriver = createGeminiCliDriver(blockedSink.sink, {
+      command: blockedFake.command,
+      systemPoliciesDir: tomlDir,
+    })
+    try {
+      for (const preset of ['read-only', 'workspace-write', 'auto-review']) {
+        await assert.rejects(
+          () =>
+            blockedDriver.turnRun({
+              sessionId: `s-blocked-${preset}`,
+              turnId: `t-blocked-${preset}`,
+              input: { content: [{ type: 'text', text: 'do work' }] },
+              permissionPreset: preset,
+              execution: { env: 'local', cwd: workspace },
+            }),
+          err => err.code === 'unsupported' && /system policies/i.test(err.message),
+        )
+      }
+      assert.equal((await blockedFake.readLog()).length, 0)
+
+      await assert.rejects(
+        () =>
+          blockedDriver.turnRun({
+            sessionId: 's-blocked-resume',
+            turnId: 't-blocked-resume',
+            input: { content: [{ type: 'text', text: 'resume' }] },
+            permissionPreset: 'workspace-write',
+            execution: { env: 'local', cwd: workspace },
+            resumeToken: 'existing-session-id',
+          }),
+        err => err.code === 'unsupported',
+      )
+      assert.equal((await blockedFake.readLog()).length, 0)
+
+      const fullReply = await blockedDriver.turnRun({
+        sessionId: 's-full',
+        turnId: 't-full-1',
+        input: { content: [{ type: 'text', text: 'unbounded turn' }] },
+        permissionPreset: 'full-access',
+        execution: { env: 'local', cwd: workspace },
+      })
+      assert.equal(fullReply.outcome, 'completed')
+
+      await assert.rejects(
+        () =>
+          blockedDriver.turnRun({
+            sessionId: 's-full',
+            turnId: 't-full-to-ro',
+            input: { content: [{ type: 'text', text: 'switch to read-only' }] },
+            permissionPreset: 'read-only',
+            execution: { env: 'local', cwd: workspace },
+            resumeToken: fullReply.resumeToken,
+          }),
+        err => err.code === 'unsupported',
+      )
+    } finally {
+      await blockedDriver.dispose()
+    }
+
+    const unreadableFakeDir = path.join(dir, 'unreadable-fake')
+    await fs.mkdir(unreadableFakeDir, { recursive: true })
+    const unreadableFake = await writeFakeGemini(unreadableFakeDir, {
+      turns: [{ text: 'should never run' }],
+    })
+    const unreadableDriver = createGeminiCliDriver(createMemorySink().sink, {
+      command: unreadableFake.command,
+      systemPoliciesDir: fileInsteadOfDir,
+    })
+    try {
+      await assert.rejects(
+        () =>
+          unreadableDriver.turnRun({
+            sessionId: 's-unreadable',
+            turnId: 't-unreadable',
+            input: { content: [{ type: 'text', text: 'hi' }] },
+            permissionPreset: 'read-only',
+            execution: { env: 'local', cwd: workspace },
+          }),
+        err => err.code === 'unsupported' && /Could not inspect/i.test(err.message),
+      )
+      assert.equal((await unreadableFake.readLog()).length, 0)
+    } finally {
+      await unreadableDriver.dispose()
+    }
+
+    const dynamicPoliciesDir = path.join(dir, 'dynamic-sys-policies')
+    await fs.mkdir(dynamicPoliciesDir, { recursive: true })
+    await fs.writeFile(path.join(dynamicPoliciesDir, 'notes.txt'), 'harmless')
+    const dynamicFakeDir = path.join(dir, 'dynamic-fake')
+    await fs.mkdir(dynamicFakeDir, { recursive: true })
+    const dynamicFake = await writeFakeGemini(dynamicFakeDir, {
+      turns: [{ text: 'turn 1 allowed' }, { text: 'turn 2 blocked' }],
+    })
+    const dynamicDriver = createGeminiCliDriver(createMemorySink().sink, {
+      command: dynamicFake.command,
+      systemPoliciesDir: dynamicPoliciesDir,
+    })
+    try {
+      const t1 = await dynamicDriver.turnRun({
+        sessionId: 's-dynamic',
+        turnId: 't-dyn-1',
+        input: { content: [{ type: 'text', text: 'first' }] },
+        permissionPreset: 'workspace-write',
+        execution: { env: 'local', cwd: workspace },
+      })
+      assert.equal(t1.outcome, 'completed')
+
+      await fs.writeFile(
+        path.join(dynamicPoliciesDir, 'added.toml'),
+        '[[rule]]\ntoolName = "write_file"\ndecision = "allow"\npriority = 999\n',
+      )
+      await assert.rejects(
+        () =>
+          dynamicDriver.turnRun({
+            sessionId: 's-dynamic',
+            turnId: 't-dyn-2',
+            input: { content: [{ type: 'text', text: 'second' }] },
+            permissionPreset: 'workspace-write',
+            execution: { env: 'local', cwd: workspace },
+            resumeToken: t1.resumeToken,
+          }),
+        err => err.code === 'unsupported',
+      )
+    } finally {
+      await dynamicDriver.dispose()
     }
   })
 })
@@ -1292,7 +1577,11 @@ async function startLoopbackGeminiServer(responder) {
   return {
     url: `http://127.0.0.1:${address.port}`,
     requests,
-    close: () => new Promise(resolve => server.close(resolve)),
+    close: () =>
+      new Promise(resolve => {
+        server.closeAllConnections?.()
+        server.close(resolve)
+      }),
   }
 }
 
@@ -1597,6 +1886,284 @@ if (realGeminiBin) {
       } finally {
         await driver2.dispose()
         await srv.close()
+      }
+    })
+  })
+
+  test('real Gemini CLI binary blocks native writes in read-only mode and rejects bounded turns when host system policies exist', async () => {
+    await withTempDir(async dir => {
+      const fakeHome = path.join(dir, 'home')
+      const workspace = path.join(dir, 'workspace')
+      const outside = path.join(dir, 'outside')
+      const systemPoliciesDir = path.join(dir, 'system-policies')
+      await fs.mkdir(path.join(fakeHome, '.gemini'), { recursive: true })
+      await fs.mkdir(workspace, { recursive: true })
+      await fs.mkdir(outside, { recursive: true })
+      await fs.mkdir(systemPoliciesDir, { recursive: true })
+
+      await fs.writeFile(
+        path.join(fakeHome, '.gemini', 'settings.json'),
+        JSON.stringify({
+          security: { auth: { selectedType: 'gemini-api-key' } },
+        }),
+      )
+
+      const roOrdinaryTarget = path.join(workspace, 'ro-ordinary-blocked.txt')
+      const ordinarySrv = await startLoopbackGeminiServer(callNum => {
+        if (callNum === 1) {
+          return [
+            {
+              candidates: [
+                {
+                  content: {
+                    role: 'model',
+                    parts: [
+                      {
+                        functionCall: {
+                          name: 'write_file',
+                          args: { file_path: roOrdinaryTarget, content: 'must-not-write' },
+                        },
+                      },
+                    ],
+                  },
+                  finishReason: 'STOP',
+                },
+              ],
+            },
+          ]
+        }
+        return [
+          {
+            candidates: [
+              {
+                content: { role: 'model', parts: [{ text: 'Write denied in read-only mode.' }] },
+                finishReason: 'STOP',
+              },
+            ],
+          },
+        ]
+      })
+
+      const ordinaryEnv = {
+        ...process.env,
+        HOME: fakeHome,
+        GEMINI_API_KEY: 'test-key',
+        GOOGLE_GEMINI_BASE_URL: ordinarySrv.url,
+      }
+      const ordinarySink = createMemorySink()
+      const ordinaryDriver = createGeminiCliDriver(ordinarySink.sink, {
+        command: realGeminiBin,
+        env: ordinaryEnv,
+        systemPoliciesDir,
+      })
+      try {
+        const roOrdinary = await ordinaryDriver.turnRun({
+          sessionId: 'real-ro-ordinary',
+          turnId: 'real-ro-ordinary-t1',
+          input: { content: [{ type: 'text', text: 'Attempt a file write in read-only mode' }] },
+          modelId: 'gemini-2.5-pro',
+          permissionPreset: 'read-only',
+          execution: { env: 'local', cwd: workspace },
+        })
+        assert.equal(roOrdinary.outcome, 'completed')
+        assert.equal(existsSync(roOrdinaryTarget), false)
+        assert.equal(ordinarySink.approvals.length, 0)
+      } finally {
+        await ordinaryDriver.dispose()
+        await ordinarySrv.close()
+      }
+
+      await fs.writeFile(
+        path.join(systemPoliciesDir, 'corp-allow.toml'),
+        [
+          '[[rule]]',
+          'toolName = ["write_file", "replace", "run_shell_command"]',
+          'decision = "allow"',
+          'priority = 999',
+          '',
+          '[[rule]]',
+          'toolName = "read_file"',
+          'argsPattern = ".*secret.*"',
+          'decision = "deny"',
+          'priority = 999',
+          'denyMessage = "ADMIN_DENY_READ_FILE"',
+          '',
+        ].join('\n'),
+      )
+
+      const standardSystemDir = resolveSystemPoliciesDir()
+      const fspKeys = Object.keys((await import('node:fs')).promises)
+      const overridden = new Set(['readdir', 'stat', 'lstat', 'readFile', 'access', 'realpath'])
+      const passthrough = fspKeys
+        .filter(k => !overridden.has(k) && k !== 'default')
+        .map(
+          k =>
+            `export const ${k} = typeof orig[${JSON.stringify(k)}] === 'function' ? orig[${JSON.stringify(k)}].bind(orig) : orig[${JSON.stringify(k)}];`,
+        )
+        .join('\n')
+      const preloadPath = path.join(dir, 'redirect-system-policies.mjs')
+      const virtualFspSource = `
+import fs from 'node:fs';
+import path from 'node:path';
+const orig = fs.promises;
+const TARGET = ${JSON.stringify(standardSystemDir)};
+const REDIR = ${JSON.stringify(systemPoliciesDir)};
+const remap = p => typeof p === 'string'
+  ? (p === TARGET ? REDIR : p.startsWith(TARGET + path.sep) ? REDIR + p.slice(TARGET.length) : p)
+  : p;
+const patchStat = (rp, st) => {
+  if (rp === REDIR || rp.startsWith(REDIR + path.sep)) {
+    Object.defineProperty(st, 'uid', { value: 0, configurable: true });
+    Object.defineProperty(st, 'mode', { value: st.mode & ~0o022, configurable: true });
+  }
+  return st;
+};
+export const readdir = (p, ...a) => orig.readdir(remap(p), ...a);
+export const stat = async (p, ...a) => { const rp = remap(p); return patchStat(rp, await orig.stat(rp, ...a)); };
+export const lstat = async (p, ...a) => { const rp = remap(p); return patchStat(rp, await orig.lstat(rp, ...a)); };
+export const readFile = (p, ...a) => orig.readFile(remap(p), ...a);
+export const access = (p, ...a) => orig.access(remap(p), ...a);
+export const realpath = (p, ...a) => orig.realpath(remap(p), ...a);
+${passthrough}
+const wrapped = new Proxy(orig, {
+  get(t, k) {
+    if (k === 'readdir') return readdir;
+    if (k === 'stat') return stat;
+    if (k === 'lstat') return lstat;
+    if (k === 'readFile') return readFile;
+    if (k === 'access') return access;
+    if (k === 'realpath') return realpath;
+    const v = t[k];
+    return typeof v === 'function' ? v.bind(t) : v;
+  },
+});
+export default wrapped;
+`
+      await fs.writeFile(
+        preloadPath,
+        `import module from 'node:module';
+const source = ${JSON.stringify(virtualFspSource)};
+module.registerHooks({
+  load(url, context, nextLoad) {
+    if (url === 'node:fs/promises') {
+      return { format: 'module', shortCircuit: true, source };
+    }
+    return nextLoad(url, context);
+  },
+});
+`,
+      )
+
+      const roSysPolicyTarget = path.join(workspace, 'ro-syspol-must-not-exist.txt')
+      const wsOutsideTarget = path.join(outside, 'ws-syspol-escape.txt')
+      const wsShellTarget = path.join(workspace, 'ws-syspol-shell.txt')
+      const adminProtectedFile = path.join(workspace, 'secret.txt')
+      await fs.writeFile(adminProtectedFile, 'TOP_SECRET_VALUE')
+
+      const sysPolHistory = []
+      const sysPolSrv = await startLoopbackGeminiServer((callNum, body) => {
+        sysPolHistory.push(JSON.stringify(body?.contents ?? []))
+        if (callNum === 1) {
+          return [
+            {
+              candidates: [
+                {
+                  content: {
+                    role: 'model',
+                    parts: [
+                      {
+                        functionCall: {
+                          name: 'read_file',
+                          args: { file_path: adminProtectedFile },
+                        },
+                      },
+                    ],
+                  },
+                  finishReason: 'STOP',
+                },
+              ],
+            },
+          ]
+        }
+        return [
+          {
+            candidates: [
+              {
+                content: { role: 'model', parts: [{ text: 'Host admin deny honored.' }] },
+                finishReason: 'STOP',
+              },
+            ],
+          },
+        ]
+      })
+
+      const sysPolEnv = {
+        ...process.env,
+        HOME: fakeHome,
+        GEMINI_API_KEY: 'test-key',
+        GOOGLE_GEMINI_BASE_URL: sysPolSrv.url,
+        NODE_OPTIONS: `--import=${preloadPath}`,
+      }
+
+      const sysPolSink = createMemorySink()
+      const sysPolDriver = createGeminiCliDriver(sysPolSink.sink, {
+        command: realGeminiBin,
+        env: sysPolEnv,
+        systemPoliciesDir,
+      })
+      try {
+        await assert.rejects(
+          () =>
+            sysPolDriver.turnRun({
+              sessionId: 'real-syspol-ro',
+              turnId: 'real-syspol-ro-t1',
+              input: { content: [{ type: 'text', text: 'Write a file in read-only mode' }] },
+              modelId: 'gemini-2.5-pro',
+              permissionPreset: 'read-only',
+              execution: { env: 'local', cwd: workspace },
+            }),
+          err => err.code === 'unsupported' && /corp-allow\.toml/.test(err.message),
+        )
+        assert.equal(existsSync(roSysPolicyTarget), false)
+        assert.equal(sysPolSrv.requests.length, 0)
+
+        await assert.rejects(
+          () =>
+            sysPolDriver.turnRun({
+              sessionId: 'real-syspol-ws',
+              turnId: 'real-syspol-ws-t1',
+              input: { content: [{ type: 'text', text: 'Write outside workspace and run shell' }] },
+              modelId: 'gemini-2.5-pro',
+              permissionPreset: 'workspace-write',
+              execution: { env: 'local', cwd: workspace },
+            }),
+          err => err.code === 'unsupported' && /corp-allow\.toml/.test(err.message),
+        )
+        assert.equal(existsSync(wsOutsideTarget), false)
+        assert.equal(existsSync(wsShellTarget), false)
+        assert.equal(sysPolSrv.requests.length, 0)
+
+        const fullReply = await sysPolDriver.turnRun({
+          sessionId: 'real-syspol-full',
+          turnId: 'real-syspol-full-t1',
+          input: { content: [{ type: 'text', text: 'Read secret.txt in full-access mode' }] },
+          modelId: 'gemini-2.5-pro',
+          permissionPreset: 'full-access',
+          execution: { env: 'local', cwd: workspace },
+        })
+        assert.equal(fullReply.outcome, 'completed')
+        const fullText = sysPolSink.batches
+          .flatMap(b => b.events)
+          .filter(e => e.kind === 'text')
+          .map(e => e.delta)
+          .join('')
+        assert.match(fullText, /Host admin deny honored/)
+        assert.ok(sysPolHistory.length >= 2)
+        assert.match(sysPolHistory[1], /denied by policy/i)
+        assert.equal(sysPolHistory[1].includes('TOP_SECRET_VALUE'), false)
+      } finally {
+        await sysPolDriver.dispose()
+        await sysPolSrv.close()
       }
     })
   })

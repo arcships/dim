@@ -4,6 +4,7 @@ import path from 'node:path'
 import {
   GeminiAcpClient,
   JsonRpcRemoteError,
+  assertBoundedPolicyEnforceable,
   readCliVersion,
   resolveGeminiCommand,
 } from './gemini-client.mts'
@@ -16,6 +17,7 @@ import {
   extractToolContentText,
   extractToolName,
   formatDenialFeedback,
+  isBoundedPermissionPreset,
   isFileWriteTool,
   isRecord,
   mapGeminiErrorToDriverError,
@@ -91,6 +93,7 @@ export interface GeminiCliDriverOptions {
   command?: string
   env?: NodeJS.ProcessEnv
   interruptGraceMs?: number
+  systemPoliciesDir?: string
 }
 
 export interface GeminiCliDriverService {
@@ -611,6 +614,12 @@ export function createGeminiCliDriver(
       const unsubscribers: (() => void)[] = []
 
       try {
+        if (isBoundedPermissionPreset(request.permissionPreset)) {
+          await assertBoundedPolicyEnforceable(
+            request.permissionPreset,
+            options?.systemPoliciesDir,
+          )
+        }
         proc = await ensureSessionProcess(session, request)
         activeGeminiSessionId = proc.geminiSessionId
 
@@ -648,7 +657,7 @@ export function createGeminiCliDriver(
           const tracked = trackedTools.get(toolCallId)
           trackedTools.delete(toolCallId)
           const name = tracked?.name ?? extractToolName(update)
-          const input = tracked?.input ?? buildToolInput(update, name)
+          const input = tracked?.input ?? buildToolInput(update, name, { includeContent: false })
           const denialReason = denialReasons.get(toolCallId)
           denialReasons.delete(toolCallId)
           const rawText = extractToolContentText(update.content)
@@ -728,17 +737,18 @@ export function createGeminiCliDriver(
             }
             const status = nonEmptyString(info.status)
             const name = extractToolName(info)
+            const includeContent = kind === 'tool_call'
             const existingTool = trackedTools.get(toolCallId)
             if (!existingTool) {
               trackedTools.set(toolCallId, {
                 callId: toolCallId,
                 name,
-                input: buildToolInput(info, name),
+                input: buildToolInput(info, name, { includeContent }),
               })
             } else {
               const mergedInput = {
                 ...existingTool.input,
-                ...buildToolInput(info, existingTool.name),
+                ...buildToolInput(info, existingTool.name, { includeContent }),
               }
               existingTool.input = mergedInput
             }

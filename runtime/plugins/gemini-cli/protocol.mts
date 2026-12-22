@@ -277,6 +277,10 @@ export interface GeminiPermissionMapping {
   policyToml: string
 }
 
+export function isBoundedPermissionPreset(preset: PermissionPreset): boolean {
+  return preset !== 'full-access'
+}
+
 export function mapPermissionPreset(preset: PermissionPreset): GeminiPermissionMapping {
   const readOnlyArray = tomlStringArray(READ_ONLY_BUILTIN_TOOLS)
   const writeArray = tomlStringArray(FILE_WRITE_TOOLS)
@@ -624,7 +628,11 @@ export function extractToolContentText(content: unknown): string {
   return parts.join('\n')
 }
 
-export function buildToolInput(toolCall: AcpToolCallInfo, toolName: string): JsonObject {
+export function buildToolInput(
+  toolCall: AcpToolCallInfo,
+  toolName: string,
+  options?: { includeContent?: boolean },
+): JsonObject {
   const input: JsonObject = isRecord(toolCall.rawInput) ? toJsonObject(toolCall.rawInput) : {}
   const title = nonEmptyString(toolCall.title)
   const kind = nonEmptyString(toolCall.kind)
@@ -644,9 +652,11 @@ export function buildToolInput(toolCall: AcpToolCallInfo, toolName: string): Jso
   if (paths.length > 0 && input.locations === undefined) {
     input.locations = paths
   }
-  const contentText = extractToolContentText(toolCall.content)
-  if (contentText && input.detail === undefined) {
-    input.detail = contentText
+  if (options?.includeContent !== false) {
+    const contentText = extractToolContentText(toolCall.content)
+    if (contentText && input.detail === undefined) {
+      input.detail = contentText
+    }
   }
   return input
 }

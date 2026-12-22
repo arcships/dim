@@ -7,6 +7,7 @@ import {
   ExternalAgentDriverError,
   type AcpInitializeResponse,
   type GeminiApprovalMode,
+  type PermissionPreset,
 } from './types.mts'
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
@@ -25,6 +26,70 @@ export function resolveGeminiCommand(override?: string): string {
     return fromEnv
   }
   return 'gemini'
+}
+
+export function resolveSystemPoliciesDir(
+  platform: NodeJS.Platform = process.platform,
+  override?: string,
+): string {
+  const explicit = override?.trim()
+  if (explicit) {
+    return explicit
+  }
+  if (platform === 'darwin') {
+    return '/Library/Application Support/GeminiCli/policies'
+  }
+  if (platform === 'win32') {
+    return 'C:\\ProgramData\\gemini-cli\\policies'
+  }
+  return '/etc/gemini-cli/policies'
+}
+
+export type SystemPolicyInspection =
+  | { status: 'absent'; dir: string }
+  | { status: 'present'; dir: string; tomlFiles: string[] }
+  | { status: 'unreadable'; dir: string; detail: string }
+
+export async function inspectSystemPoliciesDir(
+  dir = resolveSystemPoliciesDir(),
+): Promise<SystemPolicyInspection> {
+  let entries: string[]
+  try {
+    entries = await fs.readdir(dir)
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') {
+      return { status: 'absent', dir }
+    }
+    const detail = error instanceof Error ? error.message : String(error)
+    return { status: 'unreadable', dir, detail }
+  }
+  const tomlFiles = entries.filter(name => name.toLowerCase().endsWith('.toml')).sort()
+  if (tomlFiles.length > 0) {
+    return { status: 'present', dir, tomlFiles }
+  }
+  return { status: 'absent', dir }
+}
+
+export async function assertBoundedPolicyEnforceable(
+  preset: PermissionPreset,
+  systemPoliciesDir?: string,
+): Promise<void> {
+  const inspection = await inspectSystemPoliciesDir(
+    resolveSystemPoliciesDir(process.platform, systemPoliciesDir),
+  )
+  if (inspection.status === 'present') {
+    throw new ExternalAgentDriverError(
+      'unsupported',
+      `Gemini CLI host system policies in \`${inspection.dir}\` (${inspection.tomlFiles.join(', ')}) take admin-tier precedence and cause Gemini CLI to ignore Dim's supplemental --admin-policy; refusing restricted permission preset \`${preset}\``,
+    )
+  }
+  if (inspection.status === 'unreadable') {
+    throw new ExternalAgentDriverError(
+      'unsupported',
+      `Could not inspect Gemini CLI host system policies directory \`${inspection.dir}\` (${inspection.detail}); refusing restricted permission preset \`${preset}\` because Dim cannot verify effective policy enforcement`,
+    )
+  }
 }
 
 export type CliVersionCheck =
