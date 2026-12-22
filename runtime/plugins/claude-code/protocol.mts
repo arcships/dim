@@ -224,23 +224,95 @@ export function mapUserInput(input: UserInput): ClaudeUserContentBlock[] {
   return items
 }
 
+export const FILE_WRITE_TOOLS = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'] as const
+
+export interface ClaudeSettingsConfig {
+  permissions?: {
+    defaultMode?: ClaudePermissionMode
+    deny?: string[]
+  }
+  sandbox?: {
+    enabled: boolean
+    autoAllowBashIfSandboxed: boolean
+    allowUnsandboxedCommands: boolean
+    failIfUnavailable: boolean
+    filesystem?: {
+      denyWrite?: string[]
+    }
+  }
+}
+
 export interface ClaudePermissionMapping {
   permissionMode: ClaudePermissionMode
   allowDangerouslySkipPermissions: boolean
+  settings?: ClaudeSettingsConfig
 }
 
-export function mapPermissionPreset(preset: PermissionPreset): ClaudePermissionMapping {
+export function isFileWriteTool(toolName: string): boolean {
+  const lower = toolName.trim().toLowerCase()
+  return (
+    lower === 'write' ||
+    lower === 'edit' ||
+    lower === 'multiedit' ||
+    lower === 'notebookedit'
+  )
+}
+
+export function extractFileWriteTargetPath(
+  toolName: string,
+  rawInput: Record<string, unknown>,
+): string | undefined {
+  const lower = toolName.trim().toLowerCase()
+  if (lower === 'notebookedit') {
+    return nonEmptyString(rawInput.notebook_path) ?? nonEmptyString(rawInput.file_path)
+  }
+  if (lower === 'write' || lower === 'edit' || lower === 'multiedit') {
+    return nonEmptyString(rawInput.file_path) ?? nonEmptyString(rawInput.path)
+  }
+  return undefined
+}
+
+export function mapPermissionPreset(
+  preset: PermissionPreset,
+  workspacePaths?: readonly string[],
+): ClaudePermissionMapping {
   switch (preset) {
-    case 'read-only':
+    case 'read-only': {
+      const denyWrite = [...new Set((workspacePaths ?? []).filter(entry => entry.length > 0))]
       return {
         permissionMode: 'default',
         allowDangerouslySkipPermissions: false,
+        settings: {
+          permissions: {
+            defaultMode: 'default',
+            deny: [...FILE_WRITE_TOOLS],
+          },
+          sandbox: {
+            enabled: true,
+            autoAllowBashIfSandboxed: false,
+            allowUnsandboxedCommands: false,
+            failIfUnavailable: true,
+            ...(denyWrite.length > 0 ? { filesystem: { denyWrite } } : {}),
+          },
+        },
       }
+    }
     case 'workspace-write':
     case 'auto-review':
       return {
-        permissionMode: 'acceptEdits',
+        permissionMode: 'default',
         allowDangerouslySkipPermissions: false,
+        settings: {
+          permissions: {
+            defaultMode: 'default',
+          },
+          sandbox: {
+            enabled: true,
+            autoAllowBashIfSandboxed: false,
+            allowUnsandboxedCommands: false,
+            failIfUnavailable: true,
+          },
+        },
       }
     case 'full-access':
       return {
@@ -585,6 +657,7 @@ export type MappedPermissionRequest =
       kind: 'prompt'
       toolName: string
       toolUseId?: string
+      blockedPath?: string
       rawInput: Record<string, unknown>
       call: ApprovalCallData
       reason: string
@@ -666,6 +739,7 @@ export function mapPermissionRequest(
       kind: 'prompt',
       toolName,
       toolUseId,
+      blockedPath,
       rawInput,
       call: { name: toolName, input: normalizedInput },
       reason,
@@ -689,6 +763,7 @@ export function mapPermissionRequest(
       kind: 'prompt',
       toolName,
       toolUseId,
+      blockedPath,
       rawInput,
       call: { name: toolName, input: normalizedInput },
       reason,
@@ -713,6 +788,7 @@ export function mapPermissionRequest(
       kind: 'prompt',
       toolName,
       toolUseId,
+      blockedPath,
       rawInput,
       call: { name: toolName, input: normalizedInput },
       reason,
@@ -732,6 +808,7 @@ export function mapPermissionRequest(
       kind: 'prompt',
       toolName,
       toolUseId,
+      blockedPath,
       rawInput,
       call: { name: toolName, input: normalizedInput },
       reason: decisionReason ?? `Approve WebFetch for ${url}`,
@@ -751,6 +828,7 @@ export function mapPermissionRequest(
       kind: 'prompt',
       toolName,
       toolUseId,
+      blockedPath,
       rawInput,
       call: { name: toolName, input: normalizedInput },
       reason: decisionReason ?? `Approve WebSearch for ${query}`,
@@ -774,6 +852,7 @@ export function mapPermissionRequest(
     kind: 'prompt',
     toolName,
     toolUseId,
+    blockedPath,
     rawInput,
     call: { name: toolName, input: normalizedInput },
     reason,

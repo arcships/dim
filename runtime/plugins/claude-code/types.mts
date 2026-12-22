@@ -245,7 +245,7 @@ export interface ExternalTurnSink {
   requestQuestion(request: RequestQuestionRequest): Promise<RequestQuestionReply>
 }
 
-export type ClaudePermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions'
+export type ClaudePermissionMode = 'default' | 'bypassPermissions'
 
 export type ClaudeUserContentBlock =
   | { type: 'text'; text: string }

@@ -1,5 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { classifyProbeError, isRecord, parseCliVersion } from './protocol.mts'
+import {
+  classifyProbeError,
+  isRecord,
+  parseCliVersion,
+  type ClaudeSettingsConfig,
+} from './protocol.mts'
 import {
   ExternalAgentDriverError,
   type ClaudeInitializeResponse,
@@ -233,6 +238,7 @@ export interface ClaudeStartOptions {
   cwd?: string
   permissionMode?: ClaudePermissionMode
   allowDangerouslySkipPermissions?: boolean
+  settings?: ClaudeSettingsConfig
   model?: string
   effort?: string
   resumeSessionId?: string
@@ -252,7 +258,14 @@ export function buildClaudeArgs(options: ClaudeStartOptions): string[] {
     'stdio',
     '--permission-mode',
     options.permissionMode ?? 'default',
+    '--setting-sources',
+    '',
+    '--strict-mcp-config',
+    '--disable-slash-commands',
   ]
+  if (options.settings) {
+    args.push('--settings', JSON.stringify(options.settings))
+  }
   if (options.allowDangerouslySkipPermissions) {
     args.push('--allow-dangerously-skip-permissions')
   }

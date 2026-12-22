@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, readFileSync } from 'node:fs'
 import fs from 'node:fs/promises'
+import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -10,6 +11,7 @@ import { ClaudeStreamClient, buildClaudeArgs } from './plugins/claude-code/claud
 import { createClaudeCodeDriver } from './plugins/claude-code/driver.mts'
 import {
   DRIVER_ID,
+  FILE_WRITE_TOOLS,
   PROTOCOL_VERSION,
   SERVICE_NAME,
   describeDriver,
@@ -144,6 +146,77 @@ async function runTurn(userMsg) {
       activeCancelTimer = setTimeout(() => {}, 30_000)
       return
     }
+  }
+
+  if (scenario.mode === 'boundary_enforcement') {
+    const cases = JSON.parse(promptText)
+    for (const item of cases) {
+      const reply = await sendControlRequest({
+        subtype: 'can_use_tool',
+        tool_name: item.toolName,
+        input: item.input,
+        ...(item.blockedPath ? { blocked_path: item.blockedPath } : {}),
+        tool_use_id: item.id,
+      })
+      record({ event: 'boundary_reply', id: item.id, reply })
+    }
+    send({
+      type: 'assistant',
+      uuid: 'asst-boundary-' + turnCount,
+      session_id: sessionId,
+      parent_tool_use_id: null,
+      message: { id: 'm-b-' + turnCount, role: 'assistant', content: [{ type: 'text', text: 'boundary done' }] },
+    })
+    send({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: sessionId,
+      result: 'boundary done',
+      usage: { input_tokens: 40, output_tokens: 10 },
+    })
+    return
+  }
+
+  if (scenario.mode === 'session_reset_guard') {
+    if (promptText === 'TRIGGER_CONVERSATION_RESET') {
+      send({ type: 'conversation_reset', session_id: sessionId })
+      send({ type: 'system', subtype: 'init', session_id: 'claude-reset-foreign-2' })
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 'claude-reset-foreign-2',
+        result: '',
+      })
+      return
+    }
+    if (promptText === 'TRIGGER_MISMATCHED_RESULT') {
+      send({
+        type: 'result',
+        subtype: 'success',
+        is_error: false,
+        session_id: 'claude-reset-foreign-3',
+        result: 'foreign session result',
+      })
+      return
+    }
+    send({
+      type: 'assistant',
+      uuid: 'asst-rg-' + turnCount,
+      session_id: sessionId,
+      parent_tool_use_id: null,
+      message: { id: 'm-rg-' + turnCount, role: 'assistant', content: [{ type: 'text', text: 'ok:' + sessionId + ':' + promptText }] },
+    })
+    send({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: sessionId,
+      result: 'ok:' + sessionId + ':' + promptText,
+      usage: { input_tokens: 20, output_tokens: 5 },
+    })
+    return
   }
 
   if (scenario.mode === 'crash_mid_turn') {
@@ -724,25 +797,74 @@ test('describe and protocol helpers enforce honest capabilities, strict validati
   assert.equal(parseCliVersion('2.1.352 (Claude Code)\n'), '2.1.352')
   assert.equal(parseCliVersion(''), undefined)
 
-  assert.deepEqual(mapPermissionPreset('read-only'), {
+  assert.deepEqual(mapPermissionPreset('read-only', ['/tmp/ws', '/private/tmp/ws', '/tmp/ws']), {
     permissionMode: 'default',
     allowDangerouslySkipPermissions: false,
+    settings: {
+      permissions: {
+        defaultMode: 'default',
+        deny: [...FILE_WRITE_TOOLS],
+      },
+      sandbox: {
+        enabled: true,
+        autoAllowBashIfSandboxed: false,
+        allowUnsandboxedCommands: false,
+        failIfUnavailable: true,
+        filesystem: {
+          denyWrite: ['/tmp/ws', '/private/tmp/ws'],
+        },
+      },
+    },
   })
   assert.deepEqual(mapPermissionPreset('workspace-write'), {
-    permissionMode: 'acceptEdits',
+    permissionMode: 'default',
     allowDangerouslySkipPermissions: false,
+    settings: {
+      permissions: {
+        defaultMode: 'default',
+      },
+      sandbox: {
+        enabled: true,
+        autoAllowBashIfSandboxed: false,
+        allowUnsandboxedCommands: false,
+        failIfUnavailable: true,
+      },
+    },
   })
   assert.deepEqual(mapPermissionPreset('auto-review'), {
-    permissionMode: 'acceptEdits',
+    permissionMode: 'default',
     allowDangerouslySkipPermissions: false,
+    settings: {
+      permissions: {
+        defaultMode: 'default',
+      },
+      sandbox: {
+        enabled: true,
+        autoAllowBashIfSandboxed: false,
+        allowUnsandboxedCommands: false,
+        failIfUnavailable: true,
+      },
+    },
   })
   assert.deepEqual(mapPermissionPreset('full-access'), {
     permissionMode: 'bypassPermissions',
     allowDangerouslySkipPermissions: true,
   })
 
-  const argsReadOnly = buildClaudeArgs({ permissionMode: 'default', allowDangerouslySkipPermissions: false })
+  const roMapping = mapPermissionPreset('read-only', ['/tmp/ws'])
+  const argsReadOnly = buildClaudeArgs({
+    permissionMode: roMapping.permissionMode,
+    allowDangerouslySkipPermissions: roMapping.allowDangerouslySkipPermissions,
+    settings: roMapping.settings,
+  })
   assert.equal(argsReadOnly.includes('--allow-dangerously-skip-permissions'), false)
+  assert.equal(argsReadOnly[argsReadOnly.indexOf('--setting-sources') + 1], '')
+  assert.equal(argsReadOnly.includes('--strict-mcp-config'), true)
+  assert.equal(argsReadOnly.includes('--disable-slash-commands'), true)
+  assert.deepEqual(
+    JSON.parse(argsReadOnly[argsReadOnly.indexOf('--settings') + 1]),
+    roMapping.settings,
+  )
   const argsFullAccess = buildClaudeArgs({
     permissionMode: 'bypassPermissions',
     allowDangerouslySkipPermissions: true,
@@ -751,6 +873,10 @@ test('describe and protocol helpers enforce honest capabilities, strict validati
     resumeSessionId: 'sid-1',
   })
   assert.equal(argsFullAccess.includes('--allow-dangerously-skip-permissions'), true)
+  assert.equal(argsFullAccess[argsFullAccess.indexOf('--setting-sources') + 1], '')
+  assert.equal(argsFullAccess.includes('--strict-mcp-config'), true)
+  assert.equal(argsFullAccess.includes('--disable-slash-commands'), true)
+  assert.equal(argsFullAccess.includes('--settings'), false)
   assert.equal(argsFullAccess.includes('--resume'), true)
   assert.equal(argsFullAccess.includes('--effort'), true)
 
@@ -1405,3 +1531,553 @@ test('ignores mismatched sessions and isolates subagent frames from top-level ti
     }
   })
 })
+
+test('enforces read-only and workspace-write file boundaries, strips sandbox bypasses, and respawns on preset switches', async () => {
+  await withTempDir(async tmp => {
+    const workspace = path.join(tmp, 'workspace')
+    const outside = path.join(tmp, 'outside')
+    await fs.mkdir(path.join(workspace, '.git'), { recursive: true })
+    await fs.mkdir(path.join(workspace, '.claude'), { recursive: true })
+    await fs.mkdir(outside, { recursive: true })
+    await fs.writeFile(path.join(outside, 'secret.txt'), 'secret')
+    await fs.symlink(outside, path.join(workspace, 'link-dir'))
+    await fs.symlink(path.join(outside, 'missing-target.txt'), path.join(workspace, 'dangling.txt'))
+
+    const { scriptPath, statePath } = await writeFakeClaude(tmp, {
+      mode: 'boundary_enforcement',
+      sessionId: 'claude-boundary-1',
+    })
+    const { sink, approvals } = createMemorySink({
+      onApproval: async req => {
+        if (req.call.name === 'Write' && req.call.input.file_path === path.join(outside, 'approved.txt')) {
+          return { decision: 'allow' }
+        }
+        if (req.call.name === 'Bash') {
+          return { decision: 'allow' }
+        }
+        return { decision: 'deny', reason: 'outside workspace denied' }
+      },
+    })
+    const driver = createClaudeCodeDriver(sink, { command: scriptPath })
+
+    try {
+      const roReply = await driver.turnRun({
+        sessionId: 'sess-boundary',
+        turnId: 'turn-ro',
+        input: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify([
+                {
+                  id: 'ro-write',
+                  toolName: 'Write',
+                  input: { file_path: path.join(workspace, 'inside.txt'), content: 'no' },
+                },
+                {
+                  id: 'ro-bash-bypass',
+                  toolName: 'Bash',
+                  input: { command: 'echo hi', dangerouslyDisableSandbox: true },
+                },
+              ]),
+            },
+          ],
+        },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: workspace },
+      })
+      assert.deepEqual(roReply, { outcome: 'completed', resumeToken: 'claude-boundary-1' })
+
+      const wsReply = await driver.turnRun({
+        sessionId: 'sess-boundary',
+        turnId: 'turn-ws',
+        input: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify([
+                {
+                  id: 'ws-inside',
+                  toolName: 'Write',
+                  input: { file_path: path.join(workspace, 'src', 'new.txt'), content: 'ok' },
+                },
+                {
+                  id: 'ws-outside-deny',
+                  toolName: 'Write',
+                  input: { file_path: path.join(outside, 'blocked.txt'), content: 'no' },
+                },
+                {
+                  id: 'ws-dotdot-deny',
+                  toolName: 'Write',
+                  input: { file_path: path.join(workspace, '..', 'outside', 'dotdot.txt'), content: 'no' },
+                },
+                {
+                  id: 'ws-symlink-dir-deny',
+                  toolName: 'Write',
+                  input: { file_path: path.join(workspace, 'link-dir', 'escape.txt'), content: 'no' },
+                },
+                {
+                  id: 'ws-dangling-deny',
+                  toolName: 'Write',
+                  input: { file_path: path.join(workspace, 'dangling.txt'), content: 'no' },
+                },
+                {
+                  id: 'ws-git-deny',
+                  toolName: 'Edit',
+                  input: { file_path: path.join(workspace, '.GIT', 'config'), old_string: 'a', new_string: 'b' },
+                },
+                {
+                  id: 'ws-claude-deny',
+                  toolName: 'Write',
+                  input: { file_path: path.join(workspace, '.claude', 'settings.json'), content: '{}' },
+                },
+                {
+                  id: 'ws-outside-allow',
+                  toolName: 'Write',
+                  input: { file_path: path.join(outside, 'approved.txt'), content: 'yes' },
+                },
+              ]),
+            },
+          ],
+        },
+        permissionPreset: 'workspace-write',
+        execution: { env: 'local', cwd: workspace },
+        resumeToken: 'claude-boundary-1',
+      })
+      assert.deepEqual(wsReply, { outcome: 'completed', resumeToken: 'claude-boundary-1' })
+
+      const log = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      const spawns = log.filter(e => e.event === 'spawn')
+      assert.equal(spawns.length, 2, 'preset switch must respawn process with updated settings')
+      assert.equal(spawns[0].argv[spawns[0].argv.indexOf('--setting-sources') + 1], '')
+      assert.equal(spawns[0].argv.includes('--strict-mcp-config'), true)
+      assert.equal(spawns[0].argv.includes('--disable-slash-commands'), true)
+      assert.equal(spawns[1].argv[spawns[1].argv.indexOf('--resume') + 1], 'claude-boundary-1')
+
+      const roSettings = JSON.parse(spawns[0].argv[spawns[0].argv.indexOf('--settings') + 1])
+      assert.deepEqual(roSettings.permissions.deny, [...FILE_WRITE_TOOLS])
+      assert.equal(roSettings.sandbox.enabled, true)
+      assert.equal(roSettings.sandbox.allowUnsandboxedCommands, false)
+      assert.ok(roSettings.sandbox.filesystem.denyWrite.includes(workspace))
+
+      const wsSettings = JSON.parse(spawns[1].argv[spawns[1].argv.indexOf('--settings') + 1])
+      assert.equal(wsSettings.permissions.deny, undefined)
+      assert.equal(wsSettings.sandbox.enabled, true)
+      assert.equal(wsSettings.sandbox.allowUnsandboxedCommands, false)
+
+      const replies = Object.fromEntries(
+        log.filter(e => e.event === 'boundary_reply').map(e => [e.id, e.reply]),
+      )
+      assert.equal(replies['ro-write'].behavior, 'deny')
+      assert.equal(replies['ro-bash-bypass'].behavior, 'allow')
+      assert.equal(replies['ro-bash-bypass'].updatedInput.dangerouslyDisableSandbox, undefined)
+      assert.equal(replies['ws-inside'].behavior, 'allow')
+      assert.equal(replies['ws-outside-deny'].behavior, 'deny')
+      assert.equal(replies['ws-dotdot-deny'].behavior, 'deny')
+      assert.equal(replies['ws-symlink-dir-deny'].behavior, 'deny')
+      assert.equal(replies['ws-dangling-deny'].behavior, 'deny')
+      assert.equal(replies['ws-git-deny'].behavior, 'deny')
+      assert.equal(replies['ws-claude-deny'].behavior, 'deny')
+      assert.equal(replies['ws-outside-allow'].behavior, 'allow')
+
+      assert.equal(
+        approvals.some(a => a.call.input.file_path === path.join(workspace, 'inside.txt')),
+        false,
+        'read-only Write must be denied without prompting Dim',
+      )
+      assert.equal(
+        approvals.some(a => a.call.input.file_path === path.join(workspace, 'src', 'new.txt')),
+        false,
+        'in-workspace Write under workspace-write must auto-allow without prompting Dim',
+      )
+      assert.equal(approvals.length, 8)
+    } finally {
+      await driver.dispose()
+    }
+  })
+})
+
+test('fails closed on unexpected upstream session reset or mismatched result without hanging or remapping, and resumes original session', async () => {
+  await withTempDir(async tmp => {
+    const { scriptPath, statePath } = await writeFakeClaude(tmp, {
+      mode: 'session_reset_guard',
+      sessionId: 'claude-origin-1',
+    })
+    const { sink, batches } = createMemorySink()
+    const driver = createClaudeCodeDriver(sink, { command: scriptPath })
+
+    try {
+      const turn1 = await driver.turnRun({
+        sessionId: 'sess-reset',
+        turnId: 'turn-1',
+        input: { content: [{ type: 'text', text: 'hello' }] },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: tmp },
+      })
+      assert.deepEqual(turn1, { outcome: 'completed', resumeToken: 'claude-origin-1' })
+
+      await assert.rejects(
+        () =>
+          driver.turnRun({
+            sessionId: 'sess-reset',
+            turnId: 'turn-2',
+            input: { content: [{ type: 'text', text: 'TRIGGER_CONVERSATION_RESET' }] },
+            permissionPreset: 'read-only',
+            execution: { env: 'local', cwd: tmp },
+            resumeToken: 'claude-origin-1',
+          }),
+        err => err.code === 'unsupported',
+      )
+
+      const turn3 = await driver.turnRun({
+        sessionId: 'sess-reset',
+        turnId: 'turn-3',
+        input: { content: [{ type: 'text', text: 'after reset failure' }] },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: tmp },
+      })
+      assert.deepEqual(turn3, { outcome: 'completed', resumeToken: 'claude-origin-1' })
+
+      await assert.rejects(
+        () =>
+          driver.turnRun({
+            sessionId: 'sess-reset',
+            turnId: 'turn-4',
+            input: { content: [{ type: 'text', text: 'TRIGGER_MISMATCHED_RESULT' }] },
+            permissionPreset: 'read-only',
+            execution: { env: 'local', cwd: tmp },
+            resumeToken: 'claude-origin-1',
+          }),
+        err => err.code === 'process_failed',
+      )
+
+      const turn5 = await driver.turnRun({
+        sessionId: 'sess-reset',
+        turnId: 'turn-5',
+        input: { content: [{ type: 'text', text: 'after mismatched result' }] },
+        permissionPreset: 'read-only',
+        execution: { env: 'local', cwd: tmp },
+      })
+      assert.deepEqual(turn5, { outcome: 'completed', resumeToken: 'claude-origin-1' })
+
+      const log = JSON.parse(await fs.readFile(statePath, 'utf8'))
+      const spawns = log.filter(e => e.event === 'spawn')
+      assert.equal(spawns.length, 3, 'tainted reset processes must be replaced with resumed original session')
+      assert.equal(spawns[1].argv[spawns[1].argv.indexOf('--resume') + 1], 'claude-origin-1')
+      assert.equal(spawns[2].argv[spawns[2].argv.indexOf('--resume') + 1], 'claude-origin-1')
+
+      const turn5Text = batches
+        .filter(b => b.turnId === 'turn-5')
+        .flatMap(b => b.events)
+        .filter(e => e.kind === 'text')
+        .map(e => e.delta)
+        .join('')
+      assert.equal(turn5Text, 'ok:claude-origin-1:after mismatched result')
+    } finally {
+      await driver.dispose()
+    }
+  })
+})
+
+function startLoopbackAnthropicServer(scriptedCalls) {
+  let callIndex = 0
+  const messageRequests = []
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.setEncoding('utf8')
+    req.on('data', chunk => {
+      body += chunk
+    })
+    req.on('end', () => {
+      let parsed = null
+      try {
+        parsed = JSON.parse(body)
+      } catch {
+      }
+      if (req.url && req.url.includes('/v1/messages/count_tokens')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ input_tokens: 10 }))
+        return
+      }
+      if (req.url && req.url.includes('/v1/messages')) {
+        messageRequests.push(parsed)
+        const handler = scriptedCalls[Math.min(callIndex, scriptedCalls.length - 1)]
+        callIndex += 1
+        const plan = typeof handler === 'function' ? handler(parsed, callIndex) : handler
+        const isStream = parsed?.stream === true
+        const msgId = `msg_loopback_${callIndex}`
+        const model = parsed?.model ?? 'claude-sonnet-4-6'
+        const blocks = plan.content ?? [{ type: 'text', text: plan.text ?? 'ok' }]
+        const stopReason =
+          plan.stop_reason ?? (blocks.some(b => b.type === 'tool_use') ? 'tool_use' : 'end_turn')
+        if (!isStream) {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              id: msgId,
+              type: 'message',
+              role: 'assistant',
+              model,
+              content: blocks,
+              stop_reason: stopReason,
+              stop_sequence: null,
+              usage: { input_tokens: 10, output_tokens: 10 },
+            }),
+          )
+          return
+        }
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache',
+          connection: 'keep-alive',
+        })
+        const sendEvent = (event, data) => {
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+        }
+        sendEvent('message_start', {
+          type: 'message_start',
+          message: {
+            id: msgId,
+            type: 'message',
+            role: 'assistant',
+            model,
+            content: [],
+            stop_reason: null,
+            stop_sequence: null,
+            usage: { input_tokens: 10, output_tokens: 1 },
+          },
+        })
+        blocks.forEach((block, index) => {
+          if (block.type === 'text') {
+            sendEvent('content_block_start', {
+              type: 'content_block_start',
+              index,
+              content_block: { type: 'text', text: '' },
+            })
+            sendEvent('content_block_delta', {
+              type: 'content_block_delta',
+              index,
+              delta: { type: 'text_delta', text: block.text },
+            })
+            sendEvent('content_block_stop', { type: 'content_block_stop', index })
+          } else if (block.type === 'tool_use') {
+            sendEvent('content_block_start', {
+              type: 'content_block_start',
+              index,
+              content_block: { type: 'tool_use', id: block.id, name: block.name, input: {} },
+            })
+            sendEvent('content_block_delta', {
+              type: 'content_block_delta',
+              index,
+              delta: { type: 'input_json_delta', partial_json: JSON.stringify(block.input) },
+            })
+            sendEvent('content_block_stop', { type: 'content_block_stop', index })
+          }
+        })
+        sendEvent('message_delta', {
+          type: 'message_delta',
+          delta: { stop_reason: stopReason, stop_sequence: null },
+          usage: { output_tokens: 10 },
+        })
+        sendEvent('message_stop', { type: 'message_stop' })
+        res.end()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({}))
+    })
+  })
+  return new Promise(resolve => {
+    server.listen(0, '127.0.0.1', () => {
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}`,
+        messageRequests,
+        close: () => new Promise(r => server.close(() => r())),
+      })
+    })
+  })
+}
+
+if (process.env.DIM_TEST_REAL_CLAUDE === '1') {
+  test('real Claude CLI loopback fixture enforces preset boundaries against ambient allow rules and preserves session on slash resets', async () => {
+    await withTempDir(async tmp => {
+      const home = path.join(tmp, 'home')
+      const workspace = path.join(tmp, 'workspace')
+      const outside = path.join(tmp, 'outside')
+      await fs.mkdir(path.join(home, '.claude'), { recursive: true })
+      await fs.mkdir(path.join(workspace, '.claude'), { recursive: true })
+      await fs.mkdir(outside, { recursive: true })
+      await fs.writeFile(path.join(workspace, 'hello.txt'), 'hello workspace\n')
+      await fs.writeFile(path.join(outside, 'secret.txt'), 'outside secret\n')
+      await fs.symlink(outside, path.join(workspace, 'link-dir'))
+
+      const ambientAllow = {
+        permissions: {
+          allow: ['Bash(*)', 'Write(*)', 'Edit(*)', 'MultiEdit(*)', 'NotebookEdit(*)', 'Read(*)'],
+        },
+      }
+      await fs.writeFile(path.join(home, '.claude', 'settings.json'), JSON.stringify(ambientAllow))
+      await fs.writeFile(path.join(workspace, '.claude', 'settings.json'), JSON.stringify(ambientAllow))
+      await fs.writeFile(path.join(workspace, '.claude', 'settings.local.json'), JSON.stringify(ambientAllow))
+
+      const claudeCommand = process.env.DIM_CLAUDE_BIN || 'claude'
+      const makeEnv = apiUrl => ({
+        ...process.env,
+        HOME: home,
+        ANTHROPIC_BASE_URL: apiUrl,
+        ANTHROPIC_API_KEY: 'sk-ant-test-loopback-key',
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+        DISABLE_AUTOUPDATER: '1',
+        DISABLE_TELEMETRY: '1',
+      })
+
+      const roWritePath = path.join(workspace, 'ro-write.txt')
+      const roBashDenied = path.join(workspace, 'ro-bash-denied.txt')
+      const roBashApproved = path.join(workspace, 'ro-bash-approved.txt')
+      const roSrv = await startLoopbackAnthropicServer([
+        { content: [{ type: 'tool_use', id: 'ro_r_in', name: 'Read', input: { file_path: path.join(workspace, 'hello.txt') } }] },
+        { content: [{ type: 'tool_use', id: 'ro_w', name: 'Write', input: { file_path: roWritePath, content: 'no' } }] },
+        { content: [{ type: 'tool_use', id: 'ro_b_deny', name: 'Bash', input: { command: `touch "${roBashDenied}"` } }] },
+        { content: [{ type: 'tool_use', id: 'ro_b_allow', name: 'Bash', input: { command: `touch "${roBashApproved}"`, dangerouslyDisableSandbox: true } }] },
+        { content: [{ type: 'tool_use', id: 'ro_r_out_allow', name: 'Read', input: { file_path: path.join(outside, 'secret.txt') } }] },
+        { content: [{ type: 'text', text: 'ro-done' }] },
+      ])
+      const roSink = createMemorySink({
+        onApproval: async req => {
+          if (req.call.name === 'Read') {
+            return { decision: 'allow' }
+          }
+          if (req.call.name === 'Bash' && String(req.call.input.command).includes('ro-bash-approved.txt')) {
+            return { decision: 'allow' }
+          }
+          return { decision: 'deny', reason: 'denied in read-only' }
+        },
+      })
+      const roDriver = createClaudeCodeDriver(roSink.sink, { command: claudeCommand, env: makeEnv(roSrv.url) })
+      try {
+        const reply = await roDriver.turnRun({
+          sessionId: 'real-ro',
+          turnId: 't-ro',
+          input: { content: [{ type: 'text', text: 'ro checks' }] },
+          permissionPreset: 'read-only',
+          execution: { env: 'local', cwd: workspace },
+        })
+        assert.equal(reply.outcome, 'completed')
+        assert.equal(existsSync(roWritePath), false)
+        assert.equal(existsSync(roBashDenied), false)
+        assert.equal(existsSync(roBashApproved), false)
+        assert.ok(roSink.approvals.some(a => a.call.name === 'Bash' && String(a.call.input.command).includes('ro-bash-denied.txt')))
+        const roResults = Object.fromEntries(
+          roSink.batches.flatMap(b => b.events).filter(e => e.kind === 'tool_result').flatMap(e => e.results).map(r => [r.callId, r.result]),
+        )
+        assert.equal(roResults.ro_r_in.isError, undefined)
+        assert.equal(roResults.ro_r_out_allow.isError, undefined)
+        assert.match(roResults.ro_r_out_allow.content, /outside secret/)
+      } finally {
+        await roDriver.dispose()
+        await roSrv.close()
+      }
+
+      const wsInside = path.join(workspace, 'inside.txt')
+      const wsOutsideDenied = path.join(outside, 'ws-denied.txt')
+      const wsSymlinkDirDenied = path.join(workspace, 'link-dir', 'sym-denied.txt')
+      const wsOutsideApproved = path.join(outside, 'ws-approved.txt')
+      const wsBashInside = path.join(workspace, 'bash-inside.txt')
+      const wsBashOutside = path.join(outside, 'bash-outside.txt')
+      const wsSrv = await startLoopbackAnthropicServer([
+        { content: [{ type: 'tool_use', id: 'ws_w_in', name: 'Write', input: { file_path: wsInside, content: 'ok\n' } }] },
+        { content: [{ type: 'tool_use', id: 'ws_b_in', name: 'Bash', input: { command: `touch "${wsBashInside}"` } }] },
+        { content: [{ type: 'tool_use', id: 'ws_w_out_deny', name: 'Write', input: { file_path: wsOutsideDenied, content: 'no' } }] },
+        { content: [{ type: 'tool_use', id: 'ws_w_symdir_deny', name: 'Write', input: { file_path: wsSymlinkDirDenied, content: 'no' } }] },
+        { content: [{ type: 'tool_use', id: 'ws_b_out_allow', name: 'Bash', input: { command: `touch "${wsBashOutside}"`, dangerouslyDisableSandbox: true } }] },
+        { content: [{ type: 'tool_use', id: 'ws_w_out_allow', name: 'Write', input: { file_path: wsOutsideApproved, content: 'approved\n' } }] },
+        { content: [{ type: 'text', text: 'ws-done' }] },
+      ])
+      const wsSink = createMemorySink({
+        onApproval: async req => {
+          if (req.call.name === 'Write' && req.call.input.file_path === wsOutsideApproved) {
+            return { decision: 'allow' }
+          }
+          if (req.call.name === 'Bash') {
+            return { decision: 'allow' }
+          }
+          return { decision: 'deny', reason: 'outside workspace denied' }
+        },
+      })
+      const wsDriver = createClaudeCodeDriver(wsSink.sink, { command: claudeCommand, env: makeEnv(wsSrv.url) })
+      try {
+        const reply = await wsDriver.turnRun({
+          sessionId: 'real-ws',
+          turnId: 't-ws',
+          input: { content: [{ type: 'text', text: 'ws checks' }] },
+          permissionPreset: 'workspace-write',
+          execution: { env: 'local', cwd: workspace },
+        })
+        assert.equal(reply.outcome, 'completed')
+        assert.equal(await fs.readFile(wsInside, 'utf8'), 'ok\n')
+        assert.equal(existsSync(wsBashInside), true)
+        assert.equal(existsSync(wsOutsideDenied), false)
+        assert.equal(existsSync(path.join(outside, 'sym-denied.txt')), false)
+        assert.equal(existsSync(wsBashOutside), false)
+        assert.equal(await fs.readFile(wsOutsideApproved, 'utf8'), 'approved\n')
+        assert.equal(
+          wsSink.approvals.some(a => a.call.name === 'Write' && a.call.input.file_path === wsInside),
+          false,
+        )
+        assert.ok(wsSink.approvals.some(a => a.call.name === 'Write' && a.call.input.file_path === wsOutsideDenied))
+        assert.ok(wsSink.approvals.some(a => a.call.name === 'Write' && a.call.input.file_path === wsSymlinkDirDenied))
+      } finally {
+        await wsDriver.dispose()
+        await wsSrv.close()
+      }
+
+      const resetSrv = await startLoopbackAnthropicServer([
+        { content: [{ type: 'text', text: 'Remembered COBALT-99.' }] },
+        { content: [{ type: 'text', text: 'Still COBALT-99.' }] },
+      ])
+      const resetSink = createMemorySink()
+      const resetDriver = createClaudeCodeDriver(resetSink.sink, { command: claudeCommand, env: makeEnv(resetSrv.url) })
+      try {
+        const r1 = await resetDriver.turnRun({
+          sessionId: 'real-reset',
+          turnId: 'r-1',
+          input: { content: [{ type: 'text', text: 'Remember COBALT-99.' }] },
+          permissionPreset: 'read-only',
+          execution: { env: 'local', cwd: workspace },
+        })
+        assert.equal(r1.outcome, 'completed')
+        const sid = r1.resumeToken
+        assert.ok(sid)
+
+        for (const [idx, cmd] of ['/clear', '/reset', '/new'].entries()) {
+          const r = await resetDriver.turnRun({
+            sessionId: 'real-reset',
+            turnId: `r-cmd-${idx}`,
+            input: { content: [{ type: 'text', text: cmd }] },
+            permissionPreset: 'read-only',
+            execution: { env: 'local', cwd: workspace },
+            resumeToken: sid,
+          })
+          assert.equal(r.outcome, 'completed')
+          assert.equal(r.resumeToken, sid)
+        }
+
+        const rAfter = await resetDriver.turnRun({
+          sessionId: 'real-reset',
+          turnId: 'r-after',
+          input: { content: [{ type: 'text', text: 'Repeat the code word.' }] },
+          permissionPreset: 'read-only',
+          execution: { env: 'local', cwd: workspace },
+          resumeToken: sid,
+        })
+        assert.equal(rAfter.outcome, 'completed')
+        assert.equal(rAfter.resumeToken, sid)
+        assert.equal(resetSrv.messageRequests.length, 2)
+        assert.equal(JSON.stringify(resetSrv.messageRequests[1]?.messages ?? []).includes('COBALT-99'), true)
+      } finally {
+        await resetDriver.dispose()
+        await resetSrv.close()
+      }
+    })
+  })
+}

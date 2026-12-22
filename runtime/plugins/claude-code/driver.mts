@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import {
   ClaudeStreamClient,
   readAuthStatus,
@@ -8,9 +10,11 @@ import {
   buildToolStepFacts,
   classifyProbeError,
   describeDriver,
+  extractFileWriteTargetPath,
   extractTurnUsage,
   formatDenialMessage,
   hasSecretQuestion,
+  isFileWriteTool,
   isRecord,
   mapClaudeErrorToDriverError,
   mapClaudeModels,
@@ -21,6 +25,7 @@ import {
   mapUserInput,
   toJsonObject,
   validateTurnRequest,
+  type ClaudeSettingsConfig,
 } from './protocol.mts'
 import {
   ExternalAgentDriverError,
@@ -33,6 +38,7 @@ import {
   type ExternalStepFact,
   type ExternalTurnSink,
   type JsonObject,
+  type PermissionPreset,
   type ProbeReply,
   type ProbeRequest,
   type SessionCloseReply,
@@ -42,6 +48,7 @@ import {
 } from './types.mts'
 
 const INTERRUPT_GRACE_MS = 5_000
+const PROTECTED_WORKSPACE_ROOT_SEGMENTS = new Set(['.git', '.claude'])
 
 interface ActiveTurnControl {
   cancel: () => void
@@ -52,8 +59,7 @@ interface ClientProcessState {
   client: ClaudeStreamClient
   claudeSessionId: string | null
   cwd: string
-  permissionMode: ClaudePermissionMode
-  allowDangerouslySkipPermissions: boolean
+  permissionPreset: PermissionPreset
   model?: string
   effort?: string
   lastCumulativeUsage: ClaudeUsageTotals | null
@@ -61,6 +67,7 @@ interface ClientProcessState {
 
 interface SessionRuntime {
   process: ClientProcessState | null
+  lastClaudeSessionId: string | null
   activeTurn: ActiveTurnControl | null
   closing: boolean
 }
@@ -100,6 +107,124 @@ function isTurnInactiveError(error: unknown): boolean {
 
 function trimmedOptional(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+}
+
+async function resolveWorkspacePaths(cwd: string): Promise<string[]> {
+  const paths = [cwd]
+  try {
+    const real = await fs.realpath(cwd)
+    if (real && !paths.includes(real)) {
+      paths.push(real)
+    }
+  } catch {
+  }
+  return paths
+}
+
+async function canonicalizePathWithMissingTail(
+  cwd: string,
+  rawTarget: string,
+): Promise<string | null> {
+  const resolved = path.resolve(cwd, rawTarget)
+  const missingSegments: string[] = []
+  let current = resolved
+  while (true) {
+    try {
+      const real = await fs.realpath(current)
+      return missingSegments.length === 0
+        ? real
+        : path.join(real, ...missingSegments.reverse())
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') {
+        return null
+      }
+      try {
+        await fs.lstat(current)
+        return null
+      } catch (lstatError) {
+        const lstatCode = (lstatError as NodeJS.ErrnoException).code
+        if (lstatCode !== 'ENOENT' && lstatCode !== 'ENOTDIR') {
+          return null
+        }
+      }
+      const parent = path.dirname(current)
+      if (parent === current) {
+        return null
+      }
+      missingSegments.push(path.basename(current))
+      current = parent
+    }
+  }
+}
+
+function isWithinWritableWorkspace(canonicalWorkspace: string, canonicalTarget: string): boolean {
+  const rel = path.relative(canonicalWorkspace, canonicalTarget)
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+    return false
+  }
+  const firstSegment = rel.split(path.sep)[0].toLowerCase()
+  return !PROTECTED_WORKSPACE_ROOT_SEGMENTS.has(firstSegment)
+}
+
+async function canAutoAllowWorkspaceWrite(
+  cwd: string,
+  toolName: string,
+  rawInput: Record<string, unknown>,
+  blockedPath?: string,
+): Promise<boolean> {
+  if (!isFileWriteTool(toolName)) {
+    return false
+  }
+  const targetPath = extractFileWriteTargetPath(toolName, rawInput)
+  if (!targetPath) {
+    return false
+  }
+  let canonicalWorkspace: string
+  try {
+    canonicalWorkspace = await fs.realpath(cwd)
+  } catch {
+    return false
+  }
+  const canonicalTarget = await canonicalizePathWithMissingTail(cwd, targetPath)
+  if (!canonicalTarget || !isWithinWritableWorkspace(canonicalWorkspace, canonicalTarget)) {
+    return false
+  }
+  if (blockedPath) {
+    const canonicalBlocked = await canonicalizePathWithMissingTail(cwd, blockedPath)
+    if (!canonicalBlocked || !isWithinWritableWorkspace(canonicalWorkspace, canonicalBlocked)) {
+      return false
+    }
+  }
+  return true
+}
+
+function sanitizeApprovedInput(
+  preset: PermissionPreset,
+  toolName: string,
+  rawInput: Record<string, unknown>,
+): Record<string, unknown> {
+  const lower = toolName.toLowerCase()
+  if (
+    preset !== 'full-access' &&
+    (lower === 'bash' || lower === 'powershell') &&
+    'dangerouslyDisableSandbox' in rawInput
+  ) {
+    const rest = { ...rawInput }
+    delete rest.dangerouslyDisableSandbox
+    return rest
+  }
+  return rawInput
+}
+
+function isSessionResetMessage(msg: Record<string, unknown>): boolean {
+  if (msg.type === 'conversation_reset') {
+    return true
+  }
+  return (
+    msg.type === 'system' &&
+    (msg.subtype === 'conversation_reset' || msg.subtype === 'session_reset')
+  )
 }
 
 function accountIndicatesUnauthenticated(account: unknown): boolean {
@@ -152,8 +277,10 @@ export function createClaudeCodeDriver(
     session: SessionRuntime,
     params: {
       cwd: string
+      permissionPreset: PermissionPreset
       permissionMode: ClaudePermissionMode
       allowDangerouslySkipPermissions: boolean
+      settings?: ClaudeSettingsConfig
       model?: string
       effort?: string
       resumeSessionId?: string
@@ -165,6 +292,7 @@ export function createClaudeCodeDriver(
       cwd: params.cwd,
       permissionMode: params.permissionMode,
       allowDangerouslySkipPermissions: params.allowDangerouslySkipPermissions,
+      settings: params.settings,
       model: params.model,
       effort: params.effort,
       resumeSessionId: params.resumeSessionId,
@@ -173,8 +301,7 @@ export function createClaudeCodeDriver(
       client,
       claudeSessionId: params.resumeSessionId ?? null,
       cwd: params.cwd,
-      permissionMode: params.permissionMode,
-      allowDangerouslySkipPermissions: params.allowDangerouslySkipPermissions,
+      permissionPreset: params.permissionPreset,
       model: params.model,
       effort: params.effort,
       lastCumulativeUsage: null,
@@ -192,7 +319,8 @@ export function createClaudeCodeDriver(
     session: SessionRuntime,
     request: TurnRunRequest,
   ): Promise<ClientProcessState> {
-    const permissions = mapPermissionPreset(request.permissionPreset)
+    const workspacePaths = await resolveWorkspacePaths(request.execution.cwd)
+    const permissions = mapPermissionPreset(request.permissionPreset, workspacePaths)
     const model = trimmedOptional(request.modelId)
     const effort = trimmedOptional(request.reasoningEffort)
     const requestedResume = trimmedOptional(request.resumeToken)
@@ -202,24 +330,13 @@ export function createClaudeCodeDriver(
       existing !== null &&
       existing.client.isAlive() &&
       existing.cwd === request.execution.cwd &&
+      existing.permissionPreset === request.permissionPreset &&
       existing.effort === effort &&
-      existing.allowDangerouslySkipPermissions === permissions.allowDangerouslySkipPermissions &&
       (!requestedResume || existing.claudeSessionId === requestedResume)
 
     if (canReuseExisting) {
       let updatedInPlace = true
-      if (existing.permissionMode !== permissions.permissionMode) {
-        try {
-          await existing.client.sendControlRequest({
-            subtype: 'set_permission_mode',
-            mode: permissions.permissionMode,
-          })
-          existing.permissionMode = permissions.permissionMode
-        } catch {
-          updatedInPlace = false
-        }
-      }
-      if (updatedInPlace && existing.model !== model && model !== undefined) {
+      if (existing.model !== model && model !== undefined) {
         try {
           await existing.client.sendControlRequest({
             subtype: 'set_model',
@@ -229,7 +346,7 @@ export function createClaudeCodeDriver(
         } catch {
           updatedInPlace = false
         }
-      } else if (updatedInPlace && existing.model !== model && model === undefined) {
+      } else if (existing.model !== model && model === undefined) {
         updatedInPlace = false
       }
       if (updatedInPlace) {
@@ -237,7 +354,8 @@ export function createClaudeCodeDriver(
       }
     }
 
-    const resumeSessionId = requestedResume ?? existing?.claudeSessionId ?? undefined
+    const resumeSessionId =
+      requestedResume ?? existing?.claudeSessionId ?? session.lastClaudeSessionId ?? undefined
     if (existing) {
       if (session.process === existing) {
         session.process = null
@@ -247,8 +365,10 @@ export function createClaudeCodeDriver(
 
     return await spawnProcess(session, {
       cwd: request.execution.cwd,
+      permissionPreset: request.permissionPreset,
       permissionMode: permissions.permissionMode,
       allowDangerouslySkipPermissions: permissions.allowDangerouslySkipPermissions,
+      settings: permissions.settings,
       model,
       effort,
       resumeSessionId,
@@ -346,6 +466,7 @@ export function createClaudeCodeDriver(
       if (!session) {
         session = {
           process: null,
+          lastClaudeSessionId: null,
           activeTurn: null,
           closing: false,
         }
@@ -369,7 +490,7 @@ export function createClaudeCodeDriver(
       let finished = false
       let phase: TurnPhase = 'idle'
       let activeClaudeSessionId: string | null =
-        requestedResume ?? session.process?.claudeSessionId ?? null
+        requestedResume ?? session.process?.claudeSessionId ?? session.lastClaudeSessionId ?? null
       let proc: ClientProcessState | null = null
       let cancelInterruptSent = false
       let cancelForceTimer: NodeJS.Timeout | undefined
@@ -542,11 +663,20 @@ export function createClaudeCodeDriver(
 
         const captureSessionId = (rawSessionId: unknown) => {
           const sid = trimmedOptional(rawSessionId)
-          if (sid && !activeClaudeSessionId) {
+          if (!sid) {
+            return
+          }
+          if (!activeClaudeSessionId) {
             activeClaudeSessionId = sid
             activeProc.claudeSessionId = sid
-          } else if (sid && activeProc.claudeSessionId === null) {
-            activeProc.claudeSessionId = sid
+            session.lastClaudeSessionId = sid
+          } else if (sid === activeClaudeSessionId) {
+            if (activeProc.claudeSessionId === null) {
+              activeProc.claudeSessionId = sid
+            }
+            if (session.lastClaudeSessionId === null) {
+              session.lastClaudeSessionId = sid
+            }
           }
         }
 
@@ -555,11 +685,43 @@ export function createClaudeCodeDriver(
           return sid !== undefined && activeClaudeSessionId !== null && sid !== activeClaudeSessionId
         }
 
+        const detachTaintedProcess = () => {
+          if (session.process === activeProc) {
+            session.process = null
+          }
+          void activeProc.client.close()
+        }
+
         const handleMessage = (msg: Record<string, unknown>) => {
           if (finished) {
             return
           }
+          if (isSessionResetMessage(msg)) {
+            if (phase === 'active') {
+              detachTaintedProcess()
+              failWith(
+                new ExternalAgentDriverError(
+                  'unsupported',
+                  'Claude Code CLI attempted to reset the external session, which is managed by Dim',
+                ),
+              )
+            }
+            return
+          }
           if (isMismatchedSession(msg)) {
+            const incomingSessionId = trimmedOptional(msg.session_id)
+            if (
+              phase === 'active' &&
+              (msg.type === 'result' || (msg.type === 'system' && msg.subtype === 'init'))
+            ) {
+              detachTaintedProcess()
+              failWith(
+                new ExternalAgentDriverError(
+                  'process_failed',
+                  `Claude Code CLI switched session identity from \`${activeClaudeSessionId}\` to \`${incomingSessionId}\``,
+                ),
+              )
+            }
             return
           }
           captureSessionId(msg.session_id)
@@ -907,6 +1069,49 @@ export function createClaudeCodeDriver(
             })
           }
 
+          if (request.permissionPreset === 'read-only' && isFileWriteTool(mapped.toolName)) {
+            const reason = 'File writes are not allowed in read-only mode'
+            if (mapped.toolUseId) {
+              denialReasons.set(mapped.toolUseId, reason)
+            }
+            activeClient.sendControlSuccess(requestId, {
+              behavior: 'deny',
+              message: reason,
+            })
+            return
+          }
+
+          if (
+            (request.permissionPreset === 'workspace-write' ||
+              request.permissionPreset === 'auto-review') &&
+            isFileWriteTool(mapped.toolName)
+          ) {
+            const allowedInWorkspace = await canAutoAllowWorkspaceWrite(
+              request.execution.cwd,
+              mapped.toolName,
+              mapped.rawInput,
+              mapped.blockedPath,
+            )
+            if (finished) {
+              return
+            }
+            if (cancelled) {
+              activeClient.sendControlSuccess(requestId, {
+                behavior: 'deny',
+                message: 'Turn was cancelled.',
+                interrupt: true,
+              })
+              return
+            }
+            if (allowedInWorkspace) {
+              activeClient.sendControlSuccess(requestId, {
+                behavior: 'allow',
+                updatedInput: mapped.rawInput,
+              })
+              return
+            }
+          }
+
           try {
             await commitQueue
             const reply = await sink.requestApproval({
@@ -929,7 +1134,11 @@ export function createClaudeCodeDriver(
             if (reply.decision === 'allow') {
               activeClient.sendControlSuccess(requestId, {
                 behavior: 'allow',
-                updatedInput: mapped.rawInput,
+                updatedInput: sanitizeApprovedInput(
+                  request.permissionPreset,
+                  mapped.toolName,
+                  mapped.rawInput,
+                ),
               })
               return
             }
