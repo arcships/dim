@@ -846,6 +846,7 @@ impl Connection {
                                                 "session.history",
                                                 "session.branches",
                                                 "session.branch.get",
+                                                "session.branch.rename",
                                                 "session.model.get",
                                                 "session.turn.get",
                                                 "session.turn.get.inputId",
@@ -1569,6 +1570,7 @@ impl Connection {
                     | Call::HistoryDetail(_)
                     | Call::Branches(_)
                     | Call::BranchGet(_)
+                    | Call::BranchRename(_)
                     | Call::ModelGet(_)
                     | Call::Keys(_)
                     | Call::AttentionList(_)
@@ -1697,6 +1699,12 @@ impl Connection {
             }
             Call::Branches(p) => (Some(&p.session_id), None),
             Call::BranchGet(p) => {
+                if p.branch_id.is_empty() {
+                    return Err(RpcError::invalid("branchId must not be empty"));
+                }
+                (Some(&p.session_id), None)
+            }
+            Call::BranchRename(p) => {
                 if p.branch_id.is_empty() {
                     return Err(RpcError::invalid("branchId must not be empty"));
                 }
@@ -4335,6 +4343,7 @@ impl RpcService {
             Call::HistoryDetail(p) => Some(&p.session_id),
             Call::Branches(p) => Some(&p.session_id),
             Call::BranchGet(p) => Some(&p.session_id),
+            Call::BranchRename(p) => Some(&p.session_id),
             Call::ModelGet(p) => Some(&p.session_id),
             Call::Keys(p) => Some(&p.session_id),
             Call::Stop(p) => Some(&p.session_id),
@@ -4792,6 +4801,7 @@ impl RpcService {
             },
             Call::Branches(params) => connection.branches(self, params).await,
             Call::BranchGet(params) => connection.branch_get(self, params).await,
+            Call::BranchRename(params) => connection.branch_rename(self, params).await,
             Call::ModelGet(params) => connection.model_get(self, params).await,
             Call::Keys(params) => connection.keys(self, params).await,
             Call::Stop(params) => match connection.session(self, &params.session_id) {
