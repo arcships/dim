@@ -1224,8 +1224,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter resume · Ctrl+R refresh · Esc back" => "Enter 再開 · Ctrl+R 更新 · Esc 戻る",
         "Sessions · Live now ({count})" => "セッション · 実行中 ({count})",
         "Ctrl+P type a path" => "Ctrl+P パスを入力",
-        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter 開く · Ctrl+S ここで開始 · Ctrl+P パスを入力 · Esc 戻る",
-        "Enter open · Ctrl+P type a path · Esc back" => "Enter 開く · Ctrl+P パスを入力 · Esc 戻る",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => {
+            "Enter 開く · Ctrl+S ここで開始 · Ctrl+P パスを入力 · Esc 戻る"
+        }
+        "Enter open · Ctrl+P type a path · Esc back" => {
+            "Enter 開く · Ctrl+P パスを入力 · Esc 戻る"
+        }
+        "No computers share over the local network yet. On the other computer run: dimcode share enable" => {
+            "ローカルネットワークで共有中のコンピューターはまだありません。相手のコンピューターで dimcode share enable を実行してください"
+        }
+        "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag" => {
+            "Tailscale 経由で共有中のコンピューターはまだありません。相手のコンピューターで dimcode share enable、share method tailscale on、share tailscale allow 本機を実行してください。その tailnet ノードには tag:dim-share ACL タグが必要です"
+        }
+        "Tailscale is not running on this computer" => {
+            "このコンピューターで Tailscale が実行されていません"
+        }
+        "Tailscale on this computer is not connected — run tailscale up" => {
+            "このコンピューターの Tailscale が未接続です —— tailscale up を実行してください"
+        }
+        "This computer's tailscale login has expired — reconnect tailscale" => {
+            "このコンピューターの Tailscale ログインが期限切れです —— Tailscale に再接続してください"
+        }
+        "The embedded tailscale node on this computer has no saved sign-in state" => {
+            "このコンピューターの組み込み Tailscale ノードに保存済みのサインイン状態がありません"
+        }
         _ => return None,
     })
 }

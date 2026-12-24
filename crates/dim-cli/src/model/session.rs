@@ -1253,6 +1253,7 @@ pub enum Update {
     },
     ActiveSessions {
         result: Result<Vec<crate::devices::Session>, String>,
+        unsupported: bool,
     },
     RepositoryWorkspaces {
         picker: uuid::Uuid,

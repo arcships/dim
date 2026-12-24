@@ -160,6 +160,12 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 		if err != nil {
 			return nil, targetInfo{}, err
 		}
+		if os.Getenv("TS_AUTHKEY") == "" && os.Getenv("TS_AUTH_KEY") == "" {
+			if _, statErr := os.Stat(filepath.Join(link.Node.StateDir, "tailscaled.state")); statErr != nil {
+				lease.Unlock()
+				return nil, targetInfo{}, errors.New("tailscale-node-missing-state")
+			}
+		}
 	} else if _, err := systemTailnet(startup); err != nil {
 		return nil, targetInfo{}, fmt.Errorf("this computer: %s", tailnetUnavailableNote(err))
 	}
@@ -191,6 +197,18 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 	info, err := h.waitForTerminal(startup, attempt)
 	if err != nil {
 		h.close()
+		var refusal admissionRefusal
+		var unreachable unreachableLAN
+		transport := errors.As(err, &unreachable) ||
+			errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, net.ErrClosed)
+		if errors.As(err, &refusal) ||
+			errors.Is(err, errPinMismatch) ||
+			errors.Is(err, errPairingCode) ||
+			errors.Is(err, errCredential) ||
+			!transport {
+			return nil, targetInfo{}, err
+		}
 		return nil, targetInfo{}, fmt.Errorf("the other computer did not answer over tailscale — on it run: dimcode share enable, share method tailscale on, and share tailscale allow this computer (%w)", err)
 	}
 	if pair.Input != nil {
@@ -226,7 +244,7 @@ func tailnetStatus(ctx context.Context, dir, node string) (*ipnstate.Status, err
 		defer lock.Unlock()
 		if os.Getenv("TS_AUTHKEY") == "" && os.Getenv("TS_AUTH_KEY") == "" {
 			if _, err := os.Stat(filepath.Join(candidate.StateDir, "tailscaled.state")); err != nil {
-				return nil, errors.New("tailscaled-unavailable")
+				return nil, errors.New("tailscale-node-missing-state")
 			}
 		}
 		server := &tsnet.Server{Dir: candidate.StateDir, Hostname: candidate.Hostname}
@@ -245,11 +263,11 @@ func tailnetStatus(ctx context.Context, dir, node string) (*ipnstate.Status, err
 func tailnetUnavailableNote(err error) string {
 	switch err.Error() {
 	case "tailscaled-unavailable":
-		return "Tailscale is not running on this computer"
+		return "tailscale-not-running"
 	case "tailnet-not-ready":
-		return "Tailscale on this computer is signed in but not ready"
+		return "tailscale-not-connected"
 	case "node-key-expired":
-		return "This computer's tailscale login has expired — reconnect tailscale"
+		return "tailscale-expired"
 	}
 	return err.Error()
 }

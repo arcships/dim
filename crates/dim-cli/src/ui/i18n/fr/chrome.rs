@@ -1284,8 +1284,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Sessions · Live now ({count})" => "Sessions · Actives ({count})",
         "Ctrl+P type a path" => "Ctrl+P saisir un chemin",
-        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Entrée ouvrir · Ctrl+S démarrer ici · Ctrl+P saisir un chemin · Échap retour",
-        "Enter open · Ctrl+P type a path · Esc back" => "Entrée ouvrir · Ctrl+P saisir un chemin · Échap retour",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => {
+            "Entrée ouvrir · Ctrl+S démarrer ici · Ctrl+P saisir un chemin · Échap retour"
+        }
+        "Enter open · Ctrl+P type a path · Esc back" => {
+            "Entrée ouvrir · Ctrl+P saisir un chemin · Échap retour"
+        }
+        "No computers share over the local network yet. On the other computer run: dimcode share enable" => {
+            "Aucun ordinateur ne partage encore sur le réseau local. Sur l'autre ordinateur, lancez : dimcode share enable"
+        }
+        "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag" => {
+            "Aucun ordinateur ne partage encore via Tailscale. Sur l'autre ordinateur, lancez : dimcode share enable, share method tailscale on, et share tailscale allow cet ordinateur ; son nœud tailnet doit porter le tag ACL tag:dim-share"
+        }
+        "Tailscale is not running on this computer" => {
+            "Tailscale n'est pas lancé sur cet ordinateur"
+        }
+        "Tailscale on this computer is not connected — run tailscale up" => {
+            "Tailscale n'est pas connecté sur cet ordinateur — lancez tailscale up"
+        }
+        "This computer's tailscale login has expired — reconnect tailscale" => {
+            "La connexion Tailscale de cet ordinateur a expiré — reconnectez Tailscale"
+        }
+        "The embedded tailscale node on this computer has no saved sign-in state" => {
+            "Le nœud Tailscale intégré de cet ordinateur n'a aucun état de connexion enregistré"
+        }
         _ => return None,
     })
 }

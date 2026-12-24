@@ -3502,9 +3502,12 @@ impl App {
                     panel.page(&id, paged, result);
                 }
             }
-            Update::ActiveSessions { result } => {
+            Update::ActiveSessions {
+                result,
+                unsupported,
+            } => {
                 if let Some(Prompt::Sessions(panel)) = &mut self.prompt {
-                    panel.set_live(result);
+                    panel.set_live(result, unsupported);
                 }
             }
             Update::RepositoryWorkspaces { picker, workspaces } => {

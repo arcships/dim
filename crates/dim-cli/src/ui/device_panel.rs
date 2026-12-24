@@ -9,7 +9,7 @@ use super::{
 };
 use crate::devices::{
     Device, Devices, Directories, MethodNote, Overview, OverviewSession, Picker, Prepared,
-    RecentSession, Target, WorkspaceRow, display_ip, link_label,
+    RecentSession, Session, Target, WorkspaceRow, display_ip, link_label,
 };
 use std::{future::Future, sync::Arc};
 use tokio::sync::oneshot;
@@ -40,6 +40,9 @@ enum Reply {
     Found(Picker),
     Forgotten,
     Overview(Arc<Target>, Overview),
+    Live {
+        live: Vec<Session>,
+    },
     Project {
         cwd: String,
         sessions: Vec<RecentSession>,
@@ -170,7 +173,7 @@ impl DevicePanel {
         self.picker_notes = picker
             .notes
             .iter()
-            .map(|note| crate::sanitize::safe_line(note))
+            .map(|note| self.sharing_text(note))
             .collect();
         self.list.set_notes(self.picker_notes.clone());
         let mut items = Vec::new();
@@ -357,6 +360,32 @@ impl DevicePanel {
         });
     }
 
+    fn sharing_text(&self, code: &str) -> String {
+        match code {
+            "lan-empty" => t(
+                "No computers share over the local network yet. On the other computer run: dimcode share enable",
+            )
+            .to_owned(),
+            "tailscale-empty" => t(
+                "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag",
+            )
+            .to_owned(),
+            "tailscale-not-running" => t("Tailscale is not running on this computer").to_owned(),
+            "tailscale-not-connected" => {
+                t("Tailscale on this computer is not connected — run tailscale up").to_owned()
+            }
+            "tailscale-expired" => t(
+                "This computer's tailscale login has expired — reconnect tailscale",
+            )
+            .to_owned(),
+            "tailscale-node-missing-state" => t(
+                "The embedded tailscale node on this computer has no saved sign-in state",
+            )
+            .to_owned(),
+            other => crate::sanitize::safe_line(other),
+        }
+    }
+
     fn session_row(&self, session: &OverviewSession, now: u64) -> Item {
         let label = crate::ui::sessions_panel::session_label(
             session.title.as_deref(),
@@ -479,8 +508,11 @@ impl DevicePanel {
             t("This computer").to_owned()
         };
         self.list.set_title(format!("{} · {}", name, t("Sessions")));
-        self.list
-            .set_hint(t("Enter select · N new session · Esc back").into());
+        self.list.set_hint(if self.workspaces.is_empty() {
+            t("Enter select · Esc back").into()
+        } else {
+            t("Enter select · N new session · Esc back").into()
+        });
         self.list.set_notes(self.overview_notes.clone());
         self.list.set_empty_text("No computers");
         let items = self.session_page_items();
@@ -514,6 +546,18 @@ impl DevicePanel {
             .collect::<Vec<_>>();
         self.list.set_items(Ok(items), None);
         self.page = Page::Live;
+        self.request_active();
+    }
+
+    fn request_active(&mut self) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        self.request(async move {
+            Ok(Reply::Live {
+                live: target.active().await?,
+            })
+        });
     }
 
     fn show_project(&mut self, cwd: String) {
@@ -615,13 +659,47 @@ impl DevicePanel {
                 }
                 self.overview_notes = notes;
                 self.list.set_notes(self.overview_notes.clone());
-                self.list
-                    .set_hint(t("Enter select · N new session · Esc back").into());
+                self.list.set_hint(if self.workspaces.is_empty() {
+                    t("Enter select · Esc back").into()
+                } else {
+                    t("Enter select · N new session · Esc back").into()
+                });
                 let items = self.session_page_items();
                 let first = items.first().map(|item| item.id.clone());
                 self.list.set_items(Ok(items), first.as_deref());
                 self.page = Page::Sessions;
                 self.target = Some(target);
+            }
+            Ok(Reply::Live { live }) => {
+                self.live = live
+                    .into_iter()
+                    .map(|session| OverviewSession {
+                        session_id: session.session_id,
+                        title: session.title,
+                        preview: None,
+                        cwd: session.cwd,
+                        updated_at: session.updated_at,
+                        active: true,
+                        running: session.running,
+                    })
+                    .collect();
+                self.list.set_notes(if self.live.is_empty() {
+                    vec![tf(
+                        "No sessions are running on {name}.",
+                        &[("name", &self.device_name)],
+                    )]
+                } else {
+                    Vec::new()
+                });
+                if matches!(self.page, Page::Live) {
+                    let now = crate::ui::sessions_panel::now_ms();
+                    let items = self
+                        .live
+                        .iter()
+                        .map(|session| self.live_row(session, now))
+                        .collect::<Vec<_>>();
+                    self.list.set_items(Ok(items), None);
+                }
             }
             Ok(Reply::Project { cwd, sessions }) => {
                 if matches!(&self.page, Page::Project { cwd: current, .. } if *current == cwd) {
@@ -773,6 +851,14 @@ impl DevicePanel {
             }
             return Effect::None;
         }
+        if key.code == KeyCode::Char('r')
+            && key.mods.contains(Modifiers::CTRL)
+            && matches!(self.page, Page::Live)
+        {
+            self.list.set_hint(t("Connecting…").into());
+            self.request_active();
+            return Effect::None;
+        }
         if key.code == KeyCode::Char('n') && !key.mods.contains(Modifiers::CTRL) {
             let cwd = match &self.page {
                 Page::Project { cwd, .. } => Some(cwd.clone()),
@@ -825,7 +911,7 @@ impl DevicePanel {
                                 .unavailable
                                 .iter()
                                 .find(|note| note.id == *kind)
-                                .map(|note| crate::sanitize::safe_line(&note.reason))
+                                .map(|note| self.sharing_text(&note.reason))
                                 .unwrap_or_default();
                             Item::new(format!("method:{kind}"), link_label(kind), reason)
                         })
@@ -842,7 +928,7 @@ impl DevicePanel {
                     ));
                 }
                 "new" => self.directories(None),
-                                "live" => self.show_live(),
+                "live" => self.show_live(),
                 "use-project" => {
                     if let Page::Project { cwd, .. } = &self.page {
                         let cwd = cwd.clone();

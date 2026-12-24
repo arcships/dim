@@ -1288,8 +1288,28 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Sessions · Live now ({count})" => "Sitzungen · Aktiv ({count})",
         "Ctrl+P type a path" => "Ctrl+P Pfad eingeben",
-        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter öffnen · Ctrl+S hier starten · Ctrl+P Pfad eingeben · Esc zurück",
-        "Enter open · Ctrl+P type a path · Esc back" => "Enter öffnen · Ctrl+P Pfad eingeben · Esc zurück",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => {
+            "Enter öffnen · Ctrl+S hier starten · Ctrl+P Pfad eingeben · Esc zurück"
+        }
+        "Enter open · Ctrl+P type a path · Esc back" => {
+            "Enter öffnen · Ctrl+P Pfad eingeben · Esc zurück"
+        }
+        "No computers share over the local network yet. On the other computer run: dimcode share enable" => {
+            "Noch kein Computer teilt im lokalen Netzwerk. Führe auf dem anderen Computer aus: dimcode share enable"
+        }
+        "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag" => {
+            "Noch kein Computer teilt über Tailscale. Führe auf dem anderen Computer aus: dimcode share enable, share method tailscale on und share tailscale allow diesen Computer; sein Tailnet-Knoten muss das ACL-Tag tag:dim-share tragen"
+        }
+        "Tailscale is not running on this computer" => "Tailscale läuft auf diesem Computer nicht",
+        "Tailscale on this computer is not connected — run tailscale up" => {
+            "Tailscale ist auf diesem Computer nicht verbunden — führe tailscale up aus"
+        }
+        "This computer's tailscale login has expired — reconnect tailscale" => {
+            "Die Tailscale-Anmeldung dieses Computers ist abgelaufen — verbinde Tailscale neu"
+        }
+        "The embedded tailscale node on this computer has no saved sign-in state" => {
+            "Der eingebaute Tailscale-Knoten dieses Computers hat keinen gespeicherten Anmeldezustand"
+        }
         _ => return None,
     })
 }

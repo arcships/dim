@@ -238,9 +238,9 @@ func emptyDiscoveryNotes(result pickerResult) []string {
 		}
 		switch id {
 		case "lan":
-			notes = append(notes, "No computers share over the local network yet. On the other computer run: dimcode share enable")
+			notes = append(notes, "lan-empty")
 		case "tailscale":
-			notes = append(notes, "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag")
+			notes = append(notes, "tailscale-empty")
 		}
 	}
 	return notes

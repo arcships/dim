@@ -1124,8 +1124,26 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter resume · Ctrl+R refresh · Esc back" => "Enter 恢復 · Ctrl+R 重新整理 · Esc 返回",
         "Sessions · Live now ({count})" => "會話 · 正在執行 ({count})",
         "Ctrl+P type a path" => "Ctrl+P 輸入路徑",
-        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter 開啟 · Ctrl+S 在此開會話 · Ctrl+P 輸入路徑 · Esc 返回",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => {
+            "Enter 開啟 · Ctrl+S 在此開會話 · Ctrl+P 輸入路徑 · Esc 返回"
+        }
         "Enter open · Ctrl+P type a path · Esc back" => "Enter 開啟 · Ctrl+P 輸入路徑 · Esc 返回",
+        "No computers share over the local network yet. On the other computer run: dimcode share enable" => {
+            "區域網內還沒有電腦在共享。請在另一台電腦上執行：dimcode share enable"
+        }
+        "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag" => {
+            "還沒有電腦透過 Tailscale 共享。請在另一台電腦上執行：dimcode share enable、share method tailscale on、share tailscale allow 本機；其 tailnet 節點還需帶 tag:dim-share ACL 標籤"
+        }
+        "Tailscale is not running on this computer" => "這台電腦上 Tailscale 未執行",
+        "Tailscale on this computer is not connected — run tailscale up" => {
+            "這台電腦的 Tailscale 未連線 —— 請執行 tailscale up"
+        }
+        "This computer's tailscale login has expired — reconnect tailscale" => {
+            "這台電腦的 Tailscale 登入已過期 —— 請重新連線 Tailscale"
+        }
+        "The embedded tailscale node on this computer has no saved sign-in state" => {
+            "這台電腦的內嵌 Tailscale 節點沒有已儲存的登入狀態"
+        }
         _ => return None,
     })
 }

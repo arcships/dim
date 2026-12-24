@@ -1250,8 +1250,28 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Sessions · Live now ({count})" => "Sesi · Aktif ({count})",
         "Ctrl+P type a path" => "Ctrl+P ketik jalur",
-        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter buka · Ctrl+S mulai di sini · Ctrl+P ketik jalur · Esc kembali",
-        "Enter open · Ctrl+P type a path · Esc back" => "Enter buka · Ctrl+P ketik jalur · Esc kembali",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => {
+            "Enter buka · Ctrl+S mulai di sini · Ctrl+P ketik jalur · Esc kembali"
+        }
+        "Enter open · Ctrl+P type a path · Esc back" => {
+            "Enter buka · Ctrl+P ketik jalur · Esc kembali"
+        }
+        "No computers share over the local network yet. On the other computer run: dimcode share enable" => {
+            "Belum ada komputer yang berbagi di jaringan lokal. Di komputer lain jalankan: dimcode share enable"
+        }
+        "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag" => {
+            "Belum ada komputer yang berbagi lewat Tailscale. Di komputer lain jalankan: dimcode share enable, share method tailscale on, dan share tailscale allow komputer ini; node tailnet-nya harus membawa tag ACL tag:dim-share"
+        }
+        "Tailscale is not running on this computer" => "Tailscale tidak berjalan di komputer ini",
+        "Tailscale on this computer is not connected — run tailscale up" => {
+            "Tailscale di komputer ini tidak terhubung — jalankan tailscale up"
+        }
+        "This computer's tailscale login has expired — reconnect tailscale" => {
+            "Login Tailscale komputer ini kedaluwarsa — sambungkan ulang Tailscale"
+        }
+        "The embedded tailscale node on this computer has no saved sign-in state" => {
+            "Node Tailscale tersemat di komputer ini tidak memiliki status masuk yang tersimpan"
+        }
         _ => return None,
     })
 }

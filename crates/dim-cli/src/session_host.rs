@@ -3547,7 +3547,10 @@ impl Worker {
                 }
             }
             Command::ActiveSessions => {
-                let result = if self.client.offers("session.active") {
+                let unsupported = !self.client.offers("session.active");
+                let result = if unsupported {
+                    Err("session.active is not offered".into())
+                } else {
                     self.client
                         .typed::<Vec<crate::devices::Session>>(
                             "session.active",
@@ -3555,10 +3558,11 @@ impl Worker {
                         )
                         .await
                         .map_err(|error| error.to_string())
-                } else {
-                    Err("session.active is not offered".into())
                 };
-                self.send(Update::ActiveSessions { result });
+                self.send(Update::ActiveSessions {
+                    result,
+                    unsupported,
+                });
             }
             Command::ListSessions {
                 id,

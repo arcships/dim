@@ -388,6 +388,16 @@ impl Target {
         Ok(merge_overview(active, recent, recent_error, workspaces))
     }
 
+    pub async fn active(&self) -> Result<Vec<Session>> {
+        let mut client = Client::connect(&self.config).await?;
+        client
+            .typed(
+                "session.active",
+                serde_json::Value::Object(Default::default()),
+            )
+            .await
+    }
+
     pub async fn project_sessions(&self, cwd: &str) -> Result<Vec<RecentSession>> {
         let mut client = Client::connect(&self.config).await?;
         let page: CatalogPage = client

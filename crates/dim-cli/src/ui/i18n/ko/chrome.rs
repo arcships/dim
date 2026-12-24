@@ -1188,8 +1188,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter resume · Ctrl+R refresh · Esc back" => "Enter 재개 · Ctrl+R 새로고침 · Esc 뒤로",
         "Sessions · Live now ({count})" => "세션 · 실행 중 ({count})",
         "Ctrl+P type a path" => "Ctrl+P 경로 입력",
-        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter 열기 · Ctrl+S 여기서 시작 · Ctrl+P 경로 입력 · Esc 뒤로",
-        "Enter open · Ctrl+P type a path · Esc back" => "Enter 열기 · Ctrl+P 경로 입력 · Esc 뒤로",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => {
+            "Enter 열기 · Ctrl+S 여기서 시작 · Ctrl+P 경로 입력 · Esc 뒤로"
+        }
+        "Enter open · Ctrl+P type a path · Esc back" => {
+            "Enter 열기 · Ctrl+P 경로 입력 · Esc 뒤로"
+        }
+        "No computers share over the local network yet. On the other computer run: dimcode share enable" => {
+            "로컬 네트워크에서 공유 중인 컴퓨터가 아직 없습니다. 상대 컴퓨터에서 dimcode share enable을 실행하세요"
+        }
+        "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag" => {
+            "Tailscale로 공유 중인 컴퓨터가 아직 없습니다. 상대 컴퓨터에서 dimcode share enable, share method tailscale on, share tailscale allow 이 컴퓨터를 실행하세요. 상대 tailnet 노드에 tag:dim-share ACL 태그가 있어야 합니다"
+        }
+        "Tailscale is not running on this computer" => {
+            "이 컴퓨터에서 Tailscale이 실행되고 있지 않습니다"
+        }
+        "Tailscale on this computer is not connected — run tailscale up" => {
+            "이 컴퓨터의 Tailscale이 연결되어 있지 않습니다 —— tailscale up을 실행하세요"
+        }
+        "This computer's tailscale login has expired — reconnect tailscale" => {
+            "이 컴퓨터의 Tailscale 로그인이 만료되었습니다 —— Tailscale에 다시 연결하세요"
+        }
+        "The embedded tailscale node on this computer has no saved sign-in state" => {
+            "이 컴퓨터의 내장 Tailscale 노드에 저장된 로그인 상태가 없습니다"
+        }
         _ => return None,
     })
 }

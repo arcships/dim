@@ -666,3 +666,34 @@ func TestConcurrentLoadAndReplaceSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTailnetUnavailableNoteMapsSentinelsToCodes(t *testing.T) {
+	notes := map[string]string{
+		"tailscaled-unavailable": "tailscale-not-running",
+		"tailnet-not-ready":      "tailscale-not-connected",
+		"node-key-expired":       "tailscale-expired",
+	}
+	for sentinel, code := range notes {
+		if got := tailnetUnavailableNote(errors.New(sentinel)); got != code {
+			t.Fatalf("tailnetUnavailableNote(%q) = %q, want %q", sentinel, got, code)
+		}
+	}
+	if got := tailnetUnavailableNote(errors.New("something else")); got != "something else" {
+		t.Fatalf("unknown errors pass through unchanged: %q", got)
+	}
+}
+
+func TestEmptyDiscoveryNotesOnlyNameAvailableMethodsWithoutComputers(t *testing.T) {
+	result := pickerResult{
+		Methods:     []string{"lan", "rcp", "tailscale"},
+		Unavailable: []methodNote{{ID: "tailscale", Reason: "tailscale-not-running"}},
+	}
+	notes := emptyDiscoveryNotes(result)
+	if len(notes) != 1 || notes[0] != "lan-empty" {
+		t.Fatalf("only lan should carry a note: %v", notes)
+	}
+	result.Devices = []device{{Name: "office", Routes: []route{{"lan", "127.0.0.1:7443"}}}}
+	if notes := emptyDiscoveryNotes(result); len(notes) != 0 {
+		t.Fatalf("a sharing computer suppresses the note: %v", notes)
+	}
+}

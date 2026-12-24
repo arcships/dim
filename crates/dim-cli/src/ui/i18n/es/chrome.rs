@@ -1292,8 +1292,30 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         }
         "Sessions · Live now ({count})" => "Sesiones · En vivo ({count})",
         "Ctrl+P type a path" => "Ctrl+P escribir una ruta",
-        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter abrir · Ctrl+S iniciar aquí · Ctrl+P escribir una ruta · Esc atrás",
-        "Enter open · Ctrl+P type a path · Esc back" => "Enter abrir · Ctrl+P escribir una ruta · Esc atrás",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => {
+            "Enter abrir · Ctrl+S iniciar aquí · Ctrl+P escribir una ruta · Esc atrás"
+        }
+        "Enter open · Ctrl+P type a path · Esc back" => {
+            "Enter abrir · Ctrl+P escribir una ruta · Esc atrás"
+        }
+        "No computers share over the local network yet. On the other computer run: dimcode share enable" => {
+            "Aún no hay equipos compartiendo en la red local. En el otro equipo ejecuta: dimcode share enable"
+        }
+        "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag" => {
+            "Aún no hay equipos compartiendo por Tailscale. En el otro equipo ejecuta: dimcode share enable, share method tailscale on, y share tailscale allow este equipo; su nodo tailnet debe llevar la etiqueta ACL tag:dim-share"
+        }
+        "Tailscale is not running on this computer" => {
+            "Tailscale no se está ejecutando en este equipo"
+        }
+        "Tailscale on this computer is not connected — run tailscale up" => {
+            "Tailscale no está conectado en este equipo — ejecuta tailscale up"
+        }
+        "This computer's tailscale login has expired — reconnect tailscale" => {
+            "El inicio de sesión de Tailscale de este equipo expiró — reconecta Tailscale"
+        }
+        "The embedded tailscale node on this computer has no saved sign-in state" => {
+            "El nodo Tailscale integrado de este equipo no tiene estado de sesión guardado"
+        }
         _ => return None,
     })
 }

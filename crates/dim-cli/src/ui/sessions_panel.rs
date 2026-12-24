@@ -93,7 +93,7 @@ impl SessionsPanel {
             Ok(items) => {
                 self.names = item_names(&items);
                 self.main_items = items;
-                let mut rows = vec![self.live_entry_row()];
+                let mut rows = self.entry_rows();
                 rows.extend(session_rows(&self.main_items, workspaces));
                 Ok(rows)
             }
@@ -127,7 +127,7 @@ impl SessionsPanel {
                     let selected = self.list.selected_id();
                     self.names = names;
                     self.main_items = items;
-                    let mut rows = vec![self.live_entry_row()];
+                    let mut rows = self.entry_rows();
                     rows.extend(session_rows(&self.main_items, self.names_workspaces()));
                     self.list.set_items(Ok(rows), selected.as_deref());
                 }
@@ -190,12 +190,16 @@ impl SessionsPanel {
 
     pub fn refresh(&mut self) {
         self.drop_page();
-        self.live_stale = true;
+        self.live_stale = self.live_offered;
+        if self.view == View::Live && !self.live_offered {
+            self.show_live_rows();
+            return;
+        }
         self.list.loading();
     }
 
-    pub fn set_live(&mut self, result: Result<Vec<Session>, String>) {
-        if result.is_err() && self.live.is_none() {
+    pub fn set_live(&mut self, result: Result<Vec<Session>, String>, unsupported: bool) {
+        if unsupported {
             self.live_offered = false;
         }
         self.live = Some(result);
@@ -203,11 +207,19 @@ impl SessionsPanel {
         match self.view {
             View::Main => {
                 let selected = self.list.selected_id();
-                let mut rows = vec![self.live_entry_row()];
+                let mut rows = self.entry_rows();
                 rows.extend(session_rows(&self.main_items, self.names_workspaces()));
                 self.list.set_items(Ok(rows), selected.as_deref());
             }
             View::Live => self.show_live_rows(),
+        }
+    }
+
+    fn entry_rows(&self) -> Vec<Item> {
+        if self.list.query().trim().is_empty() {
+            vec![self.live_entry_row()]
+        } else {
+            Vec::new()
         }
     }
 
@@ -290,11 +302,7 @@ impl SessionsPanel {
             {
                 return Effect::None;
             }
-            let before = self.list.query().to_owned();
             let event = self.list.handle_key(key);
-            if before != self.list.query() {
-                self.filter_changed();
-            }
             return match event {
                 Event::Pick { id, .. } => Effect::Resume(id),
                 Event::Refresh => Effect::Refresh,
@@ -429,7 +437,8 @@ impl SessionsPanel {
     fn enter_live(&mut self) {
         self.main_selected = self.list.selected_id();
         self.view = View::Live;
-        self.live_stale = true;
+        self.list.remote_filter(false);
+        self.live_stale = self.live_offered;
         let count = self
             .live
             .as_ref()
@@ -443,7 +452,7 @@ impl SessionsPanel {
             .set_hint(t("Enter resume · Ctrl+R refresh · Esc back").into());
         self.list
             .set_empty_text("No sessions are running on this computer.");
-        if self.live.is_none() {
+        if self.live_offered && self.live.is_none() {
             self.list.loading();
         } else {
             self.show_live_rows();
@@ -454,8 +463,9 @@ impl SessionsPanel {
         self.view = View::Main;
         self.apply_scope_texts();
         self.restore_hint();
+        self.list.remote_filter(self.paged == Some(true));
         let selected = self.main_selected.clone();
-        let mut rows = vec![self.live_entry_row()];
+        let mut rows = self.entry_rows();
         rows.extend(session_rows(&self.main_items, self.names_workspaces()));
         self.list.set_items(Ok(rows), selected.as_deref());
     }
@@ -668,10 +678,13 @@ mod tests {
         let mut panel = SessionsPanel::new(false, None);
         panel.set_items(Ok(vec![item("a", Some("Fix bug"), Some("hello there"))]));
         assert!(shown(&panel).contains("Live now"));
-        panel.set_live(Ok(vec![
-            live("r1", Some("Fix bug"), true),
-            live("r2", None, false),
-        ]));
+        panel.set_live(
+            Ok(vec![
+                live("r1", Some("Fix bug"), true),
+                live("r2", None, false),
+            ]),
+            false,
+        );
         assert!(shown(&panel).contains("Live now (2)"));
         assert!(panel.live_request().is_none());
 
@@ -694,13 +707,25 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_filter_hides_the_live_entry_and_reports_misses() {
+        let mut panel = SessionsPanel::new(false, None);
+        panel.set_items(Ok(vec![item("a", Some("Fix bug"), None)]));
+        panel.set_live(Ok(vec![live("r1", Some("Live bug"), true)]), false);
+        panel.paste("fix");
+        assert!(shown(&panel).contains("Fix bug"));
+        assert!(!shown(&panel).contains("Live now"));
+        panel.paste("zzz");
+        assert!(shown(&panel).contains("No matching sessions."));
+    }
+
     fn a_daemon_without_the_live_method_stops_asking() {
         let mut panel = SessionsPanel::new(false, None);
         assert!(matches!(
             panel.live_request(),
             Some(Command::ActiveSessions)
         ));
-        panel.set_live(Err("session.active is not offered".into()));
+        panel.set_live(Err("session.active is not offered".into()), true);
         assert!(panel.live_request().is_none());
     }
 
