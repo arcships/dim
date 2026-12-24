@@ -1225,6 +1225,33 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "New E2B sandbox" => "Sandbox E2B baru",
         "Session environments" => "Lingkungan sesi",
         "Available environments" => "Lingkungan tersedia",
+        "Live now ({count})" => "Aktif ({count})",
+        "{name} · Live now ({count})" => "{name} · Aktif ({count})",
+        "{count} sessions · {time}" => "{count} sesi · {time}",
+        "{running} running · {attached} attached" => "{running} berjalan · {attached} terhubung",
+        "No sessions are running on {name}." => "Tidak ada sesi yang berjalan di {name}.",
+        "No sessions are running on this computer." => {
+            "Tidak ada sesi yang berjalan di komputer ini."
+        }
+        "Live now" => "Aktif",
+        "Live sessions are unavailable on this connection." => {
+            "Sesi aktif tidak tersedia pada koneksi ini."
+        }
+        "running" => "berjalan",
+        "attached" => "terhubung",
+        "Projects" => "Proyek",
+        "Recent sessions" => "Sesi terbaru",
+        "New session in this project" => "Sesi baru di proyek ini",
+        "Enter attach · Esc back" => "Enter sambung · Esc kembali",
+        "Enter open · N new session · Esc back" => "Enter buka · N sesi baru · Esc kembali",
+        "Enter select · N new session · Esc back" => "Enter pilih · N sesi baru · Esc kembali",
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Enter buka · Ctrl+S mulai di sini · Esc kembali"
+        }
+        "Enter resume · Ctrl+R refresh · Esc back" => {
+            "Enter lanjutkan · Ctrl+R segarkan · Esc kembali"
+        }
+        "Sessions · Live now ({count})" => "Sesi · Aktif ({count})",
         _ => return None,
     })
 }

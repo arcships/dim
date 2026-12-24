@@ -1809,7 +1809,7 @@ struct ImageRead {
 
 enum Prompt {
     Devices(Box<DevicePanel>),
-    Sessions(SessionsPanel),
+    Sessions(Box<SessionsPanel>),
     Tasks(TasksPanel),
     Lines(Box<LinesPanel>),
     Timeline(Box<TimelinePanel>),
@@ -2367,6 +2367,7 @@ impl App {
         let mut panel = DevicePanel::new(
             runtime,
             target,
+            (!self.session_id.is_empty()).then(|| self.session_id.clone()),
             self.local_return.clone(),
             reconnect,
             self.failure.is_some(),
@@ -2391,10 +2392,13 @@ impl App {
     }
 
     fn sync_sessions(&mut self) {
-        if let Some(Prompt::Sessions(panel)) = &mut self.prompt
-            && let Some(command) = panel.request()
-        {
-            self.host.send(command);
+        if let Some(Prompt::Sessions(panel)) = &mut self.prompt {
+            if let Some(command) = panel.live_request() {
+                self.host.send(command);
+            }
+            if let Some(command) = panel.request() {
+                self.host.send(command);
+            }
         }
     }
 
@@ -3496,6 +3500,11 @@ impl App {
             Update::Sessions { id, paged, result } => {
                 if let Some(Prompt::Sessions(panel)) = &mut self.prompt {
                     panel.page(&id, paged, result);
+                }
+            }
+            Update::ActiveSessions { result } => {
+                if let Some(Prompt::Sessions(panel)) = &mut self.prompt {
+                    panel.set_live(result);
                 }
             }
             Update::RepositoryWorkspaces { picker, workspaces } => {
@@ -7580,9 +7589,12 @@ impl App {
             }
             "web" => Outcome::Web,
             "resume" => {
-                let panel = SessionsPanel::new(crate::ui::config::saved_show_acp(&self.home));
+                let panel = SessionsPanel::new(
+                    crate::ui::config::saved_show_acp(&self.home),
+                    (!self.session_id.is_empty()).then(|| self.session_id.clone()),
+                );
                 let picker = panel.id;
-                self.open_prompt(Prompt::Sessions(panel));
+                self.open_prompt(Prompt::Sessions(Box::new(panel)));
                 self.host.send(Command::FindRepository { picker });
                 self.sync_sessions();
                 Outcome::Continue
@@ -12245,7 +12257,7 @@ mod tests {
         use crate::ui::render::panel::{strip_escapes, visible_width};
 
         let sessions = || {
-            let mut panel = SessionsPanel::new(false);
+            let mut panel = SessionsPanel::new(false, None);
             panel.set_items(Ok((0..11)
                 .map(|i| SessionItem {
                     id: format!("s{i}"),
@@ -12258,7 +12270,7 @@ mod tests {
                     closed: false,
                 })
                 .collect()));
-            Prompt::Sessions(panel)
+            Prompt::Sessions(Box::new(panel))
         };
         let workflow = || {
             let mut panel = ManagementPanel::new(Area::Workflow, None);
@@ -12543,7 +12555,7 @@ mod tests {
                 fullscreen,
                 &sessions,
                 "Sessions",
-                "item0",
+                "Live now",
                 "Esc close",
                 false,
             );
@@ -13371,6 +13383,7 @@ mod tests {
             matches!(drawn.app.prompt, Some(Prompt::Sessions(_))),
             "the list keeps the screen while it is open"
         );
+        drawn.key(KeyCode::Down);
         drawn.key(KeyCode::Enter);
         assert!(matches!(sent.borrow().last(), Some(Command::Resume(id)) if id == "s2"));
         assert!(
@@ -13568,6 +13581,7 @@ mod tests {
                 });
             };
         let delete = |drawn: &mut Drawn| {
+            drawn.key(KeyCode::Down);
             drawn.app.handle(InputEvent::Key(KeyEvent::new(
                 KeyCode::Char('x'),
                 Modifiers::CTRL,
@@ -13676,6 +13690,7 @@ mod tests {
                     None,
                 )),
             });
+            drawn.key(KeyCode::Down);
             drawn.key(KeyCode::Enter);
             assert!(matches!(sent.borrow().last(), Some(Command::Resume(id)) if id == "s2"));
             assert!(drawn.app.session_id.is_empty(), "Home is still shown");
@@ -30858,6 +30873,7 @@ mod tests {
             });
             sequence.push(("first page", states(&mut drawn)));
 
+            drawn.key(KeyCode::Down);
             drawn.key(KeyCode::Down);
             drawn.app.apply(Update::RepositoryWorkspaces {
                 picker,

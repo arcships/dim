@@ -15,6 +15,8 @@ use std::{collections::HashMap, path::PathBuf, process::Stdio, sync::Arc, time::
 
 const RECENT_LIMIT: usize = 20;
 const CATALOG_LIMIT: usize = 200;
+const WORKSPACE_LIMIT: usize = 10;
+const PROJECT_LIMIT: usize = 50;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, Command},
@@ -25,6 +27,17 @@ use tokio::{
 pub(crate) struct Picker {
     pub devices: Vec<Device>,
     pub methods: Vec<String>,
+    #[serde(default)]
+    pub unavailable: Vec<MethodNote>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Deserialize)]
+pub(crate) struct MethodNote {
+    pub id: String,
+    #[serde(default)]
+    pub reason: String,
 }
 
 pub(crate) fn link_label(kind: &str) -> &str {
@@ -125,9 +138,11 @@ pub(crate) struct Session {
     pub cwd: String,
     #[serde(default)]
     pub updated_at: Option<u64>,
+    #[serde(default)]
+    pub running: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RecentSession {
     pub session_id: String,
@@ -144,6 +159,7 @@ struct CatalogPage {
     sessions: Vec<RecentSession>,
 }
 
+#[derive(Clone)]
 pub(crate) struct OverviewSession {
     pub session_id: String,
     pub title: Option<String>,
@@ -151,11 +167,14 @@ pub(crate) struct OverviewSession {
     pub cwd: String,
     pub updated_at: Option<u64>,
     pub active: bool,
+    pub running: bool,
 }
 
 pub(crate) struct Overview {
     pub sessions: Vec<OverviewSession>,
     pub recent_error: Option<String>,
+    pub live: Vec<OverviewSession>,
+    pub workspaces: Vec<WorkspaceRow>,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +188,22 @@ pub(crate) struct Directories {
 pub(crate) struct Directory {
     pub name: String,
     pub path: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkspaceRow {
+    pub cwd: String,
+    #[serde(default)]
+    pub session_count: u64,
+    #[serde(default)]
+    pub latest_updated_at: u64,
+}
+
+#[derive(Deserialize)]
+struct WorkspacePage {
+    #[serde(default)]
+    workspaces: Vec<WorkspaceRow>,
 }
 
 impl Devices {
@@ -340,7 +375,34 @@ impl Target {
             Ok(page) => (page.sessions, None),
             Err(error) => (Vec::new(), Some(error.to_string())),
         };
-        Ok(merge_overview(active, recent, recent_error))
+        let workspaces = match client
+            .typed::<WorkspacePage>(
+                "session.workspace.summaries",
+                serde_json::json!({"limit": WORKSPACE_LIMIT}),
+            )
+            .await
+        {
+            Ok(page) => page.workspaces,
+            Err(_) => Vec::new(),
+        };
+        Ok(merge_overview(active, recent, recent_error, workspaces))
+    }
+
+    pub async fn project_sessions(&self, cwd: &str) -> Result<Vec<RecentSession>> {
+        let mut client = Client::connect(&self.config).await?;
+        let page: CatalogPage = client
+            .typed(
+                "session.catalog",
+                serde_json::json!({"limit": PROJECT_LIMIT, "withPreview": true, "cwd": [cwd]}),
+            )
+            .await?;
+        let mut sessions = page.sessions;
+        sessions.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(sessions)
     }
 
     pub async fn directories(&self, path: Option<String>) -> Result<Directories> {
@@ -374,15 +436,17 @@ fn merge_overview(
     active: Vec<Session>,
     recent: Vec<RecentSession>,
     recent_error: Option<String>,
+    workspaces: Vec<WorkspaceRow>,
 ) -> Overview {
     let mut catalog: HashMap<String, RecentSession> = recent
         .into_iter()
         .map(|row| (row.session_id.clone(), row))
         .collect();
     let mut sessions = Vec::with_capacity(active.len() + catalog.len());
+    let mut live = Vec::with_capacity(active.len());
     for session in active {
         let fallback = catalog.remove(&session.session_id);
-        sessions.push(OverviewSession {
+        let row = OverviewSession {
             session_id: session.session_id,
             title: session
                 .title
@@ -391,7 +455,10 @@ fn merge_overview(
             cwd: session.cwd,
             updated_at: session.updated_at,
             active: true,
-        });
+            running: session.running,
+        };
+        live.push(row.clone());
+        sessions.push(row);
     }
     let mut recent: Vec<RecentSession> = catalog.into_values().collect();
     recent.sort_by(|a, b| {
@@ -410,6 +477,7 @@ fn merge_overview(
                 cwd: row.cwd,
                 updated_at: Some(row.updated_at),
                 active: false,
+                running: false,
             }),
     );
     sessions.sort_by(|left, right| match (left.updated_at, right.updated_at) {
@@ -423,6 +491,8 @@ fn merge_overview(
     Overview {
         sessions,
         recent_error,
+        live,
+        workspaces,
     }
 }
 
@@ -511,6 +581,7 @@ mod tests {
             title: None,
             cwd: cwd.into(),
             updated_at,
+            running: false,
         }
     }
 
@@ -530,6 +601,7 @@ mod tests {
             vec![open("z", "/a", None), open("a", "/b", None)],
             Vec::new(),
             None,
+            Vec::new(),
         );
         assert_eq!(
             overview
@@ -552,6 +624,7 @@ mod tests {
             ],
             vec![recent("d", "/d", 30)],
             None,
+            Vec::new(),
         );
         assert_eq!(
             overview
@@ -561,5 +634,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["d", "a", "b", "c"]
         );
+    }
+
+    #[test]
+    fn live_rows_mirror_active_rows_and_running_survives_the_merge() {
+        let mut running = open("r", "/work", Some(20));
+        running.running = true;
+        let overview = merge_overview(
+            vec![running],
+            Vec::new(),
+            None,
+            vec![WorkspaceRow {
+                cwd: "/work".into(),
+                session_count: 3,
+                latest_updated_at: 20,
+            }],
+        );
+        assert_eq!(overview.live.len(), 1);
+        assert!(overview.live[0].running);
+        assert_eq!(overview.workspaces[0].cwd, "/work");
     }
 }

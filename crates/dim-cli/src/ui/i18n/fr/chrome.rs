@@ -1257,6 +1257,35 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "New E2B sandbox" => "Nouveau sandbox E2B",
         "Session environments" => "Environnements de la session",
         "Available environments" => "Environnements disponibles",
+        "Live now ({count})" => "Actives ({count})",
+        "{name} · Live now ({count})" => "{name} · Actives ({count})",
+        "{count} sessions · {time}" => "{count} sessions · {time}",
+        "{running} running · {attached} attached" => "{running} en cours · {attached} connectées",
+        "No sessions are running on {name}." => "Aucune session active sur {name}.",
+        "No sessions are running on this computer." => "Aucune session active sur cet ordinateur.",
+        "Live now" => "Actives",
+        "Live sessions are unavailable on this connection." => {
+            "Les sessions actives sont indisponibles sur cette connexion."
+        }
+        "running" => "en cours",
+        "attached" => "connectée",
+        "Projects" => "Projets",
+        "Recent sessions" => "Sessions récentes",
+        "New session in this project" => "Nouvelle session dans ce projet",
+        "Enter attach · Esc back" => "Entrée pour se joindre · Échap retour",
+        "Enter open · N new session · Esc back" => {
+            "Entrée ouvrir · N nouvelle session · Échap retour"
+        }
+        "Enter select · N new session · Esc back" => {
+            "Entrée sélectionner · N nouvelle session · Échap retour"
+        }
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Entrée ouvrir · Ctrl+S démarrer ici · Échap retour"
+        }
+        "Enter resume · Ctrl+R refresh · Esc back" => {
+            "Entrée reprendre · Ctrl+R actualiser · Échap retour"
+        }
+        "Sessions · Live now ({count})" => "Sessions · Actives ({count})",
         _ => return None,
     })
 }

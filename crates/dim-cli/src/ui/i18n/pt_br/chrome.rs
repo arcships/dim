@@ -1247,6 +1247,37 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "New E2B sandbox" => "Novo sandbox E2B",
         "Session environments" => "Ambientes da sessão",
         "Available environments" => "Ambientes disponíveis",
+        "Live now ({count})" => "Ativos ({count})",
+        "{name} · Live now ({count})" => "{name} · Ativos ({count})",
+        "{count} sessions · {time}" => "{count} sessões · {time}",
+        "{running} running · {attached} attached" => {
+            "{running} em execução · {attached} conectadas"
+        }
+        "No sessions are running on {name}." => "Não há sessões em execução em {name}.",
+        "No sessions are running on this computer." => {
+            "Não há sessões em execução neste computador."
+        }
+        "Live now" => "Ativos",
+        "Live sessions are unavailable on this connection." => {
+            "As sessões ao vivo não estão disponíveis nesta conexão."
+        }
+        "running" => "em execução",
+        "attached" => "conectada",
+        "Projects" => "Projetos",
+        "Recent sessions" => "Sessões recentes",
+        "New session in this project" => "Nova sessão neste projeto",
+        "Enter attach · Esc back" => "Enter conectar · Esc voltar",
+        "Enter open · N new session · Esc back" => "Enter abrir · N nova sessão · Esc voltar",
+        "Enter select · N new session · Esc back" => {
+            "Enter selecionar · N nova sessão · Esc voltar"
+        }
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Enter abrir · Ctrl+S iniciar aqui · Esc voltar"
+        }
+        "Enter resume · Ctrl+R refresh · Esc back" => {
+            "Enter retomar · Ctrl+R atualizar · Esc voltar"
+        }
+        "Sessions · Live now ({count})" => "Sessões · Ao vivo ({count})",
         _ => return None,
     })
 }

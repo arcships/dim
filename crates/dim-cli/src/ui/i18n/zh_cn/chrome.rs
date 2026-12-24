@@ -1103,6 +1103,27 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "New E2B sandbox" => "新建 E2B 沙箱",
         "Session environments" => "当前会话环境",
         "Available environments" => "可添加环境",
+        "Live now ({count})" => "正在运行 ({count})",
+        "{name} · Live now ({count})" => "{name} · 正在运行 ({count})",
+        "{count} sessions · {time}" => "{count} 个会话 · {time}",
+        "{running} running · {attached} attached" => "{running} 运行中 · {attached} 已连接",
+        "No sessions are running on {name}." => "{name} 上没有正在运行的会话。",
+        "No sessions are running on this computer." => "这台电脑上没有正在运行的会话。",
+        "Live now" => "正在运行",
+        "Live sessions are unavailable on this connection." => "此连接不支持查看正在运行的会话。",
+        "running" => "运行中",
+        "attached" => "已连接",
+        "Projects" => "项目",
+        "Recent sessions" => "最近会话",
+        "New session in this project" => "在此项目中新建会话",
+        "Enter attach · Esc back" => "Enter 接入 · Esc 返回",
+        "Enter open · N new session · Esc back" => "Enter 打开 · N 新会话 · Esc 返回",
+        "Enter select · N new session · Esc back" => "Enter 选择 · N 新会话 · Esc 返回",
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Enter 打开 · Ctrl+S 在此开会话 · Esc 返回"
+        }
+        "Enter resume · Ctrl+R refresh · Esc back" => "Enter 恢复 · Ctrl+R 刷新 · Esc 返回",
+        "Sessions · Live now ({count})" => "会话 · 正在运行 ({count})",
         _ => return None,
     })
 }

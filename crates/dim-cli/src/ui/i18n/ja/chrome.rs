@@ -1201,6 +1201,31 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "New E2B sandbox" => "新しい E2B サンドボックス",
         "Session environments" => "セッション環境",
         "Available environments" => "利用可能な環境",
+        "Live now ({count})" => "実行中 ({count})",
+        "{name} · Live now ({count})" => "{name} · 実行中 ({count})",
+        "{count} sessions · {time}" => "{count} 件のセッション · {time}",
+        "{running} running · {attached} attached" => "{running} 実行中 · {attached} 接続中",
+        "No sessions are running on {name}." => "{name} で実行中のセッションはありません。",
+        "No sessions are running on this computer." => {
+            "このコンピューターで実行中のセッションはありません。"
+        }
+        "Live now" => "実行中",
+        "Live sessions are unavailable on this connection." => {
+            "この接続では実行中のセッションを表示できません。"
+        }
+        "running" => "実行中",
+        "attached" => "接続中",
+        "Projects" => "プロジェクト",
+        "Recent sessions" => "最近のセッション",
+        "New session in this project" => "このプロジェクトで新規セッション",
+        "Enter attach · Esc back" => "Enter 接続 · Esc 戻る",
+        "Enter open · N new session · Esc back" => "Enter 開く · N 新規セッション · Esc 戻る",
+        "Enter select · N new session · Esc back" => "Enter 選択 · N 新規セッション · Esc 戻る",
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Enter 開く · Ctrl+S ここで開始 · Esc 戻る"
+        }
+        "Enter resume · Ctrl+R refresh · Esc back" => "Enter 再開 · Ctrl+R 更新 · Esc 戻る",
+        "Sessions · Live now ({count})" => "セッション · 実行中 ({count})",
         _ => return None,
     })
 }

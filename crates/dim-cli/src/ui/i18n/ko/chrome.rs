@@ -1167,6 +1167,29 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "New E2B sandbox" => "새 E2B 샌드박스",
         "Session environments" => "세션 환경",
         "Available environments" => "추가 가능한 환경",
+        "Live now ({count})" => "실행 중 ({count})",
+        "{name} · Live now ({count})" => "{name} · 실행 중 ({count})",
+        "{count} sessions · {time}" => "세션 {count}개 · {time}",
+        "{running} running · {attached} attached" => "{running} 실행 중 · {attached} 연결됨",
+        "No sessions are running on {name}." => "{name}에서 실행 중인 세션이 없습니다.",
+        "No sessions are running on this computer." => "이 컴퓨터에서 실행 중인 세션이 없습니다.",
+        "Live now" => "실행 중",
+        "Live sessions are unavailable on this connection." => {
+            "이 연결에서는 실행 중인 세션을 볼 수 없습니다."
+        }
+        "running" => "실행 중",
+        "attached" => "연결됨",
+        "Projects" => "프로젝트",
+        "Recent sessions" => "최근 세션",
+        "New session in this project" => "이 프로젝트에서 새 세션",
+        "Enter attach · Esc back" => "Enter 연결 · Esc 뒤로",
+        "Enter open · N new session · Esc back" => "Enter 열기 · N 새 세션 · Esc 뒤로",
+        "Enter select · N new session · Esc back" => "Enter 선택 · N 새 세션 · Esc 뒤로",
+        "Enter open · Ctrl+S start here · Esc back" => {
+            "Enter 열기 · Ctrl+S 여기서 시작 · Esc 뒤로"
+        }
+        "Enter resume · Ctrl+R refresh · Esc back" => "Enter 재개 · Ctrl+R 새로고침 · Esc 뒤로",
+        "Sessions · Live now ({count})" => "세션 · 실행 중 ({count})",
         _ => return None,
     })
 }

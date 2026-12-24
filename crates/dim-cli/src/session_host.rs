@@ -3546,6 +3546,20 @@ impl Worker {
                     }
                 }
             }
+            Command::ActiveSessions => {
+                let result = if self.client.offers("session.active") {
+                    self.client
+                        .typed::<Vec<crate::devices::Session>>(
+                            "session.active",
+                            serde_json::Value::Object(Default::default()),
+                        )
+                        .await
+                        .map_err(|error| error.to_string())
+                } else {
+                    Err("session.active is not offered".into())
+                };
+                self.send(Update::ActiveSessions { result });
+            }
             Command::ListSessions {
                 id,
                 query,

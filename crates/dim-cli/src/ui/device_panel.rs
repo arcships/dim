@@ -8,18 +8,26 @@ use super::{
     theme::Palette,
 };
 use crate::devices::{
-    Device, Devices, Directories, Overview, OverviewSession, Picker, Prepared, Target, display_ip,
-    link_label,
+    Device, Devices, Directories, MethodNote, Overview, OverviewSession, Picker, Prepared,
+    RecentSession, Target, WorkspaceRow, display_ip, link_label,
 };
 use std::{future::Future, sync::Arc};
 use tokio::sync::oneshot;
 
 enum Page {
     Computers(Vec<Device>),
-    Forget { identity: String, name: String },
+    Forget {
+        identity: String,
+        name: String,
+    },
     Addresses,
     Add,
-    Sessions(Vec<OverviewSession>),
+    Sessions,
+    Project {
+        cwd: String,
+        sessions: Vec<RecentSession>,
+    },
+    Live,
     Directories,
 }
 enum Field {
@@ -32,6 +40,10 @@ enum Reply {
     Found(Picker),
     Forgotten,
     Overview(Arc<Target>, Overview),
+    Project {
+        cwd: String,
+        sessions: Vec<RecentSession>,
+    },
     Dirs(Directories),
     Opened(Box<Prepared>),
 }
@@ -64,12 +76,21 @@ pub(super) struct DevicePanel {
     local_return: Option<(String, Option<String>)>,
     reconnect: Option<(String, Option<String>)>,
     error: String,
+    device_name: String,
+    sessions: Vec<OverviewSession>,
+    live: Vec<OverviewSession>,
+    workspaces: Vec<WorkspaceRow>,
+    unavailable: Vec<MethodNote>,
+    picker_notes: Vec<String>,
+    overview_notes: Vec<String>,
+    current_session: Option<String>,
 }
 
 impl DevicePanel {
     pub fn new(
         devices: Devices,
         current: Arc<Target>,
+        current_session: Option<String>,
         local_return: Option<(String, Option<String>)>,
         reconnect: Option<(String, Option<String>)>,
         disconnected: bool,
@@ -87,6 +108,7 @@ impl DevicePanel {
                 false,
             )
             .with_inline_rows()
+            .with_section_headings()
             .without_filter(),
             page: Page::Computers(Vec::new()),
             field: None,
@@ -102,6 +124,14 @@ impl DevicePanel {
             local_return,
             reconnect,
             error: String::new(),
+            device_name: String::new(),
+            sessions: Vec::new(),
+            live: Vec::new(),
+            workspaces: Vec::new(),
+            unavailable: Vec::new(),
+            picker_notes: Vec::new(),
+            overview_notes: Vec::new(),
+            current_session,
         };
         p.computers();
         p
@@ -127,6 +157,8 @@ impl DevicePanel {
         self.found(Picker {
             devices: vec![],
             methods: self.methods.clone(),
+            unavailable: Vec::new(),
+            notes: Vec::new(),
         });
         let devices = self.devices.clone();
         self.request(async move { Ok(Reply::Known(devices.list(false).await?)) });
@@ -134,6 +166,13 @@ impl DevicePanel {
     fn found(&mut self, picker: Picker) {
         let found = picker.devices;
         self.methods = picker.methods;
+        self.unavailable = picker.unavailable;
+        self.picker_notes = picker
+            .notes
+            .iter()
+            .map(|note| crate::sanitize::safe_line(note))
+            .collect();
+        self.list.set_notes(self.picker_notes.clone());
         let mut items = Vec::new();
         if self.disconnected && self.current.address.is_some() {
             items.push(Item::new(
@@ -200,12 +239,17 @@ impl DevicePanel {
             self.found(Picker {
                 devices,
                 methods: self.methods.clone(),
+                unavailable: self.unavailable.clone(),
+                notes: self.picker_notes.clone(),
             });
         } else if self
             .target
             .as_ref()
             .is_some_and(|t| t.id == self.current.id)
-            && matches!(self.page, Page::Sessions(_) | Page::Directories)
+            && matches!(
+                self.page,
+                Page::Sessions | Page::Project { .. } | Page::Live | Page::Directories
+            )
         {
             self.computers();
         }
@@ -312,6 +356,189 @@ impl DevicePanel {
             Ok(Reply::Overview(target, rows))
         });
     }
+
+    fn session_row(&self, session: &OverviewSession, now: u64) -> Item {
+        let label = crate::ui::sessions_panel::session_label(
+            session.title.as_deref(),
+            session.preview.as_deref(),
+            &session.session_id,
+        );
+        let detail = match session.updated_at {
+            Some(updated_at) => format!(
+                "{}  {}",
+                crate::sanitize::safe_line(&session.cwd),
+                crate::ui::sessions_panel::relative_time(updated_at, now)
+            ),
+            None => crate::sanitize::safe_line(&session.cwd),
+        };
+        let mut item = Item::new(
+            format!("session:{}", session.session_id),
+            crate::sanitize::safe_line(&label),
+            detail,
+        );
+        item.active = session.active;
+        item
+    }
+
+    fn live_entry(&self) -> Item {
+        let running = self.live.iter().filter(|session| session.running).count();
+        let attached = self.live.len() - running;
+        let detail = if self.live.is_empty() {
+            String::new()
+        } else {
+            tf(
+                "{running} running · {attached} attached",
+                &[
+                    ("running", &running.to_string()),
+                    ("attached", &attached.to_string()),
+                ],
+            )
+        };
+        Item::new(
+            "live",
+            tf(
+                "Live now ({count})",
+                &[("count", &self.live.len().to_string())],
+            ),
+            detail,
+        )
+    }
+
+    fn live_row(&self, session: &OverviewSession, now: u64) -> Item {
+        let mut label = crate::ui::sessions_panel::session_label(
+            session.title.as_deref(),
+            session.preview.as_deref(),
+            &session.session_id,
+        );
+        if self.current_session.as_deref() == Some(session.session_id.as_str())
+            && self
+                .target
+                .as_ref()
+                .is_some_and(|t| t.id == self.current.id)
+        {
+            label.push_str(" · ");
+            label.push_str(t("Current"));
+        }
+        let state = if session.running {
+            t("running")
+        } else {
+            t("attached")
+        };
+        let updated = session
+            .updated_at
+            .map(|at| crate::ui::sessions_panel::relative_time(at, now))
+            .unwrap_or_default();
+        Item::new(
+            format!("session:{}", session.session_id),
+            crate::sanitize::safe_line(&label),
+            format!(
+                "{} · {} · {}",
+                state,
+                crate::sanitize::safe_line(&session.cwd),
+                updated
+            ),
+        )
+    }
+
+    fn session_page_items(&self) -> Vec<Item> {
+        let now = crate::ui::sessions_panel::now_ms();
+        let mut items = vec![self.live_entry()];
+        if !self.workspaces.is_empty() {
+            items.push(Item::heading(t("Projects")));
+            for workspace in &self.workspaces {
+                let time = if workspace.latest_updated_at > 0 {
+                    crate::ui::sessions_panel::relative_time(workspace.latest_updated_at, now)
+                } else {
+                    String::new()
+                };
+                items.push(Item::new(
+                    format!("project:{}", workspace.cwd),
+                    crate::sanitize::safe_line(&workspace.cwd),
+                    tf(
+                        "{count} sessions · {time}",
+                        &[
+                            ("count", &workspace.session_count.to_string()),
+                            ("time", &time),
+                        ],
+                    ),
+                ));
+            }
+        }
+        items.push(Item::heading(t("Recent sessions")));
+        for session in &self.sessions {
+            items.push(self.session_row(session, now));
+        }
+        items.push(Item::new("new", t("New session…"), t("Choose a directory")));
+        items
+    }
+
+    fn show_sessions(&mut self) {
+        let name = if self.target.as_ref().is_some_and(|t| t.address.is_some()) {
+            self.device_name.clone()
+        } else {
+            t("This computer").to_owned()
+        };
+        self.list.set_title(format!("{} · {}", name, t("Sessions")));
+        self.list
+            .set_hint(t("Enter select · N new session · Esc back").into());
+        self.list.set_notes(self.overview_notes.clone());
+        self.list.set_empty_text("No computers");
+        let items = self.session_page_items();
+        let first = items.first().map(|item| item.id.clone());
+        self.list.set_items(Ok(items), first.as_deref());
+        self.page = Page::Sessions;
+    }
+
+    fn show_live(&mut self) {
+        self.list.set_title(tf(
+            "{name} · Live now ({count})",
+            &[
+                ("name", &self.device_name),
+                ("count", &self.live.len().to_string()),
+            ],
+        ));
+        self.list.set_hint(t("Enter attach · Esc back").into());
+        self.list.set_notes(if self.live.is_empty() {
+            vec![tf(
+                "No sessions are running on {name}.",
+                &[("name", &self.device_name)],
+            )]
+        } else {
+            Vec::new()
+        });
+        let now = crate::ui::sessions_panel::now_ms();
+        let items = self
+            .live
+            .iter()
+            .map(|session| self.live_row(session, now))
+            .collect::<Vec<_>>();
+        self.list.set_items(Ok(items), None);
+        self.page = Page::Live;
+    }
+
+    fn show_project(&mut self, cwd: String) {
+        self.list.set_title(crate::sanitize::safe_line(&cwd));
+        self.list
+            .set_hint(t("Enter open · N new session · Esc back").into());
+        self.list.set_notes(Vec::new());
+        let items = vec![Item::new(
+            "use-project",
+            t("New session in this project"),
+            "",
+        )];
+        self.list.set_items(Ok(items), None);
+        self.page = Page::Project {
+            cwd: cwd.clone(),
+            sessions: Vec::new(),
+        };
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        self.request(async move {
+            let sessions = target.project_sessions(&cwd).await?;
+            Ok(Reply::Project { cwd, sessions })
+        });
+    }
     fn directories(&mut self, path: Option<String>) {
         let Some(target) = self.target.clone() else {
             return;
@@ -362,58 +589,69 @@ impl DevicePanel {
             Ok(Reply::Forgotten) => self.computers(),
             Ok(Reply::Overview(target, overview)) => {
                 self.pairing = None;
-                self.list.set_title(format!(
-                    "{} · {}",
-                    if target.address.is_some() {
-                        &target.name
-                    } else {
-                        t("This computer")
-                    },
-                    t("Sessions")
-                ));
                 let Overview {
                     sessions,
                     recent_error,
+                    live,
+                    workspaces,
                 } = overview;
-                let now = crate::ui::sessions_panel::now_ms();
-                let mut items = Vec::with_capacity(sessions.len() + 1);
-                for session in &sessions {
-                    let label = crate::ui::sessions_panel::session_label(
-                        session.title.as_deref(),
-                        session.preview.as_deref(),
-                        &session.session_id,
-                    );
-                    let detail = match session.updated_at {
-                        Some(updated_at) => format!(
-                            "{}  {}",
-                            crate::sanitize::safe_line(&session.cwd),
-                            crate::ui::sessions_panel::relative_time(updated_at, now)
-                        ),
-                        None => crate::sanitize::safe_line(&session.cwd),
-                    };
-                    let mut item = Item::new(
-                        format!("session:{}", session.session_id),
-                        crate::sanitize::safe_line(&label),
-                        detail,
-                    );
-                    item.active = session.active;
-                    items.push(item);
-                }
-                items.push(Item::new("new", t("New session…"), t("Choose a directory")));
+                self.device_name = if target.address.is_some() {
+                    target.name.clone()
+                } else {
+                    t("This computer").to_owned()
+                };
+                self.list
+                    .set_title(format!("{} · {}", self.device_name, t("Sessions")));
+                self.sessions = sessions;
+                self.live = live;
+                self.workspaces = workspaces;
                 let mut notes = Vec::new();
                 if let Some(error) = &recent_error {
                     notes.push(tf(
                         "Recent sessions unavailable: {error}",
                         &[("error", &crate::sanitize::safe_line(error))],
                     ));
-                } else if sessions.is_empty() {
+                } else if self.sessions.is_empty() {
                     notes.push(t("No saved sessions yet.").to_owned());
                 }
-                self.list.set_notes(notes);
+                self.overview_notes = notes;
+                self.list.set_notes(self.overview_notes.clone());
+                let items = self.session_page_items();
                 let first = items.first().map(|item| item.id.clone());
                 self.list.set_items(Ok(items), first.as_deref());
-                self.page = Page::Sessions(sessions);
+                self.page = Page::Sessions;
                 self.target = Some(target);
+            }
+            Ok(Reply::Project { cwd, sessions }) => {
+                if matches!(&self.page, Page::Project { cwd: current, .. } if *current == cwd) {
+                    if let Page::Project {
+                        sessions: page_sessions,
+                        ..
+                    } = &mut self.page
+                    {
+                        *page_sessions = sessions.clone();
+                    }
+                    let now = crate::ui::sessions_panel::now_ms();
+                    let mut items = vec![Item::new(
+                        "use-project",
+                        t("New session in this project"),
+                        "",
+                    )];
+                    for session in &sessions {
+                        let label = crate::ui::sessions_panel::session_label(
+                            session.title.as_deref(),
+                            session.preview.as_deref(),
+                            &session.session_id,
+                        );
+                        items.push(Item::new(
+                            format!("session:{}", session.session_id),
+                            crate::sanitize::safe_line(&label),
+                            crate::ui::sessions_panel::relative_time(session.updated_at, now),
+                        ));
+                    }
+                    let first = items.first().map(|item| item.id.clone());
+                    self.list.set_items(Ok(items), first.as_deref());
+                }
             }
             Ok(Reply::Dirs(dir)) => {
                 self.list.set_notes(Vec::new());
@@ -431,10 +669,12 @@ impl DevicePanel {
                         "",
                     ));
                 }
-                if dir.path.is_some() {
-                    items.push(Item::new("use", t("Start a session here"), ""))
-                }
                 items.push(Item::new("path", t("Enter a path…"), ""));
+                self.list.set_hint(if dir.path.is_some() {
+                    t("Enter open · Ctrl+S start here · Esc back").into()
+                } else {
+                    t("Enter select · Esc back").into()
+                });
                 self.list.set_items(Ok(items), None);
                 self.page = Page::Directories;
                 self.directory = Some(dir);
@@ -517,13 +757,38 @@ impl DevicePanel {
             self.error.clear();
             return Effect::None;
         }
+        if key.code == KeyCode::Char('s')
+            && key.mods.contains(Modifiers::CTRL)
+            && matches!(self.page, Page::Directories)
+        {
+            if let Some(path) = self.directory.as_ref().and_then(|d| d.path.clone()) {
+                self.open(path, None);
+            }
+            return Effect::None;
+        }
+        if key.code == KeyCode::Char('n') && !key.mods.contains(Modifiers::CTRL) {
+            let cwd = match &self.page {
+                Page::Project { cwd, .. } => Some(cwd.clone()),
+                Page::Sessions => self
+                    .list
+                    .selected_id()
+                    .as_deref()
+                    .and_then(|id| id.strip_prefix("project:").map(str::to_owned)),
+                _ => None,
+            };
+            if let Some(cwd) = cwd {
+                self.open(cwd, None);
+                return Effect::None;
+            }
+        }
         if key.code == KeyCode::Esc {
             self.pending = None;
             match self.page {
                 Page::Computers(_) => return Effect::Close,
-                Page::Forget { .. } | Page::Add | Page::Addresses | Page::Sessions(_) => {
+                Page::Forget { .. } | Page::Add | Page::Addresses | Page::Sessions => {
                     self.computers()
                 }
+                Page::Project { .. } | Page::Live => self.show_sessions(),
                 Page::Directories => {
                     let target = self.target.as_ref().unwrap().clone();
                     self.request(async move {
@@ -548,7 +813,15 @@ impl DevicePanel {
                     let kinds = self
                         .methods
                         .iter()
-                        .map(|kind| Item::new(format!("method:{kind}"), link_label(kind), ""))
+                        .map(|kind| {
+                            let reason = self
+                                .unavailable
+                                .iter()
+                                .find(|note| note.id == *kind)
+                                .map(|note| crate::sanitize::safe_line(&note.reason))
+                                .unwrap_or_default();
+                            Item::new(format!("method:{kind}"), link_label(kind), reason)
+                        })
                         .collect();
                     self.list.set_title(t("Connection method"));
                     let first = self.methods.first().map(|kind| format!("method:{kind}"));
@@ -563,9 +836,11 @@ impl DevicePanel {
                 }
                 "new" => self.directories(None),
                 "path" => self.field = Some((Field::Path, LineInput::new(""))),
-                "use" => {
-                    if let Some(path) = self.directory.as_ref().and_then(|d| d.path.clone()) {
-                        self.open(path, None);
+                "live" => self.show_live(),
+                "use-project" => {
+                    if let Page::Project { cwd, .. } = &self.page {
+                        let cwd = cwd.clone();
+                        self.open(cwd, None);
                     }
                 }
                 _ => {
@@ -573,11 +848,29 @@ impl DevicePanel {
                         self.select_device(a);
                     } else if let Some(a) = id.strip_prefix("remote:") {
                         self.connect(Some(a.into()), String::new());
-                    } else if let Some(id) = id.strip_prefix("session:")
-                        && let Page::Sessions(sessions) = &self.page
-                        && let Some(session) = sessions.iter().find(|s| s.session_id == id)
-                    {
-                        self.open(session.cwd.clone(), Some(id.into()));
+                    } else if let Some(cwd) = id.strip_prefix("project:") {
+                        self.show_project(cwd.to_owned());
+                    } else if let Some(id) = id.strip_prefix("session:") {
+                        let resume = match &self.page {
+                            Page::Sessions => self
+                                .sessions
+                                .iter()
+                                .find(|session| session.session_id == id)
+                                .map(|session| session.cwd.clone()),
+                            Page::Project { sessions, .. } => sessions
+                                .iter()
+                                .find(|session| session.session_id == id)
+                                .map(|session| session.cwd.clone()),
+                            Page::Live => self
+                                .live
+                                .iter()
+                                .find(|session| session.session_id == id)
+                                .map(|session| session.cwd.clone()),
+                            _ => None,
+                        };
+                        if let Some(cwd) = resume {
+                            self.open(cwd, Some(id.to_owned()));
+                        }
                     } else if let Some(p) = id.strip_prefix("dir:") {
                         self.directories((!p.is_empty()).then(|| p.to_owned()));
                     }
