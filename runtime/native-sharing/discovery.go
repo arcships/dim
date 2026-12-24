@@ -177,8 +177,15 @@ func labelDevices(devices []device) {
 }
 
 type pickerResult struct {
-	Devices []device `json:"devices"`
-	Methods []string `json:"methods"`
+	Devices     []device     `json:"devices"`
+	Methods     []string     `json:"methods"`
+	Unavailable []methodNote `json:"unavailable,omitempty"`
+	Notes       []string     `json:"notes,omitempty"`
+}
+
+type methodNote struct {
+	ID     string `json:"id"`
+	Reason string `json:"reason"`
 }
 
 func listDevices(ctx context.Context, dir string, discover, picker, includeAccount bool) error {
@@ -206,6 +213,9 @@ func listDevices(ctx context.Context, dir string, discover, picker, includeAccou
 			result.Devices = append(result.Devices, account.devices...)
 		}
 	}
+	if discover {
+		result.Notes = emptyDiscoveryNotes(result)
+	}
 	labelDevices(result.Devices)
 	if picker {
 		for i := range result.Devices {
@@ -214,6 +224,26 @@ func listDevices(ctx context.Context, dir string, discover, picker, includeAccou
 		return json.NewEncoder(os.Stdout).Encode(result)
 	}
 	return json.NewEncoder(os.Stdout).Encode(result.Devices)
+}
+
+func emptyDiscoveryNotes(result pickerResult) []string {
+	var notes []string
+	for _, id := range result.Methods {
+		unavailable := slices.ContainsFunc(result.Unavailable, func(note methodNote) bool { return note.ID == id })
+		shared := slices.ContainsFunc(result.Devices, func(d device) bool {
+			return slices.ContainsFunc(d.Routes, func(r route) bool { return r.Type == id })
+		})
+		if unavailable || shared {
+			continue
+		}
+		switch id {
+		case "lan":
+			notes = append(notes, "No computers share over the local network yet. On the other computer run: dimcode share enable")
+		case "tailscale":
+			notes = append(notes, "No computers share over Tailscale yet. On the other computer run: dimcode share enable, share method tailscale on, and share tailscale allow this computer; its tailnet node must carry the tag:dim-share ACL tag")
+		}
+	}
+	return notes
 }
 
 func availableDevices(ctx context.Context, dir string, st settings, devices []device, discover bool) (pickerResult, error) {
@@ -226,12 +256,12 @@ func availableDevices(ctx context.Context, dir string, st settings, devices []de
 	}
 	for _, id := range slices.Sorted(maps.Keys(sharingMethods)) {
 		if find := sharingMethods[id].discover; find != nil {
-			available, candidates, err := find(ctx, dir, st, discover)
+			available, candidates, reason, err := find(ctx, dir, st, discover)
 			if err != nil {
 				return pickerResult{}, err
 			}
 			if !available {
-				continue
+				result.Unavailable = append(result.Unavailable, methodNote{id, reason})
 			}
 			for _, candidate := range candidates {
 				candidate.Routes = slices.DeleteFunc(candidate.Routes, func(r route) bool {
@@ -253,9 +283,9 @@ func availableDevices(ctx context.Context, dir string, st settings, devices []de
 	return result, nil
 }
 
-func discoverLAN(ctx context.Context, _ string, _ settings, discover bool) (bool, []device, error) {
+func discoverLAN(ctx context.Context, _ string, _ settings, discover bool) (bool, []device, string, error) {
 	if !discover {
-		return true, nil, nil
+		return true, nil, "", nil
 	}
 	var observed bytes.Buffer
 	window, cancel := context.WithTimeout(ctx, 12*time.Second)
@@ -267,7 +297,7 @@ func discoverLAN(ctx context.Context, _ string, _ settings, discover bool) (bool
 	var candidates []mdns.Candidate
 	if err == nil {
 		if err = json.Unmarshal(observed.Bytes(), &candidates); err != nil {
-			return false, nil, err
+			return false, nil, "", err
 		}
 	}
 	var devices []device
@@ -291,5 +321,5 @@ func discoverLAN(ctx context.Context, _ string, _ settings, discover bool) (bool
 			devices = append(devices, candidate)
 		}
 	}
-	return true, devices, nil
+	return true, devices, "", nil
 }

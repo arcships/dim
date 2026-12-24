@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -160,7 +161,7 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 			return nil, targetInfo{}, err
 		}
 	} else if _, err := systemTailnet(startup); err != nil {
-		return nil, targetInfo{}, err
+		return nil, targetInfo{}, fmt.Errorf("this computer: %s", tailnetUnavailableNote(err))
 	}
 	attempt, err := os.MkdirTemp(dir, ".tailnet-")
 	if err != nil {
@@ -190,7 +191,7 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 	info, err := h.waitForTerminal(startup, attempt)
 	if err != nil {
 		h.close()
-		return nil, targetInfo{}, err
+		return nil, targetInfo{}, fmt.Errorf("the other computer did not answer over tailscale — on it run: dimcode share enable, share method tailscale on, and share tailscale allow this computer (%w)", err)
 	}
 	if pair.Input != nil {
 		if err := load(filepath.Join(attempt, "paired.json"), &pair.Credential); err != nil {
@@ -203,44 +204,65 @@ func connectTailnet(ctx, startup context.Context, dir, address string, cfg termi
 	return h, info, nil
 }
 
-func clientTailnetStatus(ctx context.Context, dir, node string) *ipnstate.Status {
+func clientTailnetStatus(ctx context.Context, dir, node string) (*ipnstate.Status, error) {
 	check, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return tailnetStatus(check, dir, node)
 }
 
-func tailnetStatus(ctx context.Context, dir, node string) *ipnstate.Status {
+func tailnetStatus(ctx context.Context, dir, node string) (*ipnstate.Status, error) {
 	var st *ipnstate.Status
 	var err error
 	if node == "" {
 		st, err = systemTailnetAPI.Status(ctx)
+		if err != nil {
+			return nil, errors.New("tailscaled-unavailable")
+		}
 	} else {
 		candidate, lock, leaseErr := leaseTailnetNode(ctx, dir, node)
 		if leaseErr != nil {
-			return nil
+			return nil, leaseErr
 		}
 		defer lock.Unlock()
 		if os.Getenv("TS_AUTHKEY") == "" && os.Getenv("TS_AUTH_KEY") == "" {
 			if _, err := os.Stat(filepath.Join(candidate.StateDir, "tailscaled.state")); err != nil {
-				return nil
+				return nil, errors.New("tailscaled-unavailable")
 			}
 		}
 		server := &tsnet.Server{Dir: candidate.StateDir, Hostname: candidate.Hostname}
 		defer server.Close()
 		st, err = server.Up(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err != nil || tailnetReady(st) != nil {
-		return nil
+	if err := tailnetReady(st); err != nil {
+		return nil, err
 	}
-	return st
+	return st, nil
 }
 
-func discoverTailnet(ctx context.Context, dir string, s settings, discover bool) (bool, []device, error) {
-	st := clientTailnetStatus(ctx, dir, s.Tailnet.Node)
-	if st == nil || !discover {
-		return st != nil, nil, nil
+func tailnetUnavailableNote(err error) string {
+	switch err.Error() {
+	case "tailscaled-unavailable":
+		return "Tailscale is not running on this computer"
+	case "tailnet-not-ready":
+		return "Tailscale on this computer is signed in but not ready"
+	case "node-key-expired":
+		return "This computer's tailscale login has expired — reconnect tailscale"
 	}
-	return true, tailnetCandidates(st), nil
+	return err.Error()
+}
+
+func discoverTailnet(ctx context.Context, dir string, s settings, discover bool) (bool, []device, string, error) {
+	st, err := clientTailnetStatus(ctx, dir, s.Tailnet.Node)
+	if err != nil {
+		return false, nil, tailnetUnavailableNote(err), nil
+	}
+	if !discover {
+		return true, nil, "", nil
+	}
+	return true, tailnetCandidates(st), "", nil
 }
 
 func tailnetCandidates(st *ipnstate.Status) []device {

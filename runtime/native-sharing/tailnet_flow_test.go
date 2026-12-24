@@ -131,11 +131,11 @@ func TestPackagedTailnet(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if tailnetStatus(t.Context(), dir, "picker") == nil {
+	if _, err := tailnetStatus(t.Context(), dir, "picker"); err != nil {
 		t.Fatal("the picker must offer an authenticated embedded node")
 	}
 	control.SetExpireAllNodes(true)
-	if clientTailnetStatus(t.Context(), dir, "picker") != nil {
+	if _, err := clientTailnetStatus(t.Context(), dir, "picker"); err == nil {
 		t.Fatal("the picker offered an expired embedded node with saved state")
 	}
 }
