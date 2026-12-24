@@ -578,7 +578,6 @@ impl DevicePanel {
             Err(_) => Err("Connection request ended".into()),
         };
         self.pending = None;
-        self.list.set_hint(t("Enter select · Esc back").into());
         match reply {
             Ok(Reply::Known(rows)) => {
                 self.found(rows);
@@ -616,6 +615,8 @@ impl DevicePanel {
                 }
                 self.overview_notes = notes;
                 self.list.set_notes(self.overview_notes.clone());
+                self.list
+                    .set_hint(t("Enter select · N new session · Esc back").into());
                 let items = self.session_page_items();
                 let first = items.first().map(|item| item.id.clone());
                 self.list.set_items(Ok(items), first.as_deref());
@@ -650,6 +651,8 @@ impl DevicePanel {
                         ));
                     }
                     let first = items.first().map(|item| item.id.clone());
+                    self.list
+                        .set_hint(t("Enter open · N new session · Esc back").into());
                     self.list.set_items(Ok(items), first.as_deref());
                 }
             }
@@ -669,11 +672,10 @@ impl DevicePanel {
                         "",
                     ));
                 }
-                items.push(Item::new("path", t("Enter a path…"), ""));
                 self.list.set_hint(if dir.path.is_some() {
-                    t("Enter open · Ctrl+S start here · Esc back").into()
+                    t("Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back").into()
                 } else {
-                    t("Enter select · Esc back").into()
+                    t("Enter open · Ctrl+P type a path · Esc back").into()
                 });
                 self.list.set_items(Ok(items), None);
                 self.page = Page::Directories;
@@ -757,12 +759,17 @@ impl DevicePanel {
             self.error.clear();
             return Effect::None;
         }
-        if key.code == KeyCode::Char('s')
-            && key.mods.contains(Modifiers::CTRL)
+        if key.mods.contains(Modifiers::CTRL)
+            && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('p'))
             && matches!(self.page, Page::Directories)
         {
-            if let Some(path) = self.directory.as_ref().and_then(|d| d.path.clone()) {
+            if key.code == KeyCode::Char('s')
+                && let Some(path) = self.directory.as_ref().and_then(|d| d.path.clone())
+            {
                 self.open(path, None);
+            }
+            if key.code == KeyCode::Char('p') {
+                self.field = Some((Field::Path, LineInput::new("")));
             }
             return Effect::None;
         }
@@ -835,8 +842,7 @@ impl DevicePanel {
                     ));
                 }
                 "new" => self.directories(None),
-                "path" => self.field = Some((Field::Path, LineInput::new(""))),
-                "live" => self.show_live(),
+                                "live" => self.show_live(),
                 "use-project" => {
                     if let Page::Project { cwd, .. } = &self.page {
                         let cwd = cwd.clone();

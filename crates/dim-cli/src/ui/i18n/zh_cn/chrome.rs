@@ -1119,11 +1119,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter attach · Esc back" => "Enter 接入 · Esc 返回",
         "Enter open · N new session · Esc back" => "Enter 打开 · N 新会话 · Esc 返回",
         "Enter select · N new session · Esc back" => "Enter 选择 · N 新会话 · Esc 返回",
-        "Enter open · Ctrl+S start here · Esc back" => {
-            "Enter 打开 · Ctrl+S 在此开会话 · Esc 返回"
-        }
         "Enter resume · Ctrl+R refresh · Esc back" => "Enter 恢复 · Ctrl+R 刷新 · Esc 返回",
         "Sessions · Live now ({count})" => "会话 · 正在运行 ({count})",
+        "Ctrl+P type a path" => "Ctrl+P 输入路径",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter 打开 · Ctrl+S 在此开会话 · Ctrl+P 输入路径 · Esc 返回",
+        "Enter open · Ctrl+P type a path · Esc back" => "Enter 打开 · Ctrl+P 输入路径 · Esc 返回",
         _ => return None,
     })
 }

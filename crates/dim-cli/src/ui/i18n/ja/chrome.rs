@@ -1221,11 +1221,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter attach · Esc back" => "Enter 接続 · Esc 戻る",
         "Enter open · N new session · Esc back" => "Enter 開く · N 新規セッション · Esc 戻る",
         "Enter select · N new session · Esc back" => "Enter 選択 · N 新規セッション · Esc 戻る",
-        "Enter open · Ctrl+S start here · Esc back" => {
-            "Enter 開く · Ctrl+S ここで開始 · Esc 戻る"
-        }
         "Enter resume · Ctrl+R refresh · Esc back" => "Enter 再開 · Ctrl+R 更新 · Esc 戻る",
         "Sessions · Live now ({count})" => "セッション · 実行中 ({count})",
+        "Ctrl+P type a path" => "Ctrl+P パスを入力",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter 開く · Ctrl+S ここで開始 · Ctrl+P パスを入力 · Esc 戻る",
+        "Enter open · Ctrl+P type a path · Esc back" => "Enter 開く · Ctrl+P パスを入力 · Esc 戻る",
         _ => return None,
     })
 }

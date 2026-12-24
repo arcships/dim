@@ -1287,13 +1287,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter select · N new session · Esc back" => {
             "Enter seleccionar · N nueva sesión · Esc atrás"
         }
-        "Enter open · Ctrl+S start here · Esc back" => {
-            "Enter abrir · Ctrl+S iniciar aquí · Esc atrás"
-        }
         "Enter resume · Ctrl+R refresh · Esc back" => {
             "Enter reanudar · Ctrl+R actualizar · Esc atrás"
         }
         "Sessions · Live now ({count})" => "Sesiones · En vivo ({count})",
+        "Ctrl+P type a path" => "Ctrl+P escribir una ruta",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter abrir · Ctrl+S iniciar aquí · Ctrl+P escribir una ruta · Esc atrás",
+        "Enter open · Ctrl+P type a path · Esc back" => "Enter abrir · Ctrl+P escribir una ruta · Esc atrás",
         _ => return None,
     })
 }

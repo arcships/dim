@@ -1279,13 +1279,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter select · N new session · Esc back" => {
             "Entrée sélectionner · N nouvelle session · Échap retour"
         }
-        "Enter open · Ctrl+S start here · Esc back" => {
-            "Entrée ouvrir · Ctrl+S démarrer ici · Échap retour"
-        }
         "Enter resume · Ctrl+R refresh · Esc back" => {
             "Entrée reprendre · Ctrl+R actualiser · Échap retour"
         }
         "Sessions · Live now ({count})" => "Sessions · Actives ({count})",
+        "Ctrl+P type a path" => "Ctrl+P saisir un chemin",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Entrée ouvrir · Ctrl+S démarrer ici · Ctrl+P saisir un chemin · Échap retour",
+        "Enter open · Ctrl+P type a path · Esc back" => "Entrée ouvrir · Ctrl+P saisir un chemin · Échap retour",
         _ => return None,
     })
 }

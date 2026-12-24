@@ -1782,14 +1782,14 @@ const scenarios = [
           }
           await terminal.waitFor('OfficeFixture · Sessions');
           terminal.key('End', 'Enter');
-          await terminal.waitFor('Enter a path…');
-          terminal.key('End', 'Enter');
+          await terminal.waitFor('Ctrl+S start here');
+          terminal.key('C-p');
           await terminal.waitFor('Directory path');
           terminal.send(project);
           terminal.key('Enter');
           await terminal.waitFor('vendor');
           assert(!terminal.capture().includes('.fixture-hidden'));
-          terminal.key('End', 'Up', 'Enter');
+          terminal.key('C-s');
           await terminal.waitFor('OfficeFixture:');
           terminal.send('/devices');
           terminal.key('Enter');
@@ -1818,7 +1818,7 @@ const scenarios = [
           await devicesOverDraft();
           terminal.key('Home', 'Down', 'Enter');
           await terminal.waitFor('OfficeFixture · Sessions');
-          terminal.key('Home', 'Enter');
+          terminal.key('Home', 'Down', 'Down', 'Enter');
           await terminal.waitFor('OfficeFixture:');
           await terminal.waitFor(topic);
           assert(!terminal.capture().includes('local draft'));
@@ -2086,6 +2086,7 @@ const scenarios = [
         terminal.send('/devices');
         terminal.key('Enter');
         await terminal.waitFor('Computers');
+        await terminal.waitFor('Add by address');
         terminal.key('End', 'Enter');
         await terminal.waitFor('Connection method');
         terminal.key('Home', 'Enter');
@@ -2124,7 +2125,7 @@ const scenarios = [
         const recent = await terminal.waitFor('Older fixture');
         assert.ok(recent.indexOf('Newer fixture') < recent.indexOf('Older fixture'));
         assert.ok(!recent.includes('●'), 'a list with no open Session has no dot');
-        terminal.key('Down', 'Enter');
+        terminal.key('Down', 'Down', 'Down', 'Down', 'Enter');
         await terminal.waitFor('older fixture session', {history: true});
         await terminal.waitFor('OfficeFixture:');
         const opened = await state();

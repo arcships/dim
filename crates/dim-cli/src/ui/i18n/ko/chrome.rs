@@ -1185,11 +1185,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter attach · Esc back" => "Enter 연결 · Esc 뒤로",
         "Enter open · N new session · Esc back" => "Enter 열기 · N 새 세션 · Esc 뒤로",
         "Enter select · N new session · Esc back" => "Enter 선택 · N 새 세션 · Esc 뒤로",
-        "Enter open · Ctrl+S start here · Esc back" => {
-            "Enter 열기 · Ctrl+S 여기서 시작 · Esc 뒤로"
-        }
         "Enter resume · Ctrl+R refresh · Esc back" => "Enter 재개 · Ctrl+R 새로고침 · Esc 뒤로",
         "Sessions · Live now ({count})" => "세션 · 실행 중 ({count})",
+        "Ctrl+P type a path" => "Ctrl+P 경로 입력",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter 열기 · Ctrl+S 여기서 시작 · Ctrl+P 경로 입력 · Esc 뒤로",
+        "Enter open · Ctrl+P type a path · Esc back" => "Enter 열기 · Ctrl+P 경로 입력 · Esc 뒤로",
         _ => return None,
     })
 }

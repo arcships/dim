@@ -1245,13 +1245,13 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Enter attach · Esc back" => "Enter sambung · Esc kembali",
         "Enter open · N new session · Esc back" => "Enter buka · N sesi baru · Esc kembali",
         "Enter select · N new session · Esc back" => "Enter pilih · N sesi baru · Esc kembali",
-        "Enter open · Ctrl+S start here · Esc back" => {
-            "Enter buka · Ctrl+S mulai di sini · Esc kembali"
-        }
         "Enter resume · Ctrl+R refresh · Esc back" => {
             "Enter lanjutkan · Ctrl+R segarkan · Esc kembali"
         }
         "Sessions · Live now ({count})" => "Sesi · Aktif ({count})",
+        "Ctrl+P type a path" => "Ctrl+P ketik jalur",
+        "Enter open · Ctrl+S start here · Ctrl+P type a path · Esc back" => "Enter buka · Ctrl+S mulai di sini · Ctrl+P ketik jalur · Esc kembali",
+        "Enter open · Ctrl+P type a path · Esc back" => "Enter buka · Ctrl+P ketik jalur · Esc kembali",
         _ => return None,
     })
 }
