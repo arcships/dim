@@ -3344,7 +3344,7 @@ async fn set_branch_title_matches_sqlite_and_preserves_branch_create_event() {
 
 #[tokio::test]
 #[ignore = "requires a disposable PostgreSQL database"]
-async fn postgres_upgrades_format_11_to_12_and_refuses_future_format() {
+async fn postgres_upgrades_format_12_to_13_and_refuses_future_format() {
     let url_file = PathBuf::from(
         std::env::var_os("DIM_TEST_POSTGRES_URL_FILE").expect("DIM_TEST_POSTGRES_URL_FILE"),
     );
@@ -3352,7 +3352,7 @@ async fn postgres_upgrades_format_11_to_12_and_refuses_future_format() {
         .expect("read DIM_TEST_POSTGRES_URL_FILE")
         .trim()
         .to_owned();
-    let schema = format!("dim_v11_v12_{}", Uuid::new_v4().simple());
+    let schema = format!("dim_v12_v13_{}", Uuid::new_v4().simple());
     let (observer, conn) = tokio_postgres::connect(&base_url, tokio_postgres::NoTls)
         .await
         .unwrap();
@@ -3368,7 +3368,7 @@ async fn postgres_upgrades_format_11_to_12_and_refuses_future_format() {
 
     let first = PostgresStorage::open(&scoped).await.unwrap();
     let pg = PostgresTimelineStore::new(first.clone());
-    pg.create_session("v11-session", &SessionConfig::default())
+    pg.create_session("v12-session", &SessionConfig::default())
         .await
         .unwrap();
     drop(pg);
@@ -3376,7 +3376,7 @@ async fn postgres_upgrades_format_11_to_12_and_refuses_future_format() {
 
     observer
         .execute(
-            &format!("UPDATE {schema}.dim_store_format SET version = 11 WHERE singleton"),
+            &format!("UPDATE {schema}.dim_store_format SET version = 12 WHERE singleton"),
             &[],
         )
         .await
@@ -3392,13 +3392,13 @@ async fn postgres_upgrades_format_11_to_12_and_refuses_future_format() {
         .unwrap()
         .get(0);
     assert!(
-        marker >= 12,
-        "the v11 upgrade must write at least v12: {marker}"
+        marker >= 13,
+        "the v12 upgrade must write at least v13: {marker}"
     );
     assert_eq!(marker, dim_app_server::storage::postgres::FORMAT);
     let count: i64 = observer
         .query_one(
-            &format!("SELECT count(*) FROM {schema}.agent_sessions WHERE session_id='v11-session'"),
+            &format!("SELECT count(*) FROM {schema}.agent_sessions WHERE session_id='v12-session'"),
             &[],
         )
         .await

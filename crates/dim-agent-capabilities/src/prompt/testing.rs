@@ -10,12 +10,15 @@ pub(crate) enum Stage {
     Preparation,
     MemberSeed,
     MemberOrder,
+    Inheritance,
+    InheritanceBlocked,
     TurnStart,
     TurnFence,
     TurnWritten,
     ToolAdopt,
     ToolWatch,
     ToolAdopted,
+    PublishSelected,
 }
 
 type Hold = (
@@ -158,12 +161,38 @@ pub(crate) fn member_order_blocked(session_id: &str, stage: Stage) {
     let _ = stopped(session_id, MEMBER_BRANCH, stage).map(|(arrived, _)| arrived.send(()));
 }
 
+pub fn hold_inheritance_read(session_id: &str, point: &str) -> HeldRebuild {
+    hold_stage(session_id, point, Stage::Inheritance)
+}
+
+pub fn hold_inheritance_blocked(session_id: &str) -> HeldRebuild {
+    hold_stage(session_id, MEMBER_BRANCH, Stage::InheritanceBlocked)
+}
+
+pub(crate) fn sync_inherited_read(session_id: &str, point: &str) {
+    let branch = point;
+    if stopped(session_id, branch, Stage::Inheritance).is_none() {
+        return;
+    }
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(stop(session_id, branch, Stage::Inheritance));
+    });
+}
+
 pub fn hold_turn_start(session_id: &str) -> HeldRebuild {
     hold_stage(session_id, MEMBER_BRANCH, Stage::TurnStart)
 }
 
 pub fn hold_turn_fence(session_id: &str) -> HeldRebuild {
     hold_stage(session_id, MEMBER_BRANCH, Stage::TurnFence)
+}
+
+pub fn hold_publish_selected(session_id: &str, branch_id: &str) -> HeldRebuild {
+    hold_stage(session_id, branch_id, Stage::PublishSelected)
+}
+
+pub(crate) async fn publish_selected(session_id: &str, branch_id: &str) {
+    stop(session_id, branch_id, Stage::PublishSelected).await;
 }
 
 pub fn hold_turn_written(session_id: &str) -> HeldRebuild {

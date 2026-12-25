@@ -1846,7 +1846,12 @@ impl DynPlugin for ToolRegistryPlugin {
                 let registration = Arc::downgrade(&registry);
                 let mut state = registry.host_config.lock().unwrap();
                 inheritance
-                    .register(&registry.session_id, &mut state, registration)
+                    .register(
+                        &registry.session_id,
+                        &mut state,
+                        &registry.config,
+                        registration,
+                    )
                     .map_err(|error| rutis::Error::msg(error.to_string()))?;
                 state.inheritance = Some(inheritance);
             }

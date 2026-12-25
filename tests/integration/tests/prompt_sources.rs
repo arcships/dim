@@ -1,5 +1,6 @@
 use crate::local_support;
 
+use dim_agent_capabilities::prompt::testing::instruction_reads;
 use dim_agent_capabilities::prompt_sources::{PromptSourcesConfig, refresh};
 use dim_agent_runtime::testing::chain_events;
 use dim_agent_runtime::*;
@@ -519,4 +520,36 @@ async fn the_base_prompt_requires_computed_deliverable_numbers_and_marks_limited
         in_order(&system, &["Objectivity:", "Engineering:"]);
         env.agent.close().await.unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_host_without_session_inheritance_keeps_a_creation_off_source_off() {
+    let dirs = Dirs::new();
+    let cwd = dirs.dir("root");
+    let project = cwd.join("AGENTS.md");
+    dirs.write(&project, "PROJECT-OFF-INHERITANCE");
+    let env = env(&dirs, Options::default()).await;
+    let session = env
+        .agent
+        .create_session(
+            SessionConfig {
+                cwd: cwd.to_string_lossy().into_owned(),
+                system_prompt: "SESSION-S".into(),
+                tools: Some(vec!["gate".into()]),
+                instructions: InstructionSources {
+                    project_instructions: InstructionMode::Off,
+                    ..Default::default()
+                },
+                ..SessionConfig::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    run(&session, "hello").await;
+    let sent = requests(&session).await;
+    let body = request_text(sent.last().expect("a request"));
+    assert!(!body.contains("PROJECT-OFF-INHERITANCE"), "{body}");
+    assert_eq!(instruction_reads(&project), 0);
+    env.agent.close().await.unwrap();
 }

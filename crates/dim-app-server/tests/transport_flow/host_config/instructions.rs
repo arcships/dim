@@ -1,11 +1,12 @@
 use super::*;
 use dim_agent_capabilities::{
-    prompt::testing::{hold_first_preparation, instruction_reads},
+    prompt::testing::{HeldRead, hold_first_preparation, instruction_reads},
     prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS},
 };
 
 const FEATURE: &str = "session.host_config.instructions";
 const UPDATE_FEATURE: &str = "session.host_config.update.instructions";
+const REENABLE_FEATURE: &str = "session.host_config.update.instructions.reenable";
 
 pub(super) async fn negotiated(server: &RunningServer, version: u32) -> Client {
     let client = Client::new_version_offering(server, false, version, &[FEATURE]).await;
@@ -20,14 +21,26 @@ pub(super) async fn negotiated(server: &RunningServer, version: u32) -> Client {
 }
 
 pub(super) async fn instruction_updates(server: &RunningServer, version: u32) -> Client {
-    let client =
-        Client::new_version_offering(server, false, version, &[FEATURE, UPDATE_FEATURE]).await;
+    let client = Client::new_version_offering(
+        server,
+        false,
+        version,
+        &[FEATURE, UPDATE_FEATURE, REENABLE_FEATURE],
+    )
+    .await;
     assert!(
         client
             .features
             .as_array()
             .unwrap()
             .contains(&json!(UPDATE_FEATURE))
+    );
+    assert!(
+        client
+            .features
+            .as_array()
+            .unwrap()
+            .contains(&json!(REENABLE_FEATURE))
     );
     client
 }
@@ -173,27 +186,24 @@ async fn instruction_negotiation_covers_creation_queries_and_updates() {
             UPDATE,
             json!({
                 "sessionId":id,"expectedVersion":version,"tools":["read"],
-                "appendSystemPrompt":"rejected","userInstructions":"auto"
+                "appendSystemPrompt":"reopened","userInstructions":"auto"
             }),
         )
         .await;
-    assert_eq!(reenable_mixed["error"]["code"], -32602, "{reenable_mixed}");
+    assert_ok(&reenable_mixed);
+    let version = reenable_mixed["result"]["version"].as_u64().unwrap();
     assert_eq!(
-        reenable_mixed["error"]["data"]["appError"], "invalid_params",
-        "{reenable_mixed}"
-    );
-    assert!(
-        reenable_mixed["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("new session"),
-        "{reenable_mixed}"
+        reenable_mixed["result"],
+        json!({
+            "version":version,"tools":["read"],"appendSystemPrompt":"reopened",
+            "projectInstructions":"auto","userInstructions":"auto"
+        })
     );
     assert_eq!(
         updates.rpc(GET, get.clone()).await["result"],
         json!({
-            "version":version,"tools":["glob"],"appendSystemPrompt":"mixed",
-            "projectInstructions":"auto","userInstructions":"off"
+            "version":version,"tools":["read"],"appendSystemPrompt":"reopened",
+            "projectInstructions":"auto","userInstructions":"auto"
         })
     );
     let disabled_project = updates
@@ -209,8 +219,8 @@ async fn instruction_negotiation_covers_creation_queries_and_updates() {
     assert_eq!(
         disabled_project["result"],
         json!({
-            "version":version,"tools":["glob"],"appendSystemPrompt":"mixed",
-            "projectInstructions":"off","userInstructions":"off"
+            "version":version,"tools":["read"],"appendSystemPrompt":"reopened",
+            "projectInstructions":"off","userInstructions":"auto"
         })
     );
     let reenable_project = updates
@@ -221,21 +231,25 @@ async fn instruction_negotiation_covers_creation_queries_and_updates() {
             }),
         )
         .await;
+    assert_ok(&reenable_project);
+    let version = reenable_project["result"]["version"].as_u64().unwrap();
     assert_eq!(
-        reenable_project["error"]["code"], -32602,
-        "{reenable_project}"
+        reenable_project["result"],
+        json!({
+            "version":version,"tools":["read"],"appendSystemPrompt":"reopened",
+            "projectInstructions":"auto","userInstructions":"auto"
+        })
     );
-    assert_eq!(
-        reenable_project["error"]["data"]["appError"], "invalid_params",
-        "{reenable_project}"
-    );
-    assert_eq!(
-        old.rpc(
+    let old_update = old
+        .rpc(
             UPDATE,
-            json!({"sessionId":id,"expectedVersion":version,"tools":["glob"]})
+            json!({"sessionId":id,"expectedVersion":version,"tools":["glob"]}),
         )
-        .await["result"],
-        json!({"version":version,"tools":["glob"],"appendSystemPrompt":"mixed"})
+        .await;
+    let version = old_update["result"]["version"].as_u64().unwrap();
+    assert_eq!(
+        old_update["result"],
+        json!({"version":version,"tools":["glob"],"appendSystemPrompt":"reopened"})
     );
     assert_eq!(
         queries
@@ -1129,7 +1143,7 @@ async fn a_late_instruction_read_never_restores_a_disabled_source() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stale_read_after_disable_and_rejected_reenable_is_dropped() {
+async fn a_stale_read_after_disable_is_dropped() {
     use std::io::Write;
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
@@ -1157,18 +1171,6 @@ async fn a_stale_read_after_disable_and_rejected_reenable_is_dropped() {
     );
     std::fs::remove_file(&project).unwrap();
     std::fs::write(&project, "CURRENT_RULE_AFTER_OFF").unwrap();
-    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
-    let rejected = client
-        .rpc(
-            UPDATE,
-            json!({
-                "sessionId":id,"expectedVersion":version,
-                "tools":[],"projectInstructions":"auto"
-            }),
-        )
-        .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
-    assert_eq!(rejected["error"]["data"]["appError"], "invalid_params");
     let reads = instruction_reads(&project);
     let next = turn_messages(&mut client, &model, &id, "main", "after off").await;
     assert!(rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
@@ -1222,16 +1224,6 @@ async fn a_stale_instruction_batch_never_overrides_the_latest_adoption() {
             )
             .await,
     );
-    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
-    let rejected = client
-        .rpc(
-            UPDATE,
-            json!({
-                "sessionId":id,"expectedVersion":version,"projectInstructions":"auto"
-            }),
-        )
-        .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
     let next = turn_messages(&mut client, &model, &id, "main", "disabled").await;
     assert!(rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
     fifo.write_all(b"USER_RULE_2986").unwrap();
@@ -1359,7 +1351,7 @@ async fn project_precedence_on_a_shared_path_follows_the_project_switch() {
         (reads.0, reads.1 + 1)
     );
     let version = changed["result"]["version"].clone();
-    let rejected = client
+    let reenabled = client
         .rpc(
             UPDATE,
             json!({
@@ -1367,9 +1359,21 @@ async fn project_precedence_on_a_shared_path_follows_the_project_switch() {
             }),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
-    assert_eq!(rejected["error"]["data"]["appError"], "invalid_params");
-    assert_eq!(active("main"), vec![USER_INSTRUCTIONS.to_string()]);
+    assert_ok(&reenabled);
+    let restored = turn_messages(&mut client, &model, &id, "main", "project back").await;
+    assert!(rule_revoked(&restored, USER_INSTRUCTIONS), "{restored}");
+    assert_eq!(active("main"), vec![PROJECT_INSTRUCTIONS.to_string()]);
+    assert_eq!(
+        (instruction_reads(&project), instruction_reads(&user)),
+        (reads.0 + 1, reads.1 + 1),
+        "reopening the project source reads the shared file once and revokes the user copy"
+    );
+    let settled = turn_messages(&mut client, &model, &id, "main", "settled").await;
+    assert!(rule_revoked(&settled, USER_INSTRUCTIONS), "{settled}");
+    assert_eq!(
+        (instruction_reads(&project), instruction_reads(&user)),
+        (reads.0 + 1, reads.1 + 1)
+    );
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1400,7 +1404,7 @@ async fn project_switches_do_not_extra_read_a_separate_user_source() {
         "separate user source must not be re-read when the project switches"
     );
     let version = changed["result"]["version"].clone();
-    let rejected = client
+    let reenabled = client
         .rpc(
             UPDATE,
             json!({
@@ -1408,17 +1412,27 @@ async fn project_switches_do_not_extra_read_a_separate_user_source() {
             }),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_ok(&reenabled);
+    let restored = turn_messages(&mut client, &model, &id, "main", "project back").await;
+    assert!(restored.contains("PROJECT_RULE_2986"), "{restored}");
+    assert!(restored.contains("USER_RULE_2986"), "{restored}");
     assert_eq!(
         (instruction_reads(&project), instruction_reads(&user)),
-        reads
+        (reads.0 + 1, reads.1),
+        "reopening the project source must not re-read a separate user source"
+    );
+    let settled = turn_messages(&mut client, &model, &id, "main", "settled").await;
+    assert!(settled.contains("PROJECT_RULE_2986"), "{settled}");
+    assert_eq!(
+        (instruction_reads(&project), instruction_reads(&user)),
+        (reads.0 + 1, reads.1)
     );
     server.shutdown();
     server.join().await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn re_enabling_a_disabled_source_while_busy_is_rejected_without_side_effects() {
+async fn re_enabling_a_disabled_source_while_busy_keeps_the_turn_and_reads_next() {
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -1452,17 +1466,16 @@ async fn re_enabling_a_disabled_source_while_busy_is_rejected_without_side_effec
             .await,
     );
     settled("the busy request is held", model.entered.notified()).await;
-    let rejected = client
+    let reenabled = client
         .rpc(
             UPDATE,
             json!({
                 "sessionId":id,"expectedVersion":version,
-                "tools":[],"projectInstructions":"auto"
+                "projectInstructions":"auto"
             }),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
-    assert_eq!(rejected["error"]["data"]["appError"], "invalid_params");
+    assert_ok(&reenabled);
     assert_ok(
         &client
             .rpc(
@@ -1484,8 +1497,11 @@ async fn re_enabling_a_disabled_source_while_busy_is_rejected_without_side_effec
     assert_eq!(during.len(), 3, "{during:?}");
     assert!(during.iter().all(|seen| !seen), "{during:?}");
     let next = turn_messages(&mut client, &model, &id, "main", "next").await;
-    assert!(!next.contains("ONLY_AFTER_AUTO"), "{next}");
-    assert_eq!(instruction_reads(&project), reads);
+    assert!(next.contains("ONLY_AFTER_AUTO"), "{next}");
+    assert_eq!(instruction_reads(&project), reads + 1);
+    let settled = turn_messages(&mut client, &model, &id, "main", "settled").await;
+    assert!(settled.contains("ONLY_AFTER_AUTO"), "{settled}");
+    assert_eq!(instruction_reads(&project), reads + 1);
     assert_eq!(
         client.rpc(GET, json!({"sessionId":id})).await["result"]["tools"],
         json!(["glob"])
@@ -1638,7 +1654,7 @@ async fn in_place_modes_survive_restart_and_reload(postgres: Option<PathBuf>) {
         assert!(forked.contains("USER_RULE_2986"), "fork at {at}");
     }
     let before = instruction_reads(&project);
-    let rejected = client
+    let reenabled = client
         .rpc(
             UPDATE,
             json!({
@@ -1647,24 +1663,28 @@ async fn in_place_modes_survive_restart_and_reload(postgres: Option<PathBuf>) {
             }),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
-    assert_eq!(rejected["error"]["data"]["appError"], "invalid_params");
+    assert_ok(&reenabled);
     assert_eq!(
         queries.rpc(GET, json!({"sessionId":id})).await["result"]["projectInstructions"],
-        "off"
+        "auto"
     );
-    assert_ok(
-        &client
-            .rpc(
-                "session.prompt.refresh",
-                json!({"sessionId":id,"branchId":"main"}),
-            )
-            .await,
-    );
-    assert_eq!(instruction_reads(&project), before);
-    let after = turn_messages(&mut client, &model, &id, "main", "still off").await;
-    assert!(rule_revoked(&after, PROJECT_INSTRUCTIONS), "{after}");
-    assert!(after.contains("USER_RULE_2986"));
+    let after = turn_messages(&mut client, &model, &id, "main", "reopened").await;
+    assert!(after.contains("PROJECT_RULE_2986"), "{after}");
+    assert!(after.contains("USER_RULE_2986"), "{after}");
+    assert_eq!(instruction_reads(&project), before + 1);
+    let settled = turn_messages(&mut client, &model, &id, "main", "reopened settled").await;
+    assert!(settled.contains("PROJECT_RULE_2986"), "{settled}");
+    assert_eq!(instruction_reads(&project), before + 1);
+    let at = session.line("main").unwrap().sequence();
+    let fork = client
+        .rpc("session.fork", json!({"sessionId":id,"at":at}))
+        .await;
+    assert_ok(&fork);
+    let fork = fork["result"]["sessionId"].as_str().unwrap().to_owned();
+    let forked = turn_messages(&mut client, &model, &fork, "main", "forked after reopen").await;
+    assert!(forked.contains("PROJECT_RULE_2986"), "{forked}");
+    assert!(forked.contains("USER_RULE_2986"), "{forked}");
+    assert!(instruction_reads(&project) > before + 1);
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -1725,6 +1745,46 @@ pub(super) fn active_instruction_body(
         .into_values()
         .find(|entry| entry.source == source)
         .map(|entry| entry.body)
+}
+
+fn shared_project(root: &Path) -> (PathBuf, PathBuf) {
+    let (project, user) = files(root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    (project, user)
+}
+
+struct SharedUserPoll {
+    server: RunningServer,
+    client: Client,
+    model: Arc<Recorder>,
+    id: String,
+    user: PathBuf,
+    ready: HeldRead,
+    done: HeldRead,
+}
+
+async fn shared_user_poll(root: &Path) -> SharedUserPoll {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let (server, mut client, model) = product_with_poll(root, Duration::from_secs(2)).await;
+    let (_, user) = shared_project(root);
+    let id = create_host(&mut client, root).await;
+    set_project_mode(&mut client, &id, "off").await;
+    refresh_main(&mut client, &id).await;
+    let warm = turn_messages(&mut client, &model, &id, "main", "warm").await;
+    assert!(warm.contains("USER_RULE_2986"), "{warm}");
+    let ready = hold_read_after_check(&id, "periodic-ready:main");
+    let done = hold_read_after_check(&id, "periodic-done:main");
+    SharedUserPoll {
+        server,
+        client,
+        model,
+        id,
+        user,
+        ready,
+        done,
+    }
 }
 
 pub(super) async fn product_with_poll(
@@ -2377,16 +2437,16 @@ async fn compaction_preserves_disabled_instructions_across_main_and_child_branch
 
     std::fs::write(&project, "NEW_AFTER_COMPACT").unwrap();
     let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
-    let rejected = client
+    let reenabled = client
         .rpc(
             UPDATE,
             json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_ok(&reenabled);
     for line in [child, "main"] {
-        let next = turn_messages(&mut client, &model, &id, line, "after rejected auto").await;
-        assert!(!next.contains("NEW_AFTER_COMPACT"), "{next}");
+        let next = turn_messages(&mut client, &model, &id, line, "after auto").await;
+        assert!(next.contains("NEW_AFTER_COMPACT"), "{next}");
         assert_eq!(
             instruction_revokes(
                 &chain_events(&session, line, ..).await.unwrap(),
@@ -2395,7 +2455,13 @@ async fn compaction_preserves_disabled_instructions_across_main_and_child_branch
             1
         );
     }
-    assert_eq!(instruction_reads(&project), reads);
+    let reads_after = instruction_reads(&project);
+    assert_eq!(reads_after, reads + 2);
+    for line in [child, "main"] {
+        let settled = turn_messages(&mut client, &model, &id, line, "settled auto").await;
+        assert!(settled.contains("NEW_AFTER_COMPACT"), "{settled}");
+    }
+    assert_eq!(instruction_reads(&project), reads_after);
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -2595,7 +2661,7 @@ async fn r3_ready_user_off_after_turn_start() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r3_creation_and_in_place_off_reject_auto_single_and_mixed() {
+async fn r3_creation_and_in_place_off_reopen_auto_single_and_mixed() {
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -2611,46 +2677,42 @@ async fn r3_creation_and_in_place_off_reject_auto_single_and_mixed() {
     let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
     let mut updates = instruction_updates(&server, 4).await;
     let reads = (instruction_reads(&project), instruction_reads(&user));
-    for params in [
-        json!({"sessionId":id,"expectedVersion":0,"userInstructions":"auto"}),
-        json!({"sessionId":id,"expectedVersion":0,"tools":[],"projectInstructions":"off","userInstructions":"auto"}),
-    ] {
-        let rejected = updates.rpc(UPDATE, params).await;
-        assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
-        assert_eq!(rejected["error"]["data"]["appError"], "invalid_params");
-    }
-    assert_eq!(
-        updates.rpc(GET, json!({"sessionId":id})).await["result"],
-        json!({
-            "version":0,"tools":["glob"],"appendSystemPrompt":"",
-            "projectInstructions":"auto","userInstructions":"off"
-        })
-    );
+    let user_on = updates
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":0,"userInstructions":"auto"}),
+        )
+        .await;
+    assert_ok(&user_on);
+    assert_eq!(user_on["result"]["userInstructions"], "auto");
+    let version = user_on["result"]["version"].as_u64().unwrap();
+    let body = turn_messages(&mut client, &model, &id, "main", "user back").await;
+    assert!(body.contains("USER_RULE_2986"), "{body}");
+    assert_eq!(instruction_reads(&user), reads.1 + 1);
     let disabled = updates
         .rpc(
             UPDATE,
-            json!({"sessionId":id,"expectedVersion":0,"projectInstructions":"off"}),
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"off"}),
         )
         .await;
     assert_ok(&disabled);
     let version = disabled["result"]["version"].as_u64().unwrap();
-    let rejected = updates
+    let reenabled = updates
         .rpc(
             UPDATE,
             json!({"sessionId":id,"expectedVersion":version,"tools":[],"projectInstructions":"auto"}),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
-    assert_eq!(
-        updates.rpc(GET, json!({"sessionId":id})).await["result"]["version"],
-        version
-    );
+    assert_ok(&reenabled);
+    assert_eq!(reenabled["result"]["projectInstructions"], "auto");
+    assert_eq!(reenabled["result"]["tools"], json!([]));
+    let body = turn_messages(&mut client, &model, &id, "main", "both back").await;
+    assert!(body.contains("PROJECT_RULE_2986"), "{body}");
+    assert!(body.contains("USER_RULE_2986"), "{body}");
     assert_eq!(
         (instruction_reads(&project), instruction_reads(&user)),
-        reads
+        (reads.0 + 1, reads.1 + 1)
     );
-    let body = turn_messages(&mut client, &model, &id, "main", "after").await;
-    assert!(!body.contains("USER_RULE_2986"), "{body}");
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -3173,14 +3235,27 @@ async fn r3_old_host_events_and_switch_back_to_creation() {
     );
     assert_eq!(n, instruction_reads(&project));
     let version = before["result"]["version"].clone();
-    let rejected = client
+    let reenabled = client
         .rpc(
             UPDATE,
             json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
-    assert_eq!(rejected["error"]["data"]["appError"], "invalid_params");
+    assert_ok(&reenabled);
+    assert_eq!(reenabled["result"]["projectInstructions"], "auto");
+    let restored = turn_messages(&mut client, &model, id, "main", "auto restored").await;
+    assert!(restored.contains("PROJECT_RULE_2986"), "{restored}");
+    assert_eq!(n + 1, instruction_reads(&project));
+    let version = reenabled["result"]["version"].clone();
+    let disabled = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"off"}),
+        )
+        .await;
+    assert_ok(&disabled);
+    assert_eq!(disabled["result"]["projectInstructions"], "off");
+    let version = disabled["result"]["version"].clone();
     let same = client
         .rpc(
             UPDATE,
@@ -3189,7 +3264,7 @@ async fn r3_old_host_events_and_switch_back_to_creation() {
         .await;
     assert_ok(&same);
     assert_eq!(same["result"]["version"], version);
-    assert_eq!(n, instruction_reads(&project));
+    assert_eq!(n + 1, instruction_reads(&project));
     let session = server.agent().unwrap().get_session(id).unwrap();
     assert_eq!(
         session.config().instructions.project_instructions,
@@ -3270,7 +3345,7 @@ async fn r3_child_refresh_no_switches_after_root_close() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn busy_disable_and_rejected_auto_keeps_turn_and_revokes_next() {
+async fn busy_disable_and_reenable_keeps_turn_and_reads_next() {
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
@@ -3285,13 +3360,13 @@ async fn busy_disable_and_rejected_auto_keeps_turn_and_revokes_next() {
     refresh_main(&mut client, &id).await;
     set_project_mode(&mut client, &id, "off").await;
     let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
-    let rejected = client
+    let reenabled = client
         .rpc(
             UPDATE,
             json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_ok(&reenabled);
     let reads = instruction_reads(&project);
     std::fs::write(&project, "AFTER_TOGGLE").unwrap();
     refresh_main(&mut client, &id).await;
@@ -3308,9 +3383,11 @@ async fn busy_disable_and_rejected_auto_keeps_turn_and_revokes_next() {
     assert_eq!(instruction_reads(&project), reads);
 
     let next = turn_messages(&mut client, &model, &id, "main", "next").await;
-    assert!(rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
-    assert!(!next.contains("AFTER_TOGGLE"), "{next}");
-    assert_eq!(instruction_reads(&project), reads);
+    assert!(next.contains("AFTER_TOGGLE"), "{next}");
+    assert_eq!(instruction_reads(&project), reads + 1);
+    let settled = turn_messages(&mut client, &model, &id, "main", "settled").await;
+    assert!(settled.contains("AFTER_TOGGLE"), "{settled}");
+    assert_eq!(instruction_reads(&project), reads + 1);
     server.shutdown();
     server.join().await.unwrap();
 }
@@ -3473,7 +3550,7 @@ async fn r4_task_scope_refresh_after_disable_keeps_branch_handover_intact() {
             json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_ok(&rejected);
     let line = session.line("main").unwrap();
     let prompt = line.service::<Prompt>().unwrap();
     let scope = PromptScope::Task {
@@ -3513,10 +3590,16 @@ async fn r4_task_scope_refresh_after_disable_keeps_branch_handover_intact() {
     let after_project = active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS);
     let after_user = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
     let after_reads = (instruction_reads(&project), instruction_reads(&user));
-    assert_eq!(after_reads, reads);
-    assert_eq!(after_project, None);
+    assert_eq!(after_reads, (reads.0 + 2, reads.1));
+    assert!(
+        after_project
+            .as_deref()
+            .is_some_and(|v| v.contains("USER_RULE_2986")),
+        "{after_project:?}"
+    );
     assert_eq!(after_user, None);
-    assert!(rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
+    assert!(!rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
+    assert!(next.contains(PROJECT_INSTRUCTIONS) && next.contains("USER_RULE_2986"));
 
     refresh_main(&mut client, &id).await;
     let reloaded_user = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
@@ -3524,13 +3607,10 @@ async fn r4_task_scope_refresh_after_disable_keeps_branch_handover_intact() {
     let final_reads = (instruction_reads(&project), instruction_reads(&user));
     server.shutdown();
     server.join().await.unwrap();
-    assert_eq!(final_reads, (reads.0, reads.1 + 1));
-    assert!(
-        reloaded_user
-            .as_deref()
-            .is_some_and(|v| v.contains("USER_RULE_2986"))
-    );
-    assert!(reloaded.contains(USER_INSTRUCTIONS) && reloaded.contains("USER_RULE_2986"));
+    assert_eq!(final_reads, (reads.0 + 3, reads.1));
+    assert_eq!(reloaded_user, None);
+    assert!(reloaded.contains(PROJECT_INSTRUCTIONS) && reloaded.contains("USER_RULE_2986"));
+    assert!(!reloaded.contains(USER_INSTRUCTIONS), "{reloaded}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3685,13 +3765,13 @@ async fn r4_env_switch_after_disable_reads_zero_project_and_keeps_shared_user() 
     turn_messages(&mut client, &model, &id, "main", "prime").await;
     set_project_mode(&mut client, &id, "off").await;
     let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
-    let rejected = client
+    let reenabled = client
         .rpc(
             UPDATE,
             json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], -32602, "{rejected}");
+    assert_ok(&reenabled);
     let mut env_client = Client::new_version(&server, false, 4).await;
     let project_reads = instruction_reads(&project);
     let new_reads = instruction_reads(&new_project);
@@ -3704,6 +3784,7 @@ async fn r4_env_switch_after_disable_reads_zero_project_and_keeps_shared_user() 
     assert_ok(&switch);
     let next = turn_messages(&mut client, &model, &id, "main", "after switch").await;
     let again = turn_messages(&mut client, &model, &id, "main", "another").await;
+    let settled = turn_messages(&mut client, &model, &id, "main", "new directory settled").await;
     let active_project = active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS);
     let active_user = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
     let after_project_reads = instruction_reads(&project);
@@ -3711,14 +3792,22 @@ async fn r4_env_switch_after_disable_reads_zero_project_and_keeps_shared_user() 
     server.shutdown();
     server.join().await.unwrap();
     assert_eq!(after_project_reads, project_reads);
-    assert_eq!(after_new_reads, new_reads);
-    assert_eq!(active_project, None);
+    assert!(after_new_reads > new_reads);
+    assert!(settled.contains("R4_NEW_WORKSPACE"), "{settled}");
+    assert_eq!(instruction_reads(&new_project), after_new_reads);
+    assert!(
+        active_project
+            .as_deref()
+            .is_some_and(|v| v.contains("R4_NEW_WORKSPACE")),
+        "{active_project:?}"
+    );
     assert!(
         active_user
             .as_deref()
-            .is_some_and(|v| v.contains("USER_RULE_2986"))
+            .is_some_and(|v| v.contains("USER_RULE_2986")),
+        "{active_user:?}"
     );
-    assert!(!next.contains("R4_NEW_WORKSPACE") && !again.contains("R4_NEW_WORKSPACE"));
+    assert!(next.contains("R4_NEW_WORKSPACE") && again.contains("R4_NEW_WORKSPACE"));
     assert!(next.contains("USER_RULE_2986") && again.contains("USER_RULE_2986"));
 }
 
@@ -5668,4 +5757,1792 @@ async fn a_parent_disable_waits_for_a_reloaded_member_generation_before_acknowle
         .expect("the next turn revokes the disabled project source");
     assert!(written < revoked, "{after}");
     assert!(rule_revoked(&after, PROJECT_INSTRUCTIONS), "{after}");
+}
+
+fn last_request_body(model: &Recorder, id: &str) -> String {
+    let requests = model.requests.lock().unwrap();
+    let request = requests
+        .iter()
+        .rev()
+        .find(|request| {
+            request
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.session_id.as_deref())
+                == Some(id)
+        })
+        .expect("a model request for the session");
+    serde_json::to_string(&request.messages).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_creation_off_and_an_in_place_off_source_reopen_on_the_next_turn() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let work = root.join("work");
+
+    let created_off = super::members::create_leader(&mut client, &work, Some("off"), None).await;
+    let body = turn_messages(&mut client, &model, &created_off, "main", "created off").await;
+    assert!(!body.contains("PROJECT_RULE_2986"), "{body}");
+    let reads = instruction_reads(&project);
+    set_project_mode(&mut client, &created_off, "auto").await;
+    std::fs::write(&project, "PROJECT_RULE_REOPEN_CREATED").unwrap();
+    let body = turn_messages(&mut client, &model, &created_off, "main", "created reopen").await;
+    assert!(body.contains("PROJECT_RULE_REOPEN_CREATED"), "{body}");
+    assert_eq!(instruction_reads(&project), reads + 1);
+    let body = turn_messages(&mut client, &model, &created_off, "main", "created settled").await;
+    assert!(body.contains("PROJECT_RULE_REOPEN_CREATED"), "{body}");
+    assert_eq!(
+        instruction_reads(&project),
+        reads + 1,
+        "the reopened source is read once"
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    set_project_mode(&mut client, &id, "off").await;
+    std::fs::write(&project, "PROJECT_RULE_BUSY_REOPEN").unwrap();
+    model.hold.store(true, Ordering::SeqCst);
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"busy off"}),
+        )
+        .await;
+    settled(
+        "the turn started while the source is off",
+        model.entered.notified(),
+    )
+    .await;
+    set_project_mode(&mut client, &id, "auto").await;
+    model.release.notify_one();
+    assert_ok(&client.response(submit).await);
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let busy = last_request_body(&model, &id);
+    assert!(
+        !busy.contains("PROJECT_RULE_BUSY_REOPEN"),
+        "the running turn keeps the file it started without: {busy}"
+    );
+    let reads = instruction_reads(&project);
+    let body = turn_messages(&mut client, &model, &id, "main", "after reopen").await;
+    assert!(body.contains("PROJECT_RULE_BUSY_REOPEN"), "{body}");
+    assert_eq!(instruction_reads(&project), reads + 1);
+    let body = turn_messages(&mut client, &model, &id, "main", "settled reopen").await;
+    assert!(body.contains("PROJECT_RULE_BUSY_REOPEN"), "{body}");
+    assert_eq!(instruction_reads(&project), reads + 1);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_refresh_between_disable_and_reenable_keeps_the_rule() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    set_project_mode(&mut client, &id, "off").await;
+    std::fs::write(&project, "PROJECT_RULE_IDLE_REOPEN").unwrap();
+    refresh_main(&mut client, &id).await;
+    set_project_mode(&mut client, &id, "auto").await;
+    let reads = instruction_reads(&project);
+    let body = turn_messages(&mut client, &model, &id, "main", "idle reopen").await;
+    assert!(body.contains("PROJECT_RULE_IDLE_REOPEN"), "{body}");
+    assert_eq!(instruction_reads(&project), reads + 1);
+    let body = turn_messages(&mut client, &model, &id, "main", "idle settled").await;
+    assert!(body.contains("PROJECT_RULE_IDLE_REOPEN"), "{body}");
+    assert_eq!(instruction_reads(&project), reads + 1);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_reenable_restores_only_members_that_never_disabled_the_source() {
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let work = root.join("work");
+    let lead = super::members::create_leader(&mut client, &work, None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, follow) =
+        super::members::delegate_default(&mut client, &server, &model, &lead, "follow").await;
+    let (_, self_off) =
+        super::members::delegate_default(&mut client, &server, &model, &lead, "self off").await;
+    let (_, parent_off) =
+        super::members::delegate_default(&mut client, &server, &model, &lead, "parent off").await;
+    let version = client.rpc(GET, json!({"sessionId":follow})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":follow,"expectedVersion":version,"tools":["agent","late_tool"]}),
+            )
+            .await,
+    );
+    turn_messages(&mut client, &model, &follow, "main", "settle follow tools").await;
+    set_project_mode(&mut client, &self_off, "off").await;
+    turn_messages(&mut client, &model, &self_off, "main", "self off turn").await;
+    set_project_mode(&mut client, &lead, "off").await;
+    set_project_mode(&mut client, &parent_off, "off").await;
+    assert_eq!(
+        super::members::effective(&mut client, &parent_off).await,
+        ("off".into(), "auto".into())
+    );
+    std::fs::write(&project, "PROJECT_RULE_PARENT_REOPEN").unwrap();
+    set_project_mode(&mut client, &lead, "auto").await;
+
+    let reads = instruction_reads(&project);
+    super::members::first_and_second_tool_requests(&mut client, &server, &model, &follow).await;
+    let body = last_request_body(&model, &follow);
+    assert!(body.contains("PROJECT_RULE_PARENT_REOPEN"), "{body}");
+    assert_eq!(
+        instruction_reads(&project),
+        reads + 1,
+        "the recovering member reads the reopened source once"
+    );
+
+    for member in [&self_off, &parent_off] {
+        let reads = instruction_reads(&project);
+        let body = turn_messages(&mut client, &model, member, "main", "still off").await;
+        assert!(
+            !body.contains("PROJECT_RULE_PARENT_REOPEN"),
+            "a member that turned the source off stays off: {body}"
+        );
+        assert_eq!(instruction_reads(&project), reads);
+        assert_eq!(
+            super::members::effective(&mut client, member).await,
+            ("off".into(), "auto".into())
+        );
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_disable_around_the_turn_seed_read_keeps_the_rule_out() {
+    use dim_agent_capabilities::prompt::testing::{
+        hold_inheritance_blocked, hold_inheritance_read, hold_turn_fence,
+    };
+
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut other = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let work = root.join("work");
+    let lead = super::members::create_leader(&mut client, &work, None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) =
+        super::members::delegate_default(&mut client, &server, &model, &lead, "seed window").await;
+    turn_messages(&mut client, &model, &member, "main", "settle member").await;
+    set_project_mode(&mut client, &lead, "off").await;
+    std::fs::write(&project, "PROJECT_RULE_SEED_WINDOW").unwrap();
+    set_project_mode(&mut client, &lead, "auto").await;
+
+    let lead_version =
+        client.rpc(GET, json!({"sessionId":lead})).await["result"]["version"].clone();
+    let mut read = hold_inheritance_read(&member, "turn-start");
+    let mut blocked = hold_inheritance_blocked(&member);
+    let mut lead_blocked = hold_inheritance_blocked(&lead);
+    let mut fence = hold_turn_fence(&member);
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":member,"branchId":"main","text":"seed window"}),
+        )
+        .await;
+    settled(
+        "the member is between the parent read and the token swap",
+        read.arrived(),
+    )
+    .await;
+    let reads = instruction_reads(&project);
+    let disable = other
+        .send(
+            UPDATE,
+            json!({"sessionId":lead,"expectedVersion":lead_version,"projectInstructions":"off"}),
+        )
+        .await;
+    let disable = other.response(disable);
+    tokio::pin!(disable);
+    let returned = tokio::select! {
+        _ = blocked.arrived() => false,
+        _ = lead_blocked.arrived() => false,
+        _ = fence.arrived() => false,
+        result = &mut disable => {
+            assert_ok(&result);
+            true
+        }
+    };
+    read.release();
+    if !returned {
+        assert_ok(&disable.await);
+    }
+    assert_ok(&client.response(submit).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":member,"branchId":"main"}),
+            )
+            .await,
+    );
+    let body = last_request_body(&model, &member);
+    assert!(
+        !body.contains("PROJECT_RULE_SEED_WINDOW"),
+        "a parent disable around the seed read still keeps the reopened body out: {body}"
+    );
+    assert_eq!(instruction_reads(&project), reads);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_disable_around_a_member_consume_keeps_the_refreshed_body_out() {
+    use dim_agent_capabilities::prompt::testing::{
+        hold_inheritance_blocked, hold_inheritance_read, hold_turn_fence,
+    };
+
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut other = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let work = root.join("work");
+    let lead = super::members::create_leader(&mut client, &work, None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) =
+        super::members::delegate_default(&mut client, &server, &model, &lead, "consume window")
+            .await;
+    turn_messages(&mut client, &model, &member, "main", "settle member").await;
+    set_project_mode(&mut client, &lead, "off").await;
+    std::fs::write(&project, "PROJECT_RULE_CONSUME_WINDOW").unwrap();
+    set_project_mode(&mut client, &lead, "auto").await;
+
+    let lead_version =
+        client.rpc(GET, json!({"sessionId":lead})).await["result"]["version"].clone();
+    let mut consume = hold_inheritance_read(&member, "consume");
+    let mut blocked = hold_inheritance_blocked(&member);
+    let mut lead_blocked = hold_inheritance_blocked(&lead);
+    let mut fence = hold_turn_fence(&member);
+    let member_version =
+        client.rpc(GET, json!({"sessionId":member})).await["result"]["version"].clone();
+    let update = client
+        .send(
+            UPDATE,
+            json!({"sessionId":member,"expectedVersion":member_version,"tools":["agent","late_tool"]}),
+        )
+        .await;
+    settled("the member is consuming its own update", consume.arrived()).await;
+    let reads = instruction_reads(&project);
+    let disable = other
+        .send(
+            UPDATE,
+            json!({"sessionId":lead,"expectedVersion":lead_version,"projectInstructions":"off"}),
+        )
+        .await;
+    let disable = other.response(disable);
+    tokio::pin!(disable);
+    let returned = tokio::select! {
+        _ = blocked.arrived() => false,
+        _ = lead_blocked.arrived() => false,
+        _ = fence.arrived() => false,
+        result = &mut disable => {
+            assert_ok(&result);
+            true
+        }
+    };
+    consume.release();
+    if !returned {
+        assert_ok(&disable.await);
+    }
+    assert_ok(&client.response(update).await);
+    refresh_main(&mut client, &member).await;
+    let body = turn_messages(&mut client, &model, &member, "main", "after refresh").await;
+    assert!(
+        !body.contains("PROJECT_RULE_CONSUME_WINDOW"),
+        "a parent disable around the consume still keeps the refreshed body out: {body}"
+    );
+    assert_eq!(instruction_reads(&project), reads);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disable_after_the_turn_read_drops_the_body() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    set_project_mode(&mut client, &id, "off").await;
+    std::fs::write(&project, "PROJECT_RULE_AFTER_READ").unwrap();
+    set_project_mode(&mut client, &id, "auto").await;
+
+    let mut checked = hold_read_after_check(&id, "turn-adopt-checked:main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"read before off"}),
+        )
+        .await;
+    settled("the turn read the reopened source", checked.arrived()).await;
+    set_project_mode(&mut client, &id, "off").await;
+    checked.release();
+    assert_ok(&client.response(submit).await);
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    let body = last_request_body(&model, &id);
+    assert!(
+        !body.contains("PROJECT_RULE_AFTER_READ"),
+        "a body read before the disable is not written after it: {body}"
+    );
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopening_a_missing_empty_or_invalid_source_settles_without_extra_reads() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (project, _user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "prime").await;
+
+    std::fs::remove_file(&project).unwrap();
+    set_project_mode(&mut client, &id, "off").await;
+    set_project_mode(&mut client, &id, "auto").await;
+    let reads = instruction_reads(&project);
+    let missing = turn_messages(&mut client, &model, &id, "main", "missing").await;
+    assert!(rule_revoked(&missing, PROJECT_INSTRUCTIONS), "{missing}");
+    assert_eq!(instruction_reads(&project), reads);
+    turn_messages(&mut client, &model, &id, "main", "missing settled").await;
+    assert_eq!(instruction_reads(&project), reads);
+
+    std::fs::write(&project, "").unwrap();
+    set_project_mode(&mut client, &id, "off").await;
+    set_project_mode(&mut client, &id, "auto").await;
+    let reads = instruction_reads(&project);
+    let empty = turn_messages(&mut client, &model, &id, "main", "empty").await;
+    assert!(rule_revoked(&empty, PROJECT_INSTRUCTIONS), "{empty}");
+    assert_eq!(instruction_reads(&project), reads + 1);
+    turn_messages(&mut client, &model, &id, "main", "empty settled").await;
+    assert_eq!(instruction_reads(&project), reads + 1);
+
+    std::fs::write(&project, [0xff]).unwrap();
+    set_project_mode(&mut client, &id, "off").await;
+    set_project_mode(&mut client, &id, "auto").await;
+    let reads = instruction_reads(&project);
+    let invalid = turn_messages(&mut client, &model, &id, "main", "invalid").await;
+    assert!(rule_revoked(&invalid, PROJECT_INSTRUCTIONS), "{invalid}");
+    assert_eq!(instruction_reads(&project), reads + 1);
+    turn_messages(&mut client, &model, &id, "main", "invalid settled").await;
+    assert_eq!(instruction_reads(&project), reads + 1);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r4_shared_reenable_during_first_preparation_keeps_one_copy() {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (project, user) = files(&root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    turn_messages(&mut client, &model, &id, "main", "prime").await;
+    set_project_mode(&mut client, &id, "off").await;
+    let off = turn_messages(&mut client, &model, &id, "main", "project off").await;
+    assert!(rule_revoked(&off, PROJECT_INSTRUCTIONS), "{off}");
+    refresh_main(&mut client, &id).await;
+    assert!(active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_some());
+    let reads = (instruction_reads(&project), instruction_reads(&user));
+    set_project_mode(&mut client, &id, "auto").await;
+
+    let mut held = hold_first_preparation(&id, "main");
+    let before = model.requests.lock().unwrap().len();
+    model.retry.store(true, Ordering::SeqCst);
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"tool:glob {\"pattern\":\"*\"}"}),
+        )
+        .await;
+    settled("turn pinned before first request", held.arrived()).await;
+    refresh_main(&mut client, &id).await;
+    held.release();
+    assert_ok(&client.response(submit).await);
+    session.idle("main").await.unwrap();
+    let seen: Vec<(bool, bool)> = model.requests.lock().unwrap()[before..]
+        .iter()
+        .map(|request| {
+            let body = serde_json::to_string(&request.messages).unwrap();
+            let active = |source| {
+                let set = body.rfind(&format!(
+                    "<dim-rule source=\\\"{source}\\\" scope=\\\"branch\\\" op=\\\"set\\\">"
+                ));
+                let revoke = body.rfind(&format!(
+                    "<dim-rule source=\\\"{source}\\\" scope=\\\"branch\\\" op=\\\"revoke\\\">"
+                ));
+                set > revoke
+            };
+            (active(PROJECT_INSTRUCTIONS), active(USER_INSTRUCTIONS))
+        })
+        .collect();
+    let snapshot = (
+        active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS).is_some(),
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_some(),
+    );
+    let after_reads = (instruction_reads(&project), instruction_reads(&user));
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(
+        seen.iter().all(|(project, user)| *project && !*user),
+        "the latest effective rule is the project copy only: {seen:?}"
+    );
+    assert_eq!(snapshot, (true, false));
+    assert!(after_reads.0 > reads.0);
+    assert_eq!(after_reads.1, reads.1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_reenable_reaches_an_unloaded_member() {
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let work = root.join("work");
+    let lead = super::members::create_leader(&mut client, &work, None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) =
+        super::members::delegate_default(&mut client, &server, &model, &lead, "unloaded").await;
+    set_project_mode(&mut client, &lead, "off").await;
+    server.unload_idle_sessions().await;
+    assert!(
+        server.agent().unwrap().get_session(&member).is_none(),
+        "the member is unloaded before the parent reopens"
+    );
+    std::fs::write(&project, "PROJECT_RULE_UNLOADED").unwrap();
+    set_project_mode(&mut client, &lead, "auto").await;
+    let reads = instruction_reads(&project);
+    let restored = turn_messages(&mut client, &model, &member, "main", "unloaded reopen").await;
+    assert!(restored.contains("PROJECT_RULE_UNLOADED"), "{restored}");
+    let after_first = instruction_reads(&project);
+    assert!(after_first > reads);
+    server.unload_idle_sessions().await;
+    let again = turn_messages(&mut client, &model, &member, "main", "unloaded settled").await;
+    assert!(again.contains("PROJECT_RULE_UNLOADED"), "{again}");
+    assert!(instruction_reads(&project) >= after_first);
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn re_enabling_into_an_environment_switch_still_loads_the_new_directory() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (project, _user) = files(&root);
+    std::fs::write(&project, "OLD_DIR_RULE").unwrap();
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let new_project = other.join("AGENTS.md");
+    std::fs::write(&new_project, "NEW_DIR_RULE").unwrap();
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "prime").await;
+    set_project_mode(&mut client, &id, "off").await;
+    set_project_mode(&mut client, &id, "auto").await;
+    let mut checked = hold_read_after_check(&id, "turn-adopt-checked:main");
+    let mut turn_client = instruction_updates(&server, 4).await;
+    let submit = turn_client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"old directory read"}),
+        )
+        .await;
+    settled("the turn read the old directory", checked.arrived()).await;
+    let mut env_client = Client::new_version(&server, false, 4).await;
+    let attach = env_client
+        .send(
+            "session.env.attach",
+            json!({"sessionId":id,"target":"local","cwd":other,"makeDefault":true}),
+        )
+        .await;
+    checked.release();
+    assert_ok(&turn_client.response(submit).await);
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    assert_ok(&env_client.response(attach).await);
+    let next = turn_messages(&mut client, &model, &id, "main", "new directory").await;
+    let again = turn_messages(&mut client, &model, &id, "main", "new directory settled").await;
+    let active = active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS);
+    assert!(
+        active
+            .as_deref()
+            .is_some_and(|body| body.contains("NEW_DIR_RULE")),
+        "{active:?}"
+    );
+    assert!(next.contains("NEW_DIR_RULE"), "{next}");
+    assert!(again.contains("NEW_DIR_RULE"), "{again}");
+    let new_reads = instruction_reads(&new_project);
+    let settled = turn_messages(&mut client, &model, &id, "main", "new directory third").await;
+    assert!(settled.contains("NEW_DIR_RULE"), "{settled}");
+    assert_eq!(instruction_reads(&new_project), new_reads);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_reopen_blocked_user_read_follows_a_new_environment_directory() {
+    use dim_agent_capabilities::environment::{SessionEnvironments, wait_for_version_change};
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (project, user) = files(&root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    std::fs::write(&user, "USER_IN_OLD_HOME").unwrap();
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let new_project = other.join("AGENTS.md");
+    std::fs::write(&new_project, "NEW_DIR_PROJECT").unwrap();
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "prime").await;
+    set_project_mode(&mut client, &id, "off").await;
+    set_project_mode(&mut client, &id, "auto").await;
+    let mut checked = hold_read_after_check(&id, "turn-adopt-checked:main");
+    let mut turn_client = instruction_updates(&server, 4).await;
+    let submit = turn_client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"old shared directory read"}),
+        )
+        .await;
+    settled(
+        "the project reopen read the old directory",
+        checked.arrived(),
+    )
+    .await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let environments = session
+        .session_service::<SessionEnvironments>()
+        .expect("the session environments");
+    let before = environments.get().version;
+    let mut env_client = Client::new_version(&server, false, 4).await;
+    let attach = env_client
+        .send(
+            "session.env.attach",
+            json!({"sessionId":id,"target":"local","cwd":other,"makeDefault":true}),
+        )
+        .await;
+    wait_for_version_change(&environments, before).await;
+    checked.release();
+    assert_ok(&turn_client.response(submit).await);
+    session.idle("main").await.unwrap();
+    assert_ok(&env_client.response(attach).await);
+    let body = turn_messages(&mut client, &model, &id, "main", "new directory").await;
+    let active = (
+        active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS),
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(body.contains("NEW_DIR_PROJECT"), "{body}");
+    assert!(body.contains("USER_IN_OLD_HOME"), "{body}");
+    assert!(
+        active
+            .0
+            .as_deref()
+            .is_some_and(|body| body.contains("NEW_DIR_PROJECT")),
+        "{active:?}"
+    );
+    assert!(
+        active
+            .1
+            .as_deref()
+            .is_some_and(|body| body.contains("USER_IN_OLD_HOME")),
+        "{active:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopening_again_after_turn_start_defers_the_later_generation() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, _) = files(&root);
+    let id =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    set_project_mode(&mut updates, &id, "auto").await;
+    let mut held = hold_first_preparation(&id, "main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"first generation"}),
+        )
+        .await;
+    settled("turn pinned", held.arrived()).await;
+    set_project_mode(&mut updates, &id, "off").await;
+    std::fs::write(&project, "LATER_GENERATION_ONLY").unwrap();
+    set_project_mode(&mut updates, &id, "auto").await;
+    held.release();
+    assert_ok(&client.response(submit).await);
+    server
+        .agent()
+        .unwrap()
+        .get_session(&id)
+        .unwrap()
+        .idle("main")
+        .await
+        .unwrap();
+    let first = last_request_body(&model, &id);
+    let next = turn_messages(&mut client, &model, &id, "main", "next generation").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(!first.contains("LATER_GENERATION_ONLY"), "{first}");
+    assert!(next.contains("LATER_GENERATION_ONLY"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binding_restart_preserves_a_pending_reopen() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (project, _) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    set_project_mode(&mut client, &id, "off").await;
+    turn_messages(&mut client, &model, &id, "main", "settled off").await;
+    assert!(active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS).is_none());
+    std::fs::write(&project, "REOPEN_BEFORE_BINDING_RESTART").unwrap();
+    set_project_mode(&mut client, &id, "auto").await;
+    restart_binding(&server, &id).await;
+    let next = turn_messages(&mut client, &model, &id, "main", "after restart").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("REOPEN_BEFORE_BINDING_RESTART"), "{next}");
+}
+
+async fn restart_binding(server: &RunningServer, id: &str) {
+    use dim_agent_capabilities::agent_loop::AgentLoop;
+    use rutis::host::CtxHost;
+
+    let session = server.agent().unwrap().get_session(id).unwrap();
+    let line = session.line("main").unwrap();
+    let old = line.service::<AgentLoop>().unwrap();
+    let part = line
+        .diagnostics()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "ToolBinding")
+        .unwrap()
+        .id;
+    let view = server.root().view(part).unwrap();
+    settled("binding restarted", view.restart()).await.unwrap();
+    settled("the new loop is ready", async {
+        loop {
+            if let Ok(fresh) = line.service::<AgentLoop>()
+                && !Arc::ptr_eq(&fresh, &old)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn binding_restart_preserves_a_pending_parent_disable() {
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let _ = files(&root);
+    let leader = super::members::create_leader(&mut client, &root.join("work"), None, None).await;
+    turn_messages(&mut client, &model, &leader, "main", "warm").await;
+    let (_, member) =
+        super::members::delegate_default(&mut client, &server, &model, &leader, "member").await;
+    let version = client.rpc(GET, json!({"sessionId":member})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":member,"expectedVersion":version,"tools":["agent","late_tool"]}),
+            )
+            .await,
+    );
+    turn_messages(&mut client, &model, &member, "main", "settle tools").await;
+    assert!(active_instruction_body(&server, &member, PROJECT_INSTRUCTIONS).is_some());
+    set_project_mode(&mut client, &leader, "off").await;
+    restart_binding(&server, &member).await;
+    assert_eq!(
+        super::members::effective(&mut client, &member).await.0,
+        "off"
+    );
+    let next = turn_messages(&mut client, &model, &member, "main", "after restart").await;
+    let active = active_instruction_body(&server, &member, PROJECT_INSTRUCTIONS);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(active, None, "{next}");
+    assert!(rule_revoked(&next, PROJECT_INSTRUCTIONS), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn member_revokes_an_idle_refresh_between_two_parent_disables() {
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let (project, _) = files(&root);
+    let leader = super::members::create_leader(&mut client, &root.join("work"), None, None).await;
+    turn_messages(&mut client, &model, &leader, "main", "warm").await;
+    let (_, member) =
+        super::members::delegate_default(&mut client, &server, &model, &leader, "member").await;
+    set_project_mode(&mut client, &leader, "off").await;
+    turn_messages(&mut client, &model, &member, "main", "first disable").await;
+    assert!(active_instruction_body(&server, &member, PROJECT_INSTRUCTIONS).is_none());
+    std::fs::write(&project, "MEMBER_IN_BETWEEN").unwrap();
+    set_project_mode(&mut client, &leader, "auto").await;
+    refresh_main(&mut client, &member).await;
+    assert!(
+        active_instruction_body(&server, &member, PROJECT_INSTRUCTIONS)
+            .is_some_and(|text| text.contains("MEMBER_IN_BETWEEN"))
+    );
+    set_project_mode(&mut client, &leader, "off").await;
+    assert_eq!(
+        super::members::effective(&mut client, &member).await.0,
+        "off"
+    );
+    let body = turn_messages(&mut client, &model, &member, "main", "second disable").await;
+    let active = active_instruction_body(&server, &member, PROJECT_INSTRUCTIONS);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(active, None, "{body}");
+    if let Some((_, tail)) = body.rsplit_once("MEMBER_IN_BETWEEN") {
+        assert!(rule_revoked(tail, PROJECT_INSTRUCTIONS), "{body}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stale_read_still_writes_the_tool_change_from_the_same_update() {
+    use dim_agent_capabilities::prompt::testing::hold_publish_selected;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    set_project_mode(&mut client, &id, "off").await;
+    std::fs::write(&project, "PROJECT_RULE_STALE_TOOLS").unwrap();
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({
+                    "sessionId":id,"expectedVersion":version,
+                    "projectInstructions":"auto","tools":["glob","read"]
+                }),
+            )
+            .await,
+    );
+
+    let mut selected = hold_publish_selected(&id, "main");
+    let before = model.requests.lock().unwrap().len();
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"stale read"}),
+        )
+        .await;
+    settled("the turn selected its publish changes", selected.arrived()).await;
+    set_project_mode(&mut client, &id, "off").await;
+    selected.release();
+    assert_ok(&client.response(submit).await);
+    assert_ok(
+        &client
+            .rpc("session.idle", json!({"sessionId":id,"branchId":"main"}))
+            .await,
+    );
+    {
+        let requests = model.requests.lock().unwrap();
+        let turn = &requests[before..];
+        assert_eq!(turn.len(), 1, "the stale turn is not retried");
+        assert!(!turn.is_empty(), "the stale turn still calls the model");
+        for request in turn {
+            let mut tools: Vec<_> = request
+                .tools
+                .as_ref()
+                .map(|tools| tools.iter().map(|tool| tool.name.clone()).collect())
+                .unwrap_or_default();
+            tools.sort();
+            assert_eq!(
+                tools,
+                ["glob", "read"],
+                "the tool change from the same update applies to every request of this turn"
+            );
+            let body = serde_json::to_string(&request.messages).unwrap();
+            assert!(
+                !body.contains("PROJECT_RULE_STALE_TOOLS"),
+                "the stale instruction body is dropped: {body}"
+            );
+        }
+    }
+
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shared_user_refresh_rechecked_before_write_drops_when_project_reopens() {
+    use dim_agent_capabilities::prompt::testing::{hold_first_preparation, hold_read_after_check};
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (project, user) = files(&root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    set_project_mode(&mut client, &id, "off").await;
+    refresh_main(&mut client, &id).await;
+    assert!(active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_some());
+
+    let mut ready = hold_read_after_check(&id, "r6-refresh");
+    let mut done = hold_read_after_check(&id, "periodic-done:main");
+    std::fs::write(&user, "POLL_BEFORE_REOPEN").unwrap();
+    settled("old user poll passed its checks", ready.arrived()).await;
+    std::fs::write(&user, "NEW_PROJECT_BODY").unwrap();
+    set_project_mode(&mut client, &id, "auto").await;
+    let mut preparation = hold_first_preparation(&id, "main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"after reopen"}),
+        )
+        .await;
+    settled("turn claimed its inputs", preparation.arrived()).await;
+    ready.release();
+    settled("old user poll reached its write", done.arrived()).await;
+    preparation.release();
+    assert_ok(&client.response(submit).await);
+    server
+        .agent()
+        .unwrap()
+        .get_session(&id)
+        .unwrap()
+        .idle("main")
+        .await
+        .unwrap();
+    let first = last_request_body(&model, &id);
+    assert!(first.contains("NEW_PROJECT_BODY"), "{first}");
+    assert!(!first.contains("POLL_BEFORE_REOPEN"), "{first}");
+    assert!(active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_none());
+    let next = turn_messages(&mut client, &model, &id, "main", "after stale poll").await;
+    assert!(!next.contains("POLL_BEFORE_REOPEN"), "{next}");
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    let off = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,
+                   "projectInstructions":"off","userInstructions":"off"}),
+        )
+        .await;
+    assert_ok(&off);
+    let after = turn_messages(&mut client, &model, &id, "main", "both disabled").await;
+    done.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    if let Some((_, tail)) = after.rsplit_once("POLL_BEFORE_REOPEN") {
+        assert!(rule_revoked(tail, USER_INSTRUCTIONS), "{after}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_reopen_orders_a_shared_user_poll() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (project, user) = files(&root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    let id =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    assert!(active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_some());
+    let mut ready = hold_read_after_check(&id, "periodic-ready:main");
+    let mut done = hold_read_after_check(&id, "periodic-done:main");
+    std::fs::write(&user, "OLDER_USER_POLL").unwrap();
+    settled("old user result ready", ready.arrived()).await;
+    std::fs::write(&user, "CURRENT_PROJECT_BODY").unwrap();
+    set_project_mode(&mut client, &id, "auto").await;
+    let first = turn_messages(&mut client, &model, &id, "main", "reopen project").await;
+    assert!(first.contains("CURRENT_PROJECT_BODY"), "{first}");
+    assert!(active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_none());
+    ready.release();
+    settled("old user result processed", done.arrived()).await;
+    let stale = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
+    let next = turn_messages(&mut client, &model, &id, "main", "after poll").await;
+    done.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(stale, None, "{next}");
+    assert!(!next.contains("OLDER_USER_POLL"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_poll_started_before_paths_merge_cannot_override_reopened_project() {
+    user_poll_across_a_merged_path_reopen(false).await;
+    user_poll_across_a_merged_path_reopen(true).await;
+}
+
+async fn user_poll_across_a_merged_path_reopen(release_during_preparation: bool) {
+    use dim_agent_capabilities::prompt::testing::{hold_first_preparation, hold_read_after_check};
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (project, user) = files(&root);
+    std::fs::write(&user, "USER_A_BODY").unwrap();
+    let id =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    let warm = turn_messages(&mut client, &model, &id, "main", "warm").await;
+    assert!(warm.contains("USER_A_BODY"), "{warm}");
+    let mut ready = hold_read_after_check(&id, "periodic-ready:main");
+    let mut done = hold_read_after_check(&id, "periodic-done:main");
+    std::fs::write(&user, "STALE_BEFORE_MERGE").unwrap();
+    settled("the old user poll passed its checks", ready.arrived()).await;
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    std::fs::write(&user, "MERGED_PROJECT_C").unwrap();
+    set_project_mode(&mut client, &id, "auto").await;
+    let first = if release_during_preparation {
+        let mut preparation = hold_first_preparation(&id, "main");
+        let submit = client
+            .send(
+                "session.submit",
+                json!({"sessionId":id,"branchId":"main","text":"merged reopen"}),
+            )
+            .await;
+        settled("the turn claimed its inputs", preparation.arrived()).await;
+        ready.release();
+        settled("the old user poll reached its write", done.arrived()).await;
+        preparation.release();
+        assert_ok(&client.response(submit).await);
+        None
+    } else {
+        let first = turn_messages(&mut client, &model, &id, "main", "merged reopen").await;
+        ready.release();
+        settled("the old user poll reached its write", done.arrived()).await;
+        Some(first)
+    };
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let first = first.unwrap_or_else(|| last_request_body(&model, &id));
+    let stale = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
+    if release_during_preparation {
+        let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+        let off = client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":version,
+                       "projectInstructions":"off","userInstructions":"off"}),
+            )
+            .await;
+        assert_ok(&off);
+        let cleared = turn_messages(&mut client, &model, &id, "main", "both disabled").await;
+        assert!(!cleared.contains("STALE_BEFORE_MERGE"), "{cleared}");
+    }
+    let next = turn_messages(&mut client, &model, &id, "main", "after merged poll").await;
+    done.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(first.contains("MERGED_PROJECT_C"), "{first}");
+    assert!(!first.contains("STALE_BEFORE_MERGE"), "{first}");
+    assert_eq!(stale, None);
+    assert!(!next.contains("STALE_BEFORE_MERGE"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_user_poll_cannot_return_after_project_reopens_settles_and_disables_again() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let SharedUserPoll {
+        server,
+        mut client,
+        model,
+        id,
+        user,
+        mut ready,
+        mut done,
+        ..
+    } = shared_user_poll(&root).await;
+    std::fs::write(&user, "ANCIENT_POLL_V1").unwrap();
+    settled("the old user poll passed its checks", ready.arrived()).await;
+    std::fs::write(&user, "REOPENED_V2").unwrap();
+    set_project_mode(&mut client, &id, "auto").await;
+    let reopened = turn_messages(&mut client, &model, &id, "main", "reopen").await;
+    assert!(reopened.contains("REOPENED_V2"), "{reopened}");
+    assert_eq!(
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+        None
+    );
+    std::fs::write(&user, "").unwrap();
+    set_project_mode(&mut client, &id, "off").await;
+    let disabled = turn_messages(&mut client, &model, &id, "main", "disable again").await;
+    assert!(rule_revoked(&disabled, PROJECT_INSTRUCTIONS), "{disabled}");
+    assert_eq!(
+        active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS),
+        None
+    );
+    assert_eq!(
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+        None
+    );
+    ready.release();
+    settled("the old user poll processed", done.arrived()).await;
+    let stale = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
+    let next = turn_messages(&mut client, &model, &id, "main", "after stale poll").await;
+    done.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(stale, None);
+    assert!(!next.contains("ANCIENT_POLL_V1"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_reopen_while_busy_keeps_the_shared_user_copy_for_the_turn() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let SharedUserPoll {
+        server,
+        mut client,
+        model,
+        id,
+        ready,
+        done,
+        ..
+    } = shared_user_poll(&root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let before = model.requests.lock().unwrap().len();
+    r3_busy(&mut client, &model, &id, "tool:glob {\"pattern\":\"*\"}").await;
+    set_project_mode(&mut client, &id, "auto").await;
+    refresh_main(&mut client, &id).await;
+    let during = (
+        active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS),
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+    );
+    model.release.notify_one();
+    session.idle("main").await.unwrap();
+    let continuation = {
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(), before + 2);
+        serde_json::to_string(&requests[before + 1].messages).unwrap()
+    };
+    assert_eq!(during.0, None, "{during:?}");
+    assert!(
+        during
+            .1
+            .as_deref()
+            .is_some_and(|body| body.contains("USER_RULE_2986")),
+        "{during:?}"
+    );
+    assert!(
+        !rule_revoked(&continuation, USER_INSTRUCTIONS),
+        "{continuation}"
+    );
+    assert!(continuation.contains("USER_RULE_2986"), "{continuation}");
+    let next = turn_messages(&mut client, &model, &id, "main", "after reopen").await;
+    assert!(next.contains("# Project instructions"), "{next}");
+    assert!(rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
+    assert_eq!(
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+        None
+    );
+    assert!(active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS).is_some());
+    ready.release();
+    done.release();
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_poll_started_while_the_project_was_off_cannot_land_after_reopen() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (project, user) = files(&root);
+    assert_ne!(project, user);
+    let id = create_host(&mut client, &root).await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    set_project_mode(&mut client, &id, "off").await;
+    let off = turn_messages(&mut client, &model, &id, "main", "project off").await;
+    assert!(rule_revoked(&off, PROJECT_INSTRUCTIONS), "{off}");
+    let mut ready = hold_read_after_check(&id, "periodic-ready:main");
+    let mut done = hold_read_after_check(&id, "periodic-done:main");
+    std::fs::write(&user, "POLL_WHILE_OFF").unwrap();
+    settled("the user poll passed its checks", ready.arrived()).await;
+    set_project_mode(&mut client, &id, "auto").await;
+    ready.release();
+    settled("the user poll reached its write", done.arrived()).await;
+    let stale = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
+    let next = turn_messages(&mut client, &model, &id, "main", "after reopen").await;
+    done.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        stale
+            .as_deref()
+            .is_none_or(|body| !body.contains("POLL_WHILE_OFF")),
+        "{stale:?}"
+    );
+    assert!(!next.contains("POLL_WHILE_OFF"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn env_attach_during_first_preparation_of_project_reopen_loads_independent_user() {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (_, user) = shared_project(&root);
+    std::fs::write(&user, "HOME_USER_V1").unwrap();
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let new_project = other.join("AGENTS.md");
+    std::fs::write(&new_project, "OTHER_PROJECT_BODY").unwrap();
+    let id = create_host(&mut client, &root).await;
+    let warm = turn_messages(&mut client, &model, &id, "main", "prime").await;
+    assert!(warm.contains("HOME_USER_V1"), "{warm}");
+    assert_eq!(
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+        None
+    );
+    set_project_mode(&mut client, &id, "off").await;
+    let off = turn_messages(&mut client, &model, &id, "main", "project off").await;
+    assert!(rule_revoked(&off, PROJECT_INSTRUCTIONS), "{off}");
+    assert_eq!(
+        active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS),
+        None
+    );
+    assert_eq!(
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+        None
+    );
+    set_project_mode(&mut client, &id, "auto").await;
+    let mut preparation = hold_first_preparation(&id, "main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"reopen into a new directory"}),
+        )
+        .await;
+    settled("the turn claimed its inputs", preparation.arrived()).await;
+    let mut env_client = Client::new_version(&server, false, 4).await;
+    let attach = env_client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId":id,"target":"local","cwd":other,"makeDefault":true}),
+        )
+        .await;
+    assert_ok(&attach);
+    std::fs::write(&user, "HOME_USER_V2").unwrap();
+    preparation.release();
+    assert_ok(&client.response(submit).await);
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    session.idle("main").await.unwrap();
+    let first = last_request_body(&model, &id);
+    let active = (
+        active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS),
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+    );
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(first.contains("OTHER_PROJECT_BODY"), "{first}");
+    let user_set =
+        format!(r#"<dim-rule source=\"{USER_INSTRUCTIONS}\" scope=\"branch\" op=\"set\">"#);
+    assert!(first.contains("HOME_USER_V2"), "{first}");
+    assert_eq!(first.matches(&user_set).count(), 1, "{first}");
+    assert!(
+        active
+            .0
+            .as_deref()
+            .is_some_and(|body| body.contains("OTHER_PROJECT_BODY")),
+        "{active:?}"
+    );
+    assert!(
+        active
+            .1
+            .as_deref()
+            .is_some_and(|body| body.contains("HOME_USER_V2")),
+        "{active:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reopening_both_sources_on_a_shared_path_revokes_the_user_copy_once() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    shared_project(&root);
+    let id =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), Some("off"))
+            .await;
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    let user_on = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,"userInstructions":"auto"}),
+        )
+        .await;
+    assert_ok(&user_on);
+    refresh_main(&mut client, &id).await;
+    assert!(active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_some());
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    let project_on = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
+        )
+        .await;
+    assert_ok(&project_on);
+    let body = turn_messages(&mut client, &model, &id, "main", "both reopened").await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    let marker =
+        format!(r#"<dim-rule source=\"{USER_INSTRUCTIONS}\" scope=\"branch\" op=\"revoke\">"#);
+    assert!(body.contains("USER_RULE_2986"), "{body}");
+    assert_eq!(body.matches(&marker).count(), 1, "{body}");
+    assert_eq!(instruction_revokes(&events, USER_INSTRUCTIONS), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_reopen_survives_root_publication_before_consumption() {
+    use dim_agent_capabilities::prompt::testing::{hold_inheritance_read, hold_publish_selected};
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, _) = files(&root);
+    let id = create_host_with(&mut client, &root, &["glob", "branch"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    let main = session.line("main").unwrap();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":main.sequence(),"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    set_project_mode(&mut updates, &id, "off").await;
+    let off = turn_messages(&mut client, &model, &id, child, "settle off").await;
+    assert!(rule_revoked(&off, PROJECT_INSTRUCTIONS), "{off}");
+    std::fs::write(&project, "PUBLISHED_REOPEN_CHILD").unwrap();
+    let before = updates.rpc(GET, json!({"sessionId":id})).await;
+    assert_ok(&before);
+    let mut paused = hold_inheritance_read(&id, "root-publication-before-consume");
+    let mut selected = hold_publish_selected(&id, child);
+    let change = updates
+        .send(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":before["result"]["version"],
+                   "projectInstructions":"auto","appendSystemPrompt":"NEW_ROOT_APPEND"}),
+        )
+        .await;
+    settled(
+        "published without dispatching to HostConfig",
+        paused.arrived(),
+    )
+    .await;
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":child,"text":"during root dispatch"}),
+        )
+        .await;
+    settled("the child collected its changes", selected.arrived()).await;
+    paused.release();
+    assert_ok(&updates.response(change).await);
+    selected.release();
+    assert_ok(&client.response(submit).await);
+    session.idle(child).await.unwrap();
+    let first = {
+        let requests = model.requests.lock().unwrap();
+        let request = requests.last().unwrap();
+        assert!(
+            serde_json::to_string(&request.system)
+                .unwrap()
+                .contains("NEW_ROOT_APPEND")
+        );
+        serde_json::to_string(&request.messages).unwrap()
+    };
+    let after = turn_messages(&mut client, &model, &id, child, "after acknowledged reopen").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(after.contains("PUBLISHED_REOPEN_CHILD"), "{after}");
+    assert!(first.contains("PUBLISHED_REOPEN_CHILD"), "{first}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_poll_delivered_after_a_revoke_does_not_restore_the_rule() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (project, user) = files(&root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    let id =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let warm = turn_messages(&mut client, &model, &id, "main", "warm").await;
+    assert!(warm.contains("USER_RULE_2986"), "{warm}");
+    let mut ready = hold_read_after_check(&id, "periodic-ready:main");
+    let mut done = hold_read_after_check(&id, "periodic-done:main");
+    std::fs::write(&user, "POLL_BEFORE_PROJECT").unwrap();
+    settled("old user result ready", ready.arrived()).await;
+    std::fs::write(&user, "NEW_PROJECT_VERSION").unwrap();
+    set_project_mode(&mut client, &id, "auto").await;
+    let mut preparation = hold_first_preparation(&id, "main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"first after reopen"}),
+        )
+        .await;
+    settled("turn has already claimed its inputs", preparation.arrived()).await;
+    ready.release();
+    settled("old poll handled before project adoption", done.arrived()).await;
+    preparation.release();
+    assert_ok(&client.response(submit).await);
+    session.idle("main").await.unwrap();
+    let first =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    assert!(first.contains("NEW_PROJECT_VERSION"), "{first}");
+    assert!(!first.contains("POLL_BEFORE_PROJECT"), "{first}");
+    assert!(active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_none());
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    let off = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,
+                   "projectInstructions":"off","userInstructions":"off"}),
+        )
+        .await;
+    assert_ok(&off);
+    let after = turn_messages(&mut client, &model, &id, "main", "both disabled").await;
+    done.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    if let Some((_, tail)) = after.rsplit_once("POLL_BEFORE_PROJECT") {
+        assert!(rule_revoked(tail, USER_INSTRUCTIONS), "{after}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reselecting_a_shared_project_after_user_cancel_keeps_one_copy() {
+    use dim_agent_capabilities::prompt::testing::hold_publish_selected;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    let id =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let warm = turn_messages(&mut client, &model, &id, "main", "user only").await;
+    assert!(warm.contains("USER_RULE_2986"), "{warm}");
+    assert!(active_instruction_body(&server, &id, USER_INSTRUCTIONS).is_some());
+    let disabled = r3_mode(&mut updates, &id, "userInstructions", "off").await;
+    std::fs::write(&user, "BOTH_REOPENED_BODY").unwrap();
+    let result = updates
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":disabled["version"],
+                   "projectInstructions":"auto","userInstructions":"auto"}),
+        )
+        .await;
+    assert_ok(&result);
+    let mut selected = hold_publish_selected(&id, "main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"reopen both"}),
+        )
+        .await;
+    settled("picked project and user changes", selected.arrived()).await;
+    r3_mode(&mut updates, &id, "userInstructions", "off").await;
+    selected.release();
+    assert_ok(&client.response(submit).await);
+    session.idle("main").await.unwrap();
+    let body =
+        serde_json::to_string(&model.requests.lock().unwrap().last().unwrap().messages).unwrap();
+    let previous = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(body.contains("BOTH_REOPENED_BODY"), "{body}");
+    assert!(rule_revoked(&body, USER_INSTRUCTIONS), "{body}");
+    assert_eq!(previous, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pending_disable_fences_the_child_before_acknowledgement() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    use dim_app_server::storage::timeline_testing::hold_publication;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: false,
+        marker: "CHILD_WRITE_AFTER_DISABLE_ACK",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(rx)),
+    });
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, _) = files(&root);
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    let at = session.line("main").unwrap().sequence();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let version = updates.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    std::fs::write(&project, gate.marker).unwrap();
+    let mut checked = hold_read_after_check(&id, "r6-refresh");
+    let refresh = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":id,"branchId":child}),
+        )
+        .await;
+    settled("child refresh selected the new body", checked.arrived()).await;
+    let mut publication = hold_publication(&id, "main", "host-config/updated");
+    let disable = updates
+        .send(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"off"}),
+        )
+        .await;
+    settled("disable queued but not published", publication.arrived()).await;
+    checked.release();
+    let reply = client.response(refresh);
+    tokio::pin!(reply);
+    let early = settled("child either skips the body or enters commit", async {
+        tokio::select! {
+            result = &mut reply => Some(result),
+            _ = gate.entered.notified() => None,
+        }
+    })
+    .await;
+    publication.release();
+    let disabled = settled("root consumes its own disable", updates.response(disable)).await;
+    assert_ok(&disabled);
+    assert_eq!(disabled["result"]["projectInstructions"], "off");
+    if let Some(result) = early {
+        assert_ok(&result);
+    } else {
+        tx.send(()).unwrap();
+        assert_ok(&reply.await);
+    }
+    let snapshot = session
+        .line(child)
+        .unwrap()
+        .get::<PromptSnapshot>()
+        .unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        !snapshot
+            .entries
+            .values()
+            .any(|entry| entry.body.contains(gate.marker)),
+        "child allocated a new instruction body after off succeeded"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_child_opened_during_parent_reenable_observes_the_new_rules() {
+    use dim_agent_capabilities::prompt::testing::{hold_inheritance_read, hold_read_after_check};
+
+    let home = private_temp_dir("dm-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product(&root, None).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let (project, _user) = files(&root);
+    let work = root.join("work");
+    let lead = super::members::create_leader(&mut client, &work, None, None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, follow) =
+        super::members::delegate_default(&mut client, &server, &model, &lead, "follow").await;
+    let version = client.rpc(GET, json!({"sessionId":follow})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":follow,"expectedVersion":version,"tools":["agent","branch"]}),
+            )
+            .await,
+    );
+    turn_messages(&mut client, &model, &follow, "main", "settle follow tools").await;
+
+    set_project_mode(&mut client, &lead, "off").await;
+    let off = turn_messages(&mut client, &model, &follow, "main", "remove the rule").await;
+    assert!(rule_revoked(&off, PROJECT_INSTRUCTIONS), "{off}");
+    let session = server.agent().unwrap().get_session(&follow).unwrap();
+    let cut = session.line("main").unwrap().sequence();
+    std::fs::write(&project, "REOPEN_CHILD_RULE").unwrap();
+
+    let mut updates = instruction_updates(&server, 4).await;
+    let version = updates.rpc(GET, json!({"sessionId":lead})).await["result"]["version"].clone();
+    let mut paused = hold_inheritance_read(&follow, "parent-seed-before-token-refresh");
+    let mut opening = hold_read_after_check(&follow, "open-publish");
+    let change = updates
+        .send(
+            UPDATE,
+            json!({"sessionId":lead,"expectedVersion":version,"projectInstructions":"auto"}),
+        )
+        .await;
+    settled("the member inherited the new generation", paused.arrived()).await;
+    let pending = client
+        .send(
+            "session.branch_create",
+            json!({"sessionId":follow,"parentBranchId":"main","at":cut,"prompt":"child"}),
+        )
+        .await;
+    settled("the child selected its initial prompt", opening.arrived()).await;
+    paused.release();
+    assert_ok(&updates.response(change).await);
+    opening.release();
+    let branch = client.response(pending).await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"].as_str().unwrap();
+    session.idle(child).await.unwrap();
+    let next = turn_messages(&mut client, &model, &follow, child, "after reopen").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("REOPEN_CHILD_RULE"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poll_reading_an_independent_user_file_after_project_reenable_is_delivered() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (_, user) = files(&root);
+    let id =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let warm = turn_messages(&mut client, &model, &id, "main", "warm").await;
+    assert!(warm.contains("USER_RULE_2986"), "{warm}");
+    set_project_mode(&mut client, &id, "auto").await;
+    let mut preparation = hold_first_preparation(&id, "main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"first after reopen"}),
+        )
+        .await;
+    settled("turn has already claimed its inputs", preparation.arrived()).await;
+    let mut done = hold_read_after_check(&id, "periodic-done:main");
+    let reads = instruction_reads(&user);
+    std::fs::write(&user, "INDEPENDENT_POLL_NEW").unwrap();
+    settled("the poll processed the independent edit", done.arrived()).await;
+    assert!(instruction_reads(&user) > reads);
+    preparation.release();
+    assert_ok(&client.response(submit).await);
+    session.idle("main").await.unwrap();
+    let first = last_request_body(&model, &id);
+    let next = turn_messages(&mut client, &model, &id, "main", "before another poll").await;
+    done.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(
+        first.contains("INDEPENDENT_POLL_NEW") && next.contains("INDEPENDENT_POLL_NEW"),
+        "first={first} next={next}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_after_env_attach_preserves_the_deferred_user_read() {
+    use dim_agent_capabilities::prompt::testing::hold_first_preparation;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (project, user) = files(&root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    std::fs::write(&user, "HOME_USER_V1").unwrap();
+    let other = root.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let new_project = other.join("AGENTS.md");
+    std::fs::write(&new_project, "OTHER_PROJECT_BODY").unwrap();
+    let id = create_host(&mut client, &root).await;
+    let warm = turn_messages(&mut client, &model, &id, "main", "prime").await;
+    assert!(warm.contains("HOME_USER_V1"), "{warm}");
+    assert_eq!(
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+        None
+    );
+    set_project_mode(&mut client, &id, "off").await;
+    let off = turn_messages(&mut client, &model, &id, "main", "project off").await;
+    assert!(rule_revoked(&off, PROJECT_INSTRUCTIONS), "{off}");
+    assert_eq!(
+        active_instruction_body(&server, &id, PROJECT_INSTRUCTIONS),
+        None
+    );
+    assert_eq!(
+        active_instruction_body(&server, &id, USER_INSTRUCTIONS),
+        None
+    );
+    set_project_mode(&mut client, &id, "auto").await;
+    let mut preparation = hold_first_preparation(&id, "main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"reopen into a new directory"}),
+        )
+        .await;
+    settled("the turn claimed its inputs", preparation.arrived()).await;
+    let mut env_client = Client::new_version(&server, false, 4).await;
+    let attach = env_client
+        .rpc(
+            "session.env.attach",
+            json!({"sessionId":id,"target":"local","cwd":other,"makeDefault":true}),
+        )
+        .await;
+    assert_ok(&attach);
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let stop = env_client
+        .send("session.stop", json!({"sessionId":id,"branchId":"main"}))
+        .await;
+    assert_ok(&env_client.response(stop).await);
+    settled(
+        "the interrupted turn ended before adoption",
+        session.idle("main"),
+    )
+    .await
+    .unwrap();
+    preparation.release();
+    assert_ok(&client.response(submit).await);
+    let next = turn_messages(&mut client, &model, &id, "main", "after stop").await;
+    let active = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("OTHER_PROJECT_BODY"), "{next}");
+    assert!(
+        active
+            .as_deref()
+            .is_some_and(|body| body.contains("HOME_USER_V1")),
+        "user={active:?} next={next}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enabling_project_and_disabling_user_on_a_shared_path_revokes_once() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (project, user) = files(&root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    let id =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let warm = turn_messages(&mut client, &model, &id, "main", "warm").await;
+    assert!(warm.contains("USER_RULE_2986"), "{warm}");
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    let update = client
+        .rpc(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,
+                   "projectInstructions":"auto","userInstructions":"off"}),
+        )
+        .await;
+    assert_ok(&update);
+    let next = turn_messages(&mut client, &model, &id, "main", "switch source").await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
+    assert_eq!(instruction_revokes(&events, USER_INSTRUCTIONS), 1);
 }

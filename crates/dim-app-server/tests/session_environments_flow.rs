@@ -13894,6 +13894,232 @@ async fn r3_remote_disconnect_before_only_project_off() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_remote_disconnect_reopens_project_without_duplicating_shared_user() {
+    use dim_agent_capabilities::prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
+    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+
+    let home = Home::new();
+    std::fs::write(home.worker_b().join("AGENTS.md"), "REMOTE_SHARED_REOPEN").unwrap();
+    let (model, requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let (view, task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_b()], home.worker_b()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"envs":[{"target":"worker-a","cwd":home.worker_b()}],"defaultEnv":"worker-a"}),
+        )
+        .await;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let session = live_session(&server, id);
+    let active = |source: &str| {
+        session
+            .line("main")
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .into_values()
+            .any(|entry| entry.source == source)
+    };
+    run_turn(&mut client, id, "warm").await;
+    let version = client
+        .rpc("session.host_config.get", json!({"sessionId":id}))
+        .await["result"]["version"]
+        .clone();
+    let off = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"off"}),
+        )
+        .await;
+    assert!(off.get("error").is_none(), "{off}");
+    let refreshed = client
+        .rpc(
+            "session.prompt.refresh",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await;
+    assert!(refreshed.get("error").is_none(), "{refreshed}");
+    run_turn(&mut client, id, "project off").await;
+    assert!(!active(PROJECT_INSTRUCTIONS) && active(USER_INSTRUCTIONS));
+
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;
+    let _ = tokio::time::timeout(WAIT_TIMEOUT, task).await;
+    let envs = server.service::<ExecutionEnvironments>().unwrap();
+    let target = MountTarget::remote("worker-a").unwrap();
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while !envs.available_services(&target).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let version = client
+        .rpc("session.host_config.get", json!({"sessionId":id}))
+        .await["result"]["version"]
+        .clone();
+    let reopen = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
+        )
+        .await;
+    assert!(reopen.get("error").is_none(), "{reopen}");
+    run_turn(&mut client, id, "offline reopen").await;
+    assert!(!active(PROJECT_INSTRUCTIONS) && active(USER_INSTRUCTIONS));
+    let offline = {
+        let requests = requests.lock().unwrap();
+        serde_json::to_string(&requests.last().unwrap().messages).unwrap()
+    };
+    let revoke = format!(
+        "<dim-rule source=\\\"{PROJECT_INSTRUCTIONS}\\\" scope=\\\"branch\\\" op=\\\"revoke\\\">"
+    );
+    assert!(offline.contains(&revoke), "{offline}");
+
+    let (_view, _task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_b()], home.worker_b()).await;
+    tokio::time::timeout(WAIT_TIMEOUT, async {
+        while envs.available_services(&target).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let refreshed = client
+        .rpc(
+            "session.prompt.refresh",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await;
+    assert!(refreshed.get("error").is_none(), "{refreshed}");
+    run_turn(&mut client, id, "after reconnect").await;
+    let body = {
+        let requests = requests.lock().unwrap();
+        let previous = requests.len() - 2;
+        let previous_len = requests[previous].messages.len();
+        serde_json::to_string(&requests.last().unwrap().messages[previous_len..]).unwrap()
+    };
+    let after = (active(PROJECT_INSTRUCTIONS), active(USER_INSTRUCTIONS));
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(after, (true, false), "{body}");
+    assert_eq!(body.matches("REMOTE_SHARED_REOPEN").count(), 1, "{body}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn r3_remote_connected_shared_reopen_keeps_one_copy() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+    use dim_agent_capabilities::prompt_sources::{PROJECT_INSTRUCTIONS, USER_INSTRUCTIONS};
+    use dim_agent_capabilities::prompt_state::PromptSnapshot;
+
+    let home = Home::new();
+    std::fs::write(home.worker_b().join("AGENTS.md"), "REMOTE_CONNECTED_REOPEN").unwrap();
+    let (model, requests) = CapturingScriptedModel::new(vec![]);
+    let server = launch_server(&home, model, false).await;
+    let (_view, _task) =
+        mount_remote_with_home(&server, "worker-a", vec![home.worker_b()], home.worker_b()).await;
+    let mut client = Client::connect(&server).await;
+    let created = client
+        .rpc(
+            "session.create",
+            json!({"envs":[{"target":"worker-a","cwd":home.worker_b()}],"defaultEnv":"worker-a"}),
+        )
+        .await;
+    let id = created["result"]["sessionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{created}"));
+    let session = live_session(&server, id);
+    let active = |source: &str| {
+        session
+            .line("main")
+            .unwrap()
+            .get::<PromptSnapshot>()
+            .unwrap()
+            .entries
+            .into_values()
+            .any(|entry| entry.source == source)
+    };
+    run_turn(&mut client, id, "warm").await;
+    assert!(active(PROJECT_INSTRUCTIONS) && !active(USER_INSTRUCTIONS));
+    let version = client
+        .rpc("session.host_config.get", json!({"sessionId":id}))
+        .await["result"]["version"]
+        .clone();
+    let off = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"off"}),
+        )
+        .await;
+    assert!(off.get("error").is_none(), "{off}");
+    let refreshed = client
+        .rpc(
+            "session.prompt.refresh",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await;
+    assert!(refreshed.get("error").is_none(), "{refreshed}");
+    assert!(!active(PROJECT_INSTRUCTIONS) && active(USER_INSTRUCTIONS));
+    let mut checked = hold_read_after_check(id, "r6-refresh");
+    let mut stale_client = Client::connect(&server).await;
+    let stale_id = id.to_owned();
+    let stale_refresh = tokio::spawn(async move {
+        stale_client
+            .rpc(
+                "session.prompt.refresh",
+                json!({"sessionId":stale_id,"branchId":"main"}),
+            )
+            .await
+    });
+    tokio::time::timeout(WAIT_TIMEOUT, checked.arrived())
+        .await
+        .expect("old shared user refresh passed its checks");
+    let version = client
+        .rpc("session.host_config.get", json!({"sessionId":id}))
+        .await["result"]["version"]
+        .clone();
+    let reopen = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
+        )
+        .await;
+    assert!(reopen.get("error").is_none(), "{reopen}");
+    checked.release();
+    let stale = stale_refresh.await.unwrap();
+    assert!(stale.get("error").is_none(), "{stale}");
+    run_turn(&mut client, id, "after connected reopen").await;
+    let body = {
+        let requests = requests.lock().unwrap();
+        let previous = requests.len() - 2;
+        let previous_len = requests[previous].messages.len();
+        serde_json::to_string(&requests.last().unwrap().messages[previous_len..]).unwrap()
+    };
+    let after = (active(PROJECT_INSTRUCTIONS), active(USER_INSTRUCTIONS));
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(after, (true, false), "{body}");
+    let latest = |source: &str, op: &str| {
+        body.rfind(&format!(
+            "<dim-rule source=\\\"{source}\\\" scope=\\\"branch\\\" op=\\\"{op}\\\">"
+        ))
+    };
+    assert!(
+        latest(PROJECT_INSTRUCTIONS, "set") > latest(PROJECT_INSTRUCTIONS, "revoke"),
+        "{body}"
+    );
+    assert!(
+        latest(USER_INSTRUCTIONS, "set") < latest(USER_INSTRUCTIONS, "revoke"),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r3_remote_outside_home_off_on_switch_child() {
     use dim_agent_capabilities::prompt::testing::instruction_reads;
     use dim_agent_runtime::SessionLines;
@@ -13952,28 +14178,25 @@ async fn r3_remote_outside_home_off_on_switch_child() {
             .unwrap()
             .contains("REMOTE_AFTER")
     );
+    let version = change["result"]["version"].clone();
     let change = client
         .rpc(
             "session.host_config.update",
             json!({
                 "sessionId":id,
-                "expectedVersion":change["result"]["version"],
+                "expectedVersion":version,
                 "projectInstructions":"auto"
             }),
         )
         .await;
-    assert_eq!(change["error"]["code"], -32602, "{change}");
-    assert_eq!(
-        change["error"]["data"]["appError"], "invalid_params",
-        "{change}"
-    );
-    run_turn(&mut client, id, "last").await;
-    assert_eq!(instruction_reads(&project), n);
-    assert!(
-        !serde_json::to_string(&requests.lock().unwrap().last().unwrap().messages)
-            .unwrap()
-            .contains("REMOTE_AFTER")
-    );
+    assert!(change.get("error").is_none(), "{change}");
+    run_turn(&mut client, id, "reopened remote").await;
+    run_turn(&mut client, id, "reopened remote settled").await;
+    assert_eq!(instruction_reads(&project), n + 1);
+    let reopened =
+        serde_json::to_string(&requests.lock().unwrap().last().unwrap().messages).unwrap();
+    assert!(reopened.contains("REMOTE_AFTER"), "{reopened}");
+    assert!(!reopened.contains("LOCAL_NEVER"), "{reopened}");
     server.shutdown();
     server.join().await.unwrap();
     let _ = tokio::time::timeout(WAIT_TIMEOUT, view.dispose()).await;

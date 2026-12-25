@@ -5,9 +5,11 @@ pub mod testing;
 use crate::{
     context_block,
     context_preparation::{ConfigurationPublisher, ToolSetAdoption},
-    host_config::{HostAdoption, InstructionGate, InstructionSource, TurnPin},
+    host_config::{HostAdoption, InstructionGate, InstructionSource, InstructionTokens, TurnPin},
     prompt_guide::{GuideComposeRequest, GuideEntries},
-    prompt_sources::{InstructionLoad, InstructionStamp, PromptLoadError, PromptSources},
+    prompt_sources::{
+        InstructionAdmission, InstructionLoad, InstructionStamp, PromptLoadError, PromptSources,
+    },
     prompt_state::PromptSnapshot,
 };
 use dim_agent_runtime::*;
@@ -62,6 +64,23 @@ fn is_root_branch_scope(scope: &PromptScope) -> bool {
     matches!(scope, PromptScope::Branch { timeline } if timeline == ROOT_BRANCH_ID)
 }
 
+fn project_open(state: &PromptState, tokens: &InstructionTokens) -> bool {
+    state.turn_pin.as_ref().map_or_else(
+        || !tokens.lock().unwrap()[InstructionSource::Project.index()].is_cancelled(),
+        |(_, pin)| pin.mode(InstructionSource::Project) == InstructionMode::Auto,
+    )
+}
+
+fn push_revoke(changes: &mut Vec<PromptChange>, source: &str, scope: &PromptScope) {
+    let change = PromptChange::Revoke {
+        source: source.to_owned(),
+        scope: scope.clone(),
+    };
+    if !changes.contains(&change) {
+        changes.push(change);
+    }
+}
+
 fn push_entry_change(
     entries: &BTreeMap<Key, PromptEntry>,
     changes: &mut Vec<PromptChange>,
@@ -74,9 +93,7 @@ fn push_entry_change(
         Some(entry) if entries.get(&key) != Some(&entry) => {
             changes.push(PromptChange::Set { entry });
         }
-        None if entries.contains_key(&key) => {
-            changes.push(PromptChange::Revoke { source, scope });
-        }
+        None if entries.contains_key(&key) => push_revoke(changes, &source, &scope),
         _ => {}
     }
 }
@@ -88,10 +105,7 @@ fn push_revoke_all(
 ) {
     for (source, scope) in entries.keys() {
         if source == source_name {
-            changes.push(PromptChange::Revoke {
-                source: source.clone(),
-                scope: scope.clone(),
-            });
+            push_revoke(changes, source, scope);
         }
     }
 }
@@ -111,6 +125,17 @@ fn map_load_error(
         other => Some(PromptConfigureError::SourceFailed {
             message: format!("prompt source {} failed: {other}", target.source),
         }),
+    }
+}
+
+fn prompt_configure_error(error: PromptConfigureError) -> AgentError {
+    match error {
+        PromptConfigureError::InvalidInput { message }
+        | PromptConfigureError::SourceFailed { message } => AgentError::InvalidInput(message),
+        PromptConfigureError::Closed { message } => AgentError::Closed(message),
+        PromptConfigureError::Reloading { message } => AgentError::Reloading(message),
+        PromptConfigureError::Cancelled { message } => AgentError::Cancelled(message),
+        PromptConfigureError::Commit { message } => AgentError::fault("Prompt", message),
     }
 }
 
@@ -189,6 +214,7 @@ struct PromptState {
     pending: BTreeMap<String, Pending>,
     instructions: [SourceMeta; 2],
     turn_pin: Option<(String, TurnPin)>,
+    user_reenable: bool,
 }
 
 pub struct Prompt {
@@ -275,12 +301,17 @@ impl Prompt {
     fn instruction_admitted_locked(
         state: &PromptState,
         source: InstructionSource,
-        gate_mode: InstructionMode,
+        gate: &InstructionGate,
+        turn_adoption: bool,
     ) -> bool {
         let Some((_, pin)) = state.turn_pin else {
             return true;
         };
-        pin.mode(source) == InstructionMode::Auto && gate_mode == InstructionMode::Auto
+        let index = source.index();
+        pin.mode(source) == InstructionMode::Auto
+            && gate.mode == InstructionMode::Auto
+            && pin.generation(source) == gate.generations[index]
+            && (turn_adoption || !pin.reenabled(source))
     }
 
     fn admit_instruction_read(
@@ -288,21 +319,18 @@ impl Prompt {
         source: InstructionSource,
         root_branch_scope: bool,
         skip_off: bool,
-    ) -> Result<Option<(InstructionGate, u64, bool)>> {
+        turn_adoption: bool,
+    ) -> Result<Option<InstructionAdmission>> {
         let gate = crate::prompt_sources::instruction_gate(&self.sources, source)?;
         if skip_off && gate.mode == InstructionMode::Off {
             return Ok(None);
         }
         let mut state = self.state.lock().unwrap();
-        if state.closed || !Self::instruction_admitted_locked(&state, source, gate.mode) {
+        if state.closed || !Self::instruction_admitted_locked(&state, source, &gate, turn_adoption)
+        {
             return Ok(None);
         }
-        let dedupe_with_project = state
-            .turn_pin
-            .as_ref()
-            .map_or(!gate.project_off, |(_, pin)| {
-                pin.mode(InstructionSource::Project) == InstructionMode::Auto
-            });
+        let project_open_at_read = project_open(&state, &gate.tokens);
         let start_seq = if root_branch_scope {
             let meta = &mut state.instructions[source.index()];
             meta.next_seq += 1;
@@ -310,7 +338,12 @@ impl Prompt {
         } else {
             0
         };
-        Ok(Some((gate, start_seq, dedupe_with_project)))
+        Ok(Some(InstructionAdmission {
+            gate,
+            start_seq,
+            project_open_at_read,
+            turn_adoption,
+        }))
     }
 
     fn validate_instruction_stamp_locked(
@@ -321,11 +354,27 @@ impl Prompt {
         if stamp.gate.mode == InstructionMode::Auto && stamp.gate.off_token.is_cancelled() {
             return false;
         }
-        if !Self::instruction_admitted_locked(state, stamp.source, stamp.gate.mode) {
+        if !Self::instruction_admitted_locked(state, stamp.source, &stamp.gate, stamp.turn_adoption)
+        {
             return false;
         }
         !root_branch_scope
-            || stamp.start_seq >= state.instructions[stamp.source.index()].settled_seq
+            || (Self::instruction_user_read_current(state, stamp)
+                && stamp.start_seq >= state.instructions[stamp.source.index()].settled_seq)
+    }
+
+    fn instruction_user_read_current(state: &PromptState, stamp: &InstructionStamp) -> bool {
+        if stamp.source != InstructionSource::User {
+            return true;
+        }
+        if !stamp.project_open_at_read && project_open(state, &stamp.gate.tokens) {
+            return false;
+        }
+        stamp.turn_adoption
+            || !state
+                .turn_pin
+                .as_ref()
+                .is_some_and(|(_, pin)| pin.reenabled(InstructionSource::Project))
     }
 
     fn write_checked_instructions(
@@ -348,6 +397,7 @@ impl Prompt {
             return Err(AgentError::Cancelled("instruction stamp expired".into()));
         }
         let events = self.write(drafts)?;
+        Self::record_instruction_stamps_locked(&mut state, accepted_stamps, true);
         drop(_order);
         after(&mut state, &events);
         Ok(events)
@@ -397,6 +447,16 @@ impl Prompt {
                             target.scope.clone(),
                             entry.clone(),
                         );
+                        if root_scope
+                            && stamp.gate.mode == InstructionMode::Auto
+                            && stamp.dedupes_user
+                        {
+                            push_revoke_all(
+                                &current.entries,
+                                &mut changes,
+                                crate::prompt_sources::USER_INSTRUCTIONS,
+                            );
+                        }
                     }
                     accepted.push((stamp.clone(), root_scope));
                 }
@@ -410,12 +470,27 @@ impl Prompt {
             return;
         }
         let mut state = self.state.lock().unwrap();
+        Self::record_instruction_stamps_locked(&mut state, accepted, false);
+    }
+
+    fn record_instruction_stamps_locked(
+        state: &mut PromptState,
+        accepted: &[(InstructionStamp, bool)],
+        advance_user: bool,
+    ) {
         if state.closed {
             return;
         }
         for (stamp, root_scope) in accepted {
-            if *root_scope && Self::validate_instruction_stamp_locked(&state, stamp, true) {
-                state.instructions[stamp.source.index()].settled_seq = stamp.start_seq;
+            if !*root_scope || !Self::validate_instruction_stamp_locked(state, stamp, true) {
+                continue;
+            }
+            let settled = &mut state.instructions[stamp.source.index()].settled_seq;
+            *settled = (*settled).max(stamp.start_seq);
+            if advance_user && stamp.gate.mode == InstructionMode::Auto && stamp.dedupes_user {
+                let user = &mut state.instructions[InstructionSource::User.index()];
+                user.next_seq += 1;
+                user.settled_seq = user.next_seq;
             }
         }
     }
@@ -488,6 +563,7 @@ impl Prompt {
         &self,
         update: &ConfigureUpdate,
         mut given: BTreeMap<Key, LoadedValue>,
+        turn_adoption: bool,
         cancel: CancellationToken,
     ) -> std::result::Result<LoadedPrompts, PromptConfigureError> {
         let mut loaded = Vec::with_capacity(update.sources.len());
@@ -524,8 +600,13 @@ impl Prompt {
                 if crate::prompt_sources::has_builtin_instructions(&self.sources)
                     && let Some(source) = InstructionSource::from_name(&target.source)
                 {
-                    let Some((gate, start_seq, dedupe_with_project)) = self
-                        .admit_instruction_read(source, is_root_branch_scope(&target.scope), false)
+                    let Some(admission) = self
+                        .admit_instruction_read(
+                            source,
+                            is_root_branch_scope(&target.scope),
+                            false,
+                            turn_adoption,
+                        )
                         .map_err(|error| {
                             span.record("outcome", "interrupted");
                             PromptConfigureError::from(error)
@@ -539,9 +620,7 @@ impl Prompt {
                         &self.sources,
                         target.clone(),
                         source,
-                        gate,
-                        start_seq,
-                        dedupe_with_project,
+                        admission,
                         cancel.clone(),
                     ))
                     .catch_unwind()
@@ -691,7 +770,7 @@ impl Prompt {
                     message: "prompt load".into(),
                 })
             } else {
-                owner.load(&update, given, cancel.clone()).await
+                owner.load(&update, given, false, cancel.clone()).await
             };
             {
                 let mut state = owner.state.lock().unwrap();
@@ -719,59 +798,7 @@ impl Prompt {
         delivery: Option<TurnDelivery>,
         cancel: &CancellationToken,
     ) -> Result<ToolAdoptOutcome> {
-        if cancel.is_cancelled() {
-            return Ok(ToolAdoptOutcome::Superseded);
-        }
-        let through = self.timeline.sequence();
-        self.advance(through).await?;
-        let (changes, model) = if let Some(host) = &host {
-            let config = &host.config;
-            let split_root = host.split_creation
-                && recovery::root_uses_creation_profile(&self.timeline, through, config).await?;
-            let current = self.projection.lock().unwrap();
-            let mut changes = host
-                .snapshot
-                .changes(config, &current.snapshot, split_root)?;
-            let model = current
-                .configuration
-                .is_none()
-                .then(|| config.model.clone());
-            if crate::prompt_sources::has_builtin_instructions(&self.sources) {
-                for source in InstructionSource::ALL {
-                    if host.pin.mode(source) == InstructionMode::Off {
-                        push_revoke_all(&current.snapshot.entries, &mut changes, source.name());
-                    }
-                }
-            }
-            (changes, model)
-        } else {
-            (Vec::new(), None)
-        };
-        let published = self
-            .adopt(
-                changes,
-                model,
-                Some(tools),
-                delivery.as_ref(),
-                context_rules,
-                |mut drafts| {
-                    if let Some(host) = &host {
-                        drafts.push(host.mount.draft());
-                    }
-                    if cancel.is_cancelled() {
-                        Err(AgentError::Cancelled("tool adoption superseded".into()))
-                    } else {
-                        self.write(drafts)
-                    }
-                },
-            )
-            .await;
-        match published {
-            Ok(Some(sequence)) => Ok(ToolAdoptOutcome::Adopted { sequence }),
-            Ok(None) => Ok(ToolAdoptOutcome::Unchanged),
-            Err(AgentError::Cancelled(_)) => Ok(ToolAdoptOutcome::Superseded),
-            Err(error) => Err(error),
-        }
+        self.publish(host, Some(tools), delivery, cancel).await
     }
 
     async fn publish_instructions(
@@ -780,46 +807,184 @@ impl Prompt {
         delivery: Option<TurnDelivery>,
         cancel: &CancellationToken,
     ) -> Result<ToolAdoptOutcome> {
+        self.publish(Some(host), None, delivery, cancel).await
+    }
+
+    async fn publish(
+        &self,
+        host: Option<HostAdoption>,
+        tools: Option<ToolSetAdoption>,
+        delivery: Option<TurnDelivery>,
+        cancel: &CancellationToken,
+    ) -> Result<ToolAdoptOutcome> {
         if cancel.is_cancelled() {
             return Ok(ToolAdoptOutcome::Superseded);
         }
         let through = self.timeline.sequence();
         self.advance(through).await?;
-        let changes = {
-            let current = self.projection.lock().unwrap();
-            let mut changes = Vec::new();
-            if crate::prompt_sources::has_builtin_instructions(&self.sources) {
-                for source in InstructionSource::ALL {
-                    if host.pin.mode(source) == InstructionMode::Off {
-                        push_revoke_all(&current.snapshot.entries, &mut changes, source.name());
+        let tools_changed = tools.is_some();
+        let split_root = match (&host, tools_changed) {
+            (Some(host), true) if host.split_creation => {
+                recovery::root_uses_creation_profile(&self.timeline, through, &host.config).await?
+            }
+            _ => false,
+        };
+        let targets: Vec<PromptSourceTarget> = host
+            .as_ref()
+            .filter(|_| crate::prompt_sources::has_builtin_instructions(&self.sources))
+            .map(|host| {
+                let state = self.state.lock().unwrap();
+                let reenable = state
+                    .turn_pin
+                    .as_ref()
+                    .map_or(host.pin.reenable, |(_, pin)| pin.reenable);
+                let user_reenable = state.user_reenable
+                    && state.turn_pin.as_ref().is_some_and(|(_, pin)| {
+                        pin.mode(InstructionSource::User) == InstructionMode::Auto
+                    });
+                InstructionSource::ALL
+                    .iter()
+                    .filter(|source| {
+                        reenable[source.index()]
+                            || (**source == InstructionSource::User && user_reenable)
+                    })
+                    .map(|source| PromptSourceTarget {
+                        source: source.name().into(),
+                        scope: PromptScope::Branch {
+                            timeline: ROOT_BRANCH_ID.into(),
+                        },
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let includes_user = targets
+            .iter()
+            .any(|target| target.source == crate::prompt_sources::USER_INSTRUCTIONS);
+        let clear_reenable = !targets.is_empty()
+            || host
+                .as_ref()
+                .is_some_and(|host| host.instructions.is_some());
+        let loaded = if targets.is_empty() {
+            Vec::new()
+        } else {
+            match self
+                .load(
+                    &ConfigureUpdate {
+                        sources: targets,
+                        model: None,
+                    },
+                    BTreeMap::new(),
+                    true,
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(loaded) => loaded,
+                Err(PromptConfigureError::Cancelled { .. }) => {
+                    return Ok(ToolAdoptOutcome::Superseded);
+                }
+                Err(error) => return Err(prompt_configure_error(error)),
+            }
+        };
+        #[cfg(feature = "testing")]
+        if !loaded.is_empty() {
+            test_pause(self, "turn-adopt-checked").await;
+        }
+        #[cfg(feature = "testing")]
+        let mut retried = false;
+        loop {
+            let (changes, model, accepted_stamps) = {
+                let current = self.projection.lock().unwrap();
+                let mut changes = match &host {
+                    Some(host) if tools_changed => {
+                        host.snapshot
+                            .changes(&host.config, &current.snapshot, split_root)?
+                    }
+                    _ => Vec::new(),
+                };
+                let model = host.as_ref().filter(|_| tools_changed).and_then(|host| {
+                    current
+                        .configuration
+                        .is_none()
+                        .then(|| host.config.model.clone())
+                });
+                if let Some(host) = &host
+                    && crate::prompt_sources::has_builtin_instructions(&self.sources)
+                {
+                    for source in InstructionSource::ALL {
+                        if host.pin.mode(source) == InstructionMode::Off {
+                            push_revoke_all(&current.snapshot.entries, &mut changes, source.name());
+                        }
                     }
                 }
-            }
-            changes
-        };
-        let published = self
-            .adopt(
-                changes,
-                None,
-                None,
-                delivery.as_ref(),
-                context_rules,
-                |drafts| {
-                    if cancel.is_cancelled() {
-                        Err(AgentError::Cancelled(
-                            "instruction adoption superseded".into(),
-                        ))
-                    } else {
-                        self.write(drafts)
+                let state = self.state.lock().unwrap();
+                let (instruction_changes, stamps) =
+                    Self::collect_loaded_changes(&current.snapshot, &state, &loaded, false);
+                for change in instruction_changes {
+                    if matches!(change, PromptChange::Revoke { .. }) {
+                        changes.retain(|existing| existing != &change);
                     }
-                },
-            )
-            .await;
-        match published {
-            Ok(Some(sequence)) => Ok(ToolAdoptOutcome::Adopted { sequence }),
-            Ok(None) => Ok(ToolAdoptOutcome::Unchanged),
-            Err(AgentError::Cancelled(_)) => Ok(ToolAdoptOutcome::Superseded),
-            Err(error) => Err(error),
+                    changes.push(change);
+                }
+                (changes, model, stamps)
+            };
+            #[cfg(feature = "testing")]
+            if !retried {
+                testing::publish_selected(
+                    &self.branch_phase.identity().session_id,
+                    &self.branch_phase.identity().branch_id,
+                )
+                .await;
+            }
+            let mut retry_stale = false;
+            let published = self
+                .adopt(
+                    changes,
+                    model,
+                    tools.clone(),
+                    delivery.as_ref(),
+                    context_rules,
+                    |mut drafts| {
+                        if let Some(host) = &host
+                            && host.apply
+                        {
+                            drafts.push(host.mount.draft());
+                        }
+                        if cancel.is_cancelled() {
+                            return Err(AgentError::Cancelled(
+                                "instruction adoption superseded".into(),
+                            ));
+                        }
+                        self.write_checked_instructions(
+                            drafts,
+                            &accepted_stamps,
+                            &mut retry_stale,
+                            |_| Ok(()),
+                            |state, _| {
+                                if clear_reenable && let Some((_, pin)) = state.turn_pin.as_mut() {
+                                    pin.reenable = [false; 2];
+                                }
+                                if includes_user {
+                                    state.user_reenable = false;
+                                }
+                            },
+                        )
+                    },
+                )
+                .await;
+            if retry_stale && matches!(&published, Err(AgentError::Cancelled(_))) {
+                #[cfg(feature = "testing")]
+                {
+                    retried = true;
+                }
+                continue;
+            }
+            return match published {
+                Ok(Some(sequence)) => Ok(ToolAdoptOutcome::Adopted { sequence }),
+                Ok(None) => Ok(ToolAdoptOutcome::Unchanged),
+                Err(AgentError::Cancelled(_)) => Ok(ToolAdoptOutcome::Superseded),
+                Err(error) => Err(error),
+            };
         }
     }
 
@@ -908,6 +1073,24 @@ impl Prompt {
             Err(_) if self.lifecycle.is_cancelled() => Ok(()),
             Err(_) => Err(AgentError::Closed("Prompt".into())),
         }
+    }
+
+    fn user_reenable_due(state: &PromptState) -> bool {
+        state.turn_pin.as_ref().is_some_and(|(_, pin)| {
+            pin.reenabled(InstructionSource::Project)
+                && pin.mode(InstructionSource::User) == InstructionMode::Auto
+        })
+    }
+
+    fn blocked_user_read(
+        state: &PromptState,
+        loaded: &[(PromptSourceTarget, LoadedValue)],
+    ) -> bool {
+        Self::user_reenable_due(state)
+            && loaded.iter().any(|(target, value)| {
+                target.source == crate::prompt_sources::USER_INSTRUCTIONS
+                    && matches!(value, LoadedValue::Instruction(Some(_)))
+            })
     }
 
     async fn consume_result(&self, id: &str) -> Result<()> {
@@ -1033,7 +1216,12 @@ impl Prompt {
                 .await
             {
                 Ok(sequence) => {
-                    self.record_instruction_stamps(&accepted_stamps);
+                    {
+                        let mut state = self.state.lock().unwrap();
+                        if Self::blocked_user_read(&state, &loaded) {
+                            state.user_reenable = true;
+                        }
+                    }
                     let outcome = match sequence {
                         Some(_) => ConfigureOutcome::Adopted,
                         None => ConfigureOutcome::Unchanged,
@@ -1745,7 +1933,7 @@ impl Prompt {
         self.opening_scopes(&mut current, &scopes, event.sequence)
             .await?;
         let cancel = self.lifecycle.child_token();
-        let load = self.load(&update, BTreeMap::new(), cancel.clone());
+        let load = self.load(&update, BTreeMap::new(), false, cancel.clone());
         tokio::pin!(load);
         let loaded = tokio::select! {
             result = &mut load => result.map_err(|error| match error {
@@ -1829,7 +2017,6 @@ impl Prompt {
                 .await
             {
                 Ok(_) => {
-                    self.record_instruction_stamps(&accepted_stamps);
                     break;
                 }
                 Err(AgentError::Cancelled(_)) if retry_stale => {
@@ -1980,9 +2167,9 @@ pub(crate) fn clear_turn_pin(prompt: &Prompt, turn_id: &str) {
 pub(crate) fn prepare_instruction_read(
     prompt: &Prompt,
     source: InstructionSource,
-) -> Option<(InstructionGate, u64, bool)> {
+) -> Option<InstructionAdmission> {
     prompt
-        .admit_instruction_read(source, true, true)
+        .admit_instruction_read(source, true, true, false)
         .ok()
         .flatten()
 }
@@ -2006,7 +2193,7 @@ pub(crate) async fn configure_periodic(
     let mut targets = Vec::with_capacity(changed.len());
     let mut given = BTreeMap::new();
     {
-        let state = prompt.state.lock().unwrap();
+        let mut state = prompt.state.lock().unwrap();
         prompt.ensure_open_locked(&state)?;
         for (target, value) in changed {
             let key = (target.source.clone(), target.scope.clone());
@@ -2014,6 +2201,11 @@ pub(crate) async fn configure_periodic(
                 LoadedValue::Plain(entry) => entry.as_ref(),
                 LoadedValue::Instruction(Some(loaded)) => {
                     if !Prompt::validate_instruction_stamp_locked(&state, &loaded.stamp, true) {
+                        if loaded.stamp.source == InstructionSource::User
+                            && Prompt::user_reenable_due(&state)
+                        {
+                            state.user_reenable = true;
+                        }
                         continue;
                     }
                     loaded.entry.as_ref()

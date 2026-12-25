@@ -185,7 +185,7 @@ async fn delegate_as(
     (agent_id, member_id)
 }
 
-async fn effective(client: &mut Client, session: &str) -> (String, String) {
+pub(super) async fn effective(client: &mut Client, session: &str) -> (String, String) {
     let reply = client.rpc(GET, json!({"sessionId": session})).await;
     assert_ok(&reply);
     (
@@ -560,7 +560,7 @@ async fn a_member_can_disable_a_source_for_itself_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_member_cannot_reopen_an_inherited_switch() {
+async fn a_member_records_its_own_off_while_the_parent_is_off() {
     let home = private_temp_dir("dm-");
     let root = home.path().canonicalize().unwrap();
     let (server, _, model) = product(&root, None).await;
@@ -574,25 +574,33 @@ async fn a_member_cannot_reopen_an_inherited_switch() {
 
     let version = current_version(&mut client, &member).await;
     set_project_mode(&mut client, &member, "off").await;
+    let own_off = current_version(&mut client, &member).await;
+    assert!(own_off > version, "the member records its own off");
+    set_project_mode(&mut client, &member, "off").await;
     assert_eq!(
         current_version(&mut client, &member).await,
-        version,
+        own_off,
         "resending the effective mode writes nothing"
     );
     let reopened = client
         .rpc(
             UPDATE,
-            json!({"sessionId":member,"expectedVersion":version,"projectInstructions":"auto"}),
+            json!({"sessionId":member,"expectedVersion":own_off,"projectInstructions":"auto"}),
         )
         .await;
     assert!(
         reopened.get("error").is_some(),
         "an inherited off source cannot be reopened: {reopened}"
     );
+    set_project_mode(&mut client, &lead, "auto").await;
     assert_eq!(
         effective(&mut client, &member).await,
         ("off".into(), "auto".into())
     );
+    let before = instruction_reads(&_project);
+    let body = turn_messages(&mut client, &model, &member, "main", "still own off").await;
+    assert!(rule_revoked(&body, PROJECT_INSTRUCTIONS), "{body}");
+    assert_eq!(instruction_reads(&_project), before);
 
     server.shutdown();
     server.join().await.unwrap();
@@ -1002,7 +1010,7 @@ async fn first_member_attach_waits_for_its_parent_restore() {
         Err(dim_agent_runtime::AgentError::Reloading(_))
     ));
     assert!(matches!(
-        host_config::effective_instructions(&session),
+        host_config::instruction_seed(&session).map(|seed| seed.modes),
         Err(dim_agent_runtime::AgentError::Reloading(_))
     ));
     std::fs::write(&project, "MEMBER_RULE_AFTER_DISABLE").unwrap();
@@ -1324,7 +1332,7 @@ fn register_tool(server: &RunningServer, session: &dim_agent_runtime::Session, n
         .unwrap();
 }
 
-async fn first_and_second_tool_requests(
+pub(super) async fn first_and_second_tool_requests(
     client: &mut Client,
     server: &RunningServer,
     model: &Recorder,
