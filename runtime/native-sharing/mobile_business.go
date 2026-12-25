@@ -46,6 +46,7 @@ type mobileBusiness struct {
 	historyAuthorize func(context.Context) error
 	inputAuthorize   func(context.Context) error
 	eligibility      *accountIOSEligibility
+	localEndpoint    string
 	endpointID       string
 	active           *mobileSubscription
 	attaching        v4MobileTarget

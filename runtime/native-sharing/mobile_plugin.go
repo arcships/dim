@@ -39,15 +39,16 @@ const (
 )
 
 type mobilePluginOpen struct {
-	AdmissionID string       `json:"admissionId"`
-	AccountID   string       `json:"accountId"`
-	ComputerID  string       `json:"computerId"`
-	DeviceID    string       `json:"deviceId"`
-	GrantID     string       `json:"grantId"`
-	Source      mobileSource `json:"source"`
-	Generation  string       `json:"generation"`
-	Input       bool         `json:"input"`
-	Controls    []string     `json:"controls,omitempty"`
+	EndpointGeneration string       `json:"endpointGeneration,omitempty"`
+	AdmissionID        string       `json:"admissionId"`
+	AccountID          string       `json:"accountId"`
+	ComputerID         string       `json:"computerId"`
+	DeviceID           string       `json:"deviceId"`
+	GrantID            string       `json:"grantId"`
+	Source             mobileSource `json:"source"`
+	Generation         string       `json:"generation"`
+	Input              bool         `json:"input"`
+	Controls           []string     `json:"controls,omitempty"`
 }
 
 type mobilePluginConnectionID struct {
@@ -81,6 +82,7 @@ type mobilePlugin struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	dir       string
+	endpoint  string
 	dial      func(context.Context) (io.ReadWriteCloser, error)
 	admission mobileAdmissionService
 	mu        sync.Mutex
@@ -105,7 +107,7 @@ var mobileRemoteRow = rutis.Define(rutis.Plugin[mobilePluginConfig]{
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		plugin := &mobilePlugin{
-			ctx: ctx, cancel: cancel, admission: admission, dir: cfg.Directory,
+			ctx: ctx, cancel: cancel, admission: admission, dir: cfg.Directory, endpoint: cfg.Endpoint,
 			dial: mobileBackendDialer(ctx, cfg.Endpoint), active: make(map[string]*mobilePluginConnection),
 		}
 		row.Effect(plugin.shutdown)
@@ -219,6 +221,11 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 	var historyTokens *mobileHistoryTokens
 	if backend.mobileRead {
 		controls = negotiateMobileControls(request.Controls, backend.features, ticket.ClientPolicy, canWrite)
+		if p.endpoint == "" || request.EndpointGeneration == "" {
+			controls = slices.DeleteFunc(controls, func(c string) bool {
+				return c == mobileFolderListCapability || c == mobileFolderCreateCapability
+			})
+		}
 		if slices.Contains(controls, mobileHistoryResumeCapability) {
 			if key, err := loadMobileHistoryKey(ctx, p.dir); err == nil {
 				tokens := newMobileHistoryTokens(key, ticket)
@@ -266,6 +273,7 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 			reader: frames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1,
 			mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, controls: controls,
 			requireDefault: backend.requireDefault,
+			localEndpoint:  p.endpoint + "\x00" + request.EndpointGeneration,
 			endpointID:     "native-" + request.ComputerID, input: input, eligibility: identity, readOnly: !canWrite,
 			historyTokens:    historyTokens,
 			historyAuthorize: historyAuthorize, inputAuthorize: inputAuthorize,

@@ -42,6 +42,14 @@ func (b *mobileBusiness) parity(ctx context.Context, request mobileRequest) (res
 		if b.control(mobileAttentionCapability) && b.historyAuthorize(ctx) == nil {
 			return b.attention(ctx, request.Params)
 		}
+	case "workspace.directory.list":
+		if b.canSelectFolder() {
+			return b.listFolders(ctx, request.Params)
+		}
+	case "workspace.create":
+		if b.canSelectFolder() {
+			return b.selectFolder(ctx, request.Params)
+		}
 	case "workspace.scoped_directories":
 		if b.control(mobileDirectoriesCapability) && b.historyAuthorize(ctx) == nil {
 			return b.scopedDirectories(ctx, request.Params)

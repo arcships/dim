@@ -105,8 +105,12 @@ func (b *mobileBusiness) attachmentUpload(ctx context.Context, raw json.RawMessa
 		return empty, errMobileControlDenied
 	}
 	if target.WorkspaceID != "" {
-		if _, err := b.directory.restoreAttachmentWorkspace(ctx, target.WorkspaceID); err != nil {
+		if selected, err := b.selectedFolder(ctx, target.WorkspaceID); err != nil {
 			return empty, err
+		} else if selected == "" {
+			if _, err := b.directory.restoreAttachmentWorkspace(ctx, target.WorkspaceID); err != nil {
+				return empty, err
+			}
 		}
 	}
 	slot := mobileAttachmentSlot{nativeID, *params.Index, target, mobileInputAttachment{

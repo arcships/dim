@@ -267,9 +267,19 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			return failed(mobileAttachmentReason(err)), nil
 		}
 	}
+	selected, err := b.selectedFolder(ctx, target.WorkspaceID)
+	if err != nil || selected != "" && target.Worktree != nil || record.SelectedRootHash != "" && selected == "" {
+		return failed("workspace_unavailable"), nil
+	}
+	if selected != "" {
+		record.SelectedRootHash, _ = mobileWorkspaceIdentity(nativeMobileFolderPath(selected))
+	}
 	launch := record.Launch
 	if record.Phase == inputCreating {
-		cwd := b.directory.workspace[target.WorkspaceID]
+		cwd := selected
+		if cwd == "" {
+			cwd = b.directory.workspace[target.WorkspaceID]
+		}
 		if cwd == "" && (hasFiles || canResume) {
 			if b.inputAuthorize(ctx) != nil {
 				return failed("authorization_changed"), nil
@@ -322,6 +332,14 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		return b.inputRejected(record, "authorization_changed"), nil
 	}
 	if record.Phase == inputCreating {
+		if selected != "" {
+			if current, _, err := b.inspectFolder(ctx, selected); err != nil || current != target.WorkspaceID {
+				if resuming {
+					return record.reply(id), nil
+				}
+				return b.inputRejected(record, "workspace_unavailable"), nil
+			}
+		}
 		if b.eligibility != nil && !b.eligibility.allowsModel(launch.Model.Provider, launch.Model.Model) {
 			return b.inputRejected(record, "execution_authorization_unavailable"), nil
 		}
@@ -367,6 +385,11 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		}
 		return b.inputRejected(record, "target_changed"), nil
 	}
+	if selected != "" {
+		if current, err := b.folderID(selected); err != nil || current != target.WorkspaceID || b.active.cwd != nativeMobileFolderPath(selected) {
+			return record.reply(id), nil
+		}
+	}
 	recovering := resuming && record.Phase == inputSubmitting
 	var user *v4MobileUserInput
 	if hasFiles {
@@ -398,8 +421,12 @@ func (b *mobileBusiness) attachCreatedInput(ctx context.Context, record *mobileI
 	if record.Original.Worktree != nil {
 		b.directory.worktrees = nil
 	}
+	project := record.Original.WorkspaceID
+	if record.SelectedRootHash != "" {
+		project = record.SelectedRootHash
+	}
 	reply, err := b.loadSession(ctx, mobileLoadParams{
-		SessionID: record.Target.SessionID, ProjectID: record.Original.WorkspaceID, IncludeTarget: true,
+		SessionID: record.Target.SessionID, ProjectID: project, IncludeTarget: true,
 	}, 50)
 	if err != nil || reply.BranchID == "" || b.inputAuthorize(ctx) != nil ||
 		(record.Target.BranchID != "" && reply.BranchID != record.Target.BranchID) {

@@ -59,7 +59,7 @@ func mountMobileHostTicket(lifetime, startup context.Context, dir, owner string,
 			return plugin.open(open, ctx, mobilePluginOpen{
 				AccountID: t.AccountID, ComputerID: t.ComputerID, DeviceID: t.ClientDeviceID,
 				GrantID: t.AuthorizedClientID, Generation: t.Generation, Source: source, Input: mobile.pairedInput,
-				Controls: mobile.pairedControls,
+				Controls: mobile.pairedControls, EndpointGeneration: installationID(t.HostKey),
 			}, func(check context.Context, write bool) (mobileAdmissionReply, error) {
 				if err := ctx.Err(); err != nil {
 					return mobileAdmissionReply{}, err

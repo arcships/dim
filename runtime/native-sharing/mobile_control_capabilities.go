@@ -33,6 +33,8 @@ var mobileControls = []mobileControl{
 	{capability: mobileSessionToolsCapability, native: []string{"session.methods"}, requiresInput: true},
 	{capability: mobileAttentionCapability, native: []string{"session.attention.list"}},
 	{capability: mobileDirectoriesCapability, native: []string{"workspace.files.directories"}},
+	{capability: mobileFolderListCapability, native: []string{"workspace.files.directories", "session.create.launchId", mobileModelQuery}, requiresInput: true},
+	{capability: mobileFolderCreateCapability, native: []string{"workspace.files.directories", "session.create.launchId", mobileModelQuery}, requiresInput: true},
 }
 
 func negotiateMobileControls(request, features []string, policy *accountIOSPolicy, input bool) []string {
@@ -50,6 +52,10 @@ func negotiateMobileControls(request, features []string, policy *accountIOSPolic
 			continue
 		}
 		if control.capability == mobileCreateWorktreeCapability && !slices.Contains(request, mobileWorktreeGroupCapability) {
+			continue
+		}
+		if (control.capability == mobileFolderListCapability || control.capability == mobileFolderCreateCapability) &&
+			(!slices.Contains(request, mobileFolderListCapability) || !slices.Contains(request, mobileFolderCreateCapability) || !slices.Contains(request, mobileInputResumeCapability)) {
 			continue
 		}
 		ready := true

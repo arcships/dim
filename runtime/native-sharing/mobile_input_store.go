@@ -28,16 +28,17 @@ const (
 )
 
 type mobileInputRecord struct {
-	Intent   string            `json:"intent"`
-	ID       string            `json:"clientMessageId"`
-	Steer    bool              `json:"steer,omitempty"`
-	NativeID uuid.UUID         `json:"submissionId"`
-	Original mobileInputTarget `json:"originalTarget"`
-	Phase    mobileInputPhase  `json:"phase"`
-	Launch   *v4MobileCreate   `json:"launch,omitempty"`
-	Target   v4MobileTarget    `json:"nativeTarget"`
-	Event    string            `json:"inputEventId,omitempty"`
-	Reason   string            `json:"reason,omitempty"`
+	SelectedRootHash string            `json:"selectedRootHash,omitempty"`
+	Intent           string            `json:"intent"`
+	ID               string            `json:"clientMessageId"`
+	Steer            bool              `json:"steer,omitempty"`
+	NativeID         uuid.UUID         `json:"submissionId"`
+	Original         mobileInputTarget `json:"originalTarget"`
+	Phase            mobileInputPhase  `json:"phase"`
+	Launch           *v4MobileCreate   `json:"launch,omitempty"`
+	Target           v4MobileTarget    `json:"nativeTarget"`
+	Event            string            `json:"inputEventId,omitempty"`
+	Reason           string            `json:"reason,omitempty"`
 }
 
 type mobileInputStore struct {

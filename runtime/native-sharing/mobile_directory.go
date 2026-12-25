@@ -118,11 +118,12 @@ type mobileCatalogWindow struct {
 }
 
 type mobileWorkspaceItem struct {
-	ID        string `json:"workspaceId"`
-	RootHash  string `json:"workspaceRootHash"`
-	RootLabel string `json:"workspaceRootLabel"`
-	RootPath  string `json:"workspaceRootPath,omitempty"`
-	ACPHidden *bool  `json:"visibleWhenAcpHidden,omitempty"`
+	DirectoryAvailable bool   `json:"directoryAvailable,omitempty"`
+	ID                 string `json:"workspaceId"`
+	RootHash           string `json:"workspaceRootHash"`
+	RootLabel          string `json:"workspaceRootLabel"`
+	RootPath           string `json:"workspaceRootPath,omitempty"`
+	ACPHidden          *bool  `json:"visibleWhenAcpHidden,omitempty"`
 }
 
 type mobileWorkspaceList struct {

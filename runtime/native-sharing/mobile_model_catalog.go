@@ -158,7 +158,11 @@ func (b *mobileBusiness) modelList(ctx context.Context, raw json.RawMessage) (mo
 		}
 		workspace = project
 	}
-	if workspace != "" && b.directory.workspace[workspace] == "" {
+	selected, err := b.selectedFolder(ctx, workspace)
+	if err != nil {
+		return mobileModelList{}, err
+	}
+	if workspace != "" && selected == "" && b.directory.workspace[workspace] == "" {
 		if _, err := b.directory.workspaces(ctx, mobileCatalogWindow{Limit: mobileCatalogLimit}); err != nil {
 			return mobileModelList{}, err
 		}
