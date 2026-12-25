@@ -38,6 +38,8 @@ var mobileSessionTools = []mobileParityMethod{
 
 func (b *mobileBusiness) parity(ctx context.Context, request mobileRequest) (result any, err error) {
 	switch request.Method {
+	case "session.git.status", "session.git.diff", "session.workspace.files.list", "session.workspace.files.read":
+		return b.workspaceReview(ctx, request)
 	case "session.attention.list":
 		if b.control(mobileAttentionCapability) && b.historyAuthorize(ctx) == nil {
 			return b.attention(ctx, request.Params)
@@ -133,18 +135,7 @@ func (b *mobileBusiness) sessionTool(ctx context.Context, method mobileParityMet
 		if len(p.Query) > 512 || strings.ContainsRune(p.Query, 0) {
 			return nil, errMobileDirectoryParams
 		}
-		var reply struct {
-			Candidates []struct {
-				Path string `json:"relativePath"`
-				Dir  bool   `json:"dir"`
-			} `json:"candidates"`
-		}
-		err := b.call(ctx, method.native, struct {
-			mobileSessionRef
-			Query string `json:"query"`
-			Limit int    `json:"limit"`
-		}{ref, p.Query, 50}, &reply)
-		return reply, err
+		return b.searchSessionFiles(ctx, ref, p.Query)
 	case "session.files.changes":
 		var reply struct {
 			Kind  string `json:"kind"`

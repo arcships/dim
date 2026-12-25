@@ -10,6 +10,8 @@ type mobileControl struct {
 }
 
 var mobileControls = []mobileControl{
+	{capability: mobileGitStatusCapability, native: []string{"session.methods"}},
+	{capability: mobileWorkspaceReviewCapability, native: []string{"session.methods", mobileWorktreeListMethod}},
 	{capability: mobileInputResumeCapability, native: []string{"session.create.launchId"}, requiresInput: true},
 	{mobileModelSelectCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}, false, true},
 	{mobileEffortCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate, "session.model.update.expectedModel"}, false, true},

@@ -180,6 +180,7 @@ type mobileHistorySegment struct {
 }
 
 type mobileSubscription struct {
+	review *mobileReviewState
 	v4MobileTarget
 	cwd          string
 	order        uint64
