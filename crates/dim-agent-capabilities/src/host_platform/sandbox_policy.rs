@@ -6,56 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const SHARED_SENSITIVE_HOME_DIRS: &[&[&str]] = &[
-    &[".ssh"],
-    &[".aws"],
-    &[".gnupg"],
-    &[".kube"],
-    &[".azure"],
-    &[".terraform.d"],
-    &[".config", "gh"],
-    &[".config", "gcloud"],
-];
-
-const SHARED_SENSITIVE_HOME_FILES: &[&[&str]] = &[
-    &[".netrc"],
-    &[".git-credentials"],
-    &[".npmrc"],
-    &[".cargo", "credentials.toml"],
-    &[".cargo", "credentials"],
-    &[".pypirc"],
-    &[".docker", "config.json"],
-    &[".terraformrc"],
-];
-
-#[cfg(target_os = "macos")]
-const MACOS_APP_SUPPORT_SENSITIVE_DIRS: &[&[&str]] = &[
-    &["Google", "Chrome"],
-    &["Chromium"],
-    &["BraveSoftware"],
-    &["Arc"],
-    &["Firefox"],
-];
-
-#[cfg(all(not(target_os = "macos"), not(windows)))]
-const LINUX_CONFIG_BROWSER_DIRS: &[&str] = &["google-chrome", "chromium", "BraveSoftware"];
-
-#[cfg(windows)]
-const WINDOWS_LOCAL_APPDATA_DIRS: &[&[&str]] = &[
-    &["Google", "Chrome", "User Data"],
-    &["Microsoft", "Edge", "User Data"],
-    &["BraveSoftware", "Brave-Browser", "User Data"],
-    &["Chromium", "User Data"],
-    &["Vivaldi", "User Data"],
-];
-
-#[cfg(windows)]
-const WINDOWS_ROAMING_APPDATA_DIRS: &[&[&str]] = &[
-    &["Mozilla", "Firefox"],
-    &["Opera Software"],
-    &["GitHub CLI"],
-    &["gcloud"],
-];
+include!(concat!(env!("OUT_DIR"), "/sandbox_policy_defaults.rs"));
 
 fn join_segments(base: &Path, segments: &[&str]) -> PathBuf {
     segments
@@ -297,35 +248,11 @@ fn collect_candidate_homes(platform: &HostPlatform, env: &[(OsString, OsString)]
     }
 }
 
-fn extend_os_sensitive_dirs_for_home(home: &Path, candidate_dirs: &mut Vec<PathBuf>) {
-    #[cfg(target_os = "macos")]
-    {
-        let app_support = home.join("Library").join("Application Support");
-        candidate_dirs.push(home.join("Library").join("Keychains"));
-        candidate_dirs.push(home.join("Library").join("Safari"));
-        for segments in MACOS_APP_SUPPORT_SENSITIVE_DIRS {
-            candidate_dirs.push(join_segments(&app_support, segments));
-        }
-    }
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    {
-        candidate_dirs.push(home.join(".local").join("share").join("keyrings"));
-        candidate_dirs.push(home.join(".mozilla").join("firefox"));
-        for rel in LINUX_CONFIG_BROWSER_DIRS {
-            candidate_dirs.push(home.join(".config").join(rel));
-        }
-    }
-    #[cfg(windows)]
-    {
-        let local_app_data = home.join("AppData").join("Local");
-        let roaming_app_data = home.join("AppData").join("Roaming");
-        for segments in WINDOWS_LOCAL_APPDATA_DIRS {
-            candidate_dirs.push(join_segments(&local_app_data, segments));
-        }
-        for segments in WINDOWS_ROAMING_APPDATA_DIRS {
-            candidate_dirs.push(join_segments(&roaming_app_data, segments));
-        }
-    }
+fn env_absolute_path(env: &[(OsString, OsString)], name: &str) -> Option<PathBuf> {
+    super::env_var(env, name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
 }
 
 pub(super) async fn compact_sensitive_denylist(
@@ -338,60 +265,23 @@ pub(super) async fn compact_sensitive_denylist(
     let mut candidate_dirs: Vec<PathBuf> = product_homes.to_vec();
     let mut candidate_files = Vec::new();
 
-    let xdg_config = super::env_var(env, "XDG_CONFIG_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute());
-    if let Some(xdg_config) = &xdg_config {
-        candidate_dirs.push(xdg_config.join("gh"));
-        candidate_dirs.push(xdg_config.join("gcloud"));
-    }
-
     for home in &homes {
-        for segments in SHARED_SENSITIVE_HOME_DIRS {
+        for segments in SENSITIVE_HOME_DIRS {
             candidate_dirs.push(join_segments(home, segments));
         }
-        extend_os_sensitive_dirs_for_home(home, &mut candidate_dirs);
-        for segments in SHARED_SENSITIVE_HOME_FILES {
+        for segments in SENSITIVE_HOME_FILES {
             candidate_files.push(join_segments(home, segments));
         }
     }
-
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    if let Some(xdg_config) = &xdg_config {
-        for rel in LINUX_CONFIG_BROWSER_DIRS {
-            candidate_dirs.push(xdg_config.join(rel));
+    for rule in SENSITIVE_ENV_DIRS {
+        if let Some(base) = env_absolute_path(env, rule.env) {
+            candidate_dirs.push(join_segments(&base, rule.path));
         }
     }
-
-    #[cfg(windows)]
-    {
-        if let Some(local) = super::env_var(env, "LOCALAPPDATA")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-        {
-            for segments in WINDOWS_LOCAL_APPDATA_DIRS {
-                candidate_dirs.push(join_segments(&local, segments));
-            }
+    for rule in SENSITIVE_ENV_FILES {
+        if let Some(base) = env_absolute_path(env, rule.env) {
+            candidate_files.push(join_segments(&base, rule.path));
         }
-        if let Some(roaming) = super::env_var(env, "APPDATA")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-        {
-            for segments in WINDOWS_ROAMING_APPDATA_DIRS {
-                candidate_dirs.push(join_segments(&roaming, segments));
-            }
-        }
-    }
-
-    if let Some(docker_config) = super::env_var(env, "DOCKER_CONFIG")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-    {
-        candidate_files.push(docker_config.join("config.json"));
     }
     candidate_files.extend(super::protected_files(platform));
 
@@ -875,4 +765,270 @@ mod tests {
             vec![(toolchain_dir.clone(), toolchain_dir)]
         );
     }
+
+    #[test]
+    fn default_manifest_matches_embedded_platform_constants() {
+        assert_eq!(policy_manifest::POLICY_FILE_ENV, "DIM_SANDBOX_POLICY_FILE");
+        assert_eq!(
+            policy_manifest::POLICY_OVERLAY_ENV,
+            "DIM_SANDBOX_POLICY_OVERLAY"
+        );
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (base_path, overlay_path) =
+            policy_manifest::resolve_policy_sources(manifest_dir, Some("  "), None);
+        assert_eq!(
+            base_path,
+            manifest_dir.join(policy_manifest::DEFAULT_POLICY_REL_PATH)
+        );
+        assert!(overlay_path.is_none());
+
+        let manifest = policy_manifest::load_and_merge(&base_path, None).unwrap();
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                PLATFORM_ROOTS,
+                &[
+                    "/System",
+                    "/usr",
+                    "/bin",
+                    "/sbin",
+                    "/Library/Apple",
+                    "/private/etc",
+                    "/etc",
+                    "/var/select",
+                ]
+            );
+            assert!(ENVIRONMENT.contains(&"DEVELOPER_DIR"));
+            assert!(ENVIRONMENT.contains(&"SDKROOT"));
+            assert!(ENVIRONMENT.contains(&"USER"));
+            assert!(!ENVIRONMENT.contains(&"SystemRoot"));
+            assert!(SENSITIVE_HOME_DIRS.contains(&&["Library", "Keychains"][..]));
+        }
+
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            assert_eq!(
+                PLATFORM_ROOTS,
+                &["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc"]
+            );
+            assert!(ENVIRONMENT.contains(&"USER"));
+            assert!(!ENVIRONMENT.contains(&"DEVELOPER_DIR"));
+            assert!(!ENVIRONMENT.contains(&"SystemRoot"));
+            assert!(SENSITIVE_HOME_DIRS.contains(&&[".local", "share", "keyrings"][..]));
+            assert!(
+                SENSITIVE_ENV_DIRS
+                    .iter()
+                    .any(|rule| rule.env == "XDG_CONFIG_HOME" && rule.path == ["google-chrome"])
+            );
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(PLATFORM_ROOTS.is_empty());
+            assert!(ENVIRONMENT.contains(&"SystemRoot"));
+            assert!(ENVIRONMENT.contains(&"ProgramFiles(x86)"));
+            assert!(!ENVIRONMENT.contains(&"TMPDIR"));
+            assert!(
+                SENSITIVE_HOME_DIRS
+                    .contains(&&["AppData", "Local", "Google", "Chrome", "User Data"][..])
+            );
+            assert!(
+                SENSITIVE_ENV_DIRS
+                    .iter()
+                    .any(|rule| { rule.env == "APPDATA" && rule.path == ["Mozilla", "Firefox"] })
+            );
+        }
+
+        assert!(ENVIRONMENT.contains(&"PATH"));
+        assert!(ENVIRONMENT.contains(&"HTTP_PROXY"));
+        assert!(ENVIRONMENT.contains(&"http_proxy"));
+        assert!(SENSITIVE_HOME_DIRS.contains(&&[".ssh"][..]));
+        assert!(SENSITIVE_HOME_FILES.contains(&&[".cargo", "credentials.toml"][..]));
+        assert!(
+            SENSITIVE_ENV_FILES
+                .iter()
+                .any(|rule| rule.env == "DOCKER_CONFIG" && rule.path == ["config.json"])
+        );
+
+        assert!(
+            !manifest
+                .sensitive
+                .shared
+                .home_dirs
+                .iter()
+                .any(|segments| segments == &[".dimcode"])
+        );
+
+        let rendered = policy_manifest::render_rust(&manifest);
+        assert!(rendered.contains("pub(super) const PLATFORM_ROOTS"));
+        assert!(rendered.contains("pub(super) const ENVIRONMENT"));
+        assert!(rendered.contains("const SENSITIVE_HOME_DIRS"));
+    }
+
+    #[test]
+    fn policy_overlay_and_file_override_merge_and_deduplicate() {
+        let root = temp_test_dir("policy-override");
+        let base_file = root.0.join("custom-base.json");
+        let overlay_file = root.0.join("overlay.json");
+
+        std::fs::write(
+            &base_file,
+            r#"{
+              "sensitive": {
+                "shared": {
+                  "home_dirs": [[".ssh"]],
+                  "home_files": [[".netrc"]],
+                  "env_dirs": [],
+                  "env_files": []
+                },
+                "macos": {},
+                "linux": {},
+                "windows": {}
+              },
+              "environment": {
+                "shared": ["PATH", "HOME"]
+              },
+              "platform_roots": {
+                "macos": ["/usr"],
+                "linux": ["/usr"],
+                "windows": ["C:\\Windows"]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &overlay_file,
+            r#"{
+              "sensitive": {
+                "shared": {
+                  "home_dirs": [[".ssh"], [".corp-sso"]],
+                  "env_files": [
+                    { "env": "AWS_SHARED_CREDENTIALS_FILE", "path": [] },
+                    { "env": "CARGO_HOME", "path": ["credentials.toml"] }
+                  ]
+                }
+              },
+              "environment": {
+                "shared": ["PATH", "CORP_CA_BUNDLE"],
+                "windows": ["CORP_WIN_TOOL"]
+              },
+              "platform_roots": {
+                "linux": ["/usr", "/opt/corp"],
+                "windows": ["\\\\corp-fs\\shared"]
+              }
+            }"#,
+        )
+        .unwrap();
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (resolved_base, resolved_overlay) = policy_manifest::resolve_policy_sources(
+            manifest_dir,
+            Some(base_file.to_str().unwrap()),
+            Some(overlay_file.to_str().unwrap()),
+        );
+        assert_eq!(resolved_base, base_file);
+        assert_eq!(resolved_overlay.as_deref(), Some(overlay_file.as_path()));
+
+        let (rel_base, rel_overlay) = policy_manifest::resolve_policy_sources(
+            manifest_dir,
+            Some("custom/base.json"),
+            Some("custom/overlay.json"),
+        );
+        let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
+        assert_eq!(rel_base, workspace_root.join("custom/base.json"));
+        assert_eq!(
+            rel_overlay,
+            Some(workspace_root.join("custom/overlay.json"))
+        );
+
+        let merged =
+            policy_manifest::load_and_merge(&resolved_base, resolved_overlay.as_deref()).unwrap();
+        assert_eq!(
+            merged.sensitive.shared.home_dirs,
+            vec![vec![".ssh".to_owned()], vec![".corp-sso".to_owned()]]
+        );
+        assert_eq!(merged.sensitive.shared.env_files.len(), 2);
+        assert!(merged.sensitive.shared.env_files[0].path.is_empty());
+        assert_eq!(
+            merged.environment.shared,
+            vec!["PATH", "HOME", "CORP_CA_BUNDLE"]
+        );
+        assert_eq!(merged.environment.windows, vec!["CORP_WIN_TOOL"]);
+        assert_eq!(merged.platform_roots.linux, vec!["/usr", "/opt/corp"]);
+        assert_eq!(
+            merged.platform_roots.windows,
+            vec![r"C:\Windows", r"\\corp-fs\shared"]
+        );
+
+        let rendered = policy_manifest::render_rust(&merged);
+        assert!(rendered.contains("CORP_CA_BUNDLE"));
+        assert!(rendered.contains("AWS_SHARED_CREDENTIALS_FILE"));
+        assert!(rendered.contains(".corp-sso"));
+    }
+
+    #[test]
+    fn policy_manifest_rejects_malformed_or_unsafe_entries() {
+        let base_valid = |patch: &str| {
+            format!(
+                r#"{{
+                  "sensitive": {{
+                    "shared": {{}},
+                    "macos": {{}},
+                    "linux": {{}},
+                    "windows": {{}}
+                  }},
+                  "environment": {{}},
+                  "platform_roots": {{}},
+                  {patch}
+                }}"#
+            )
+        };
+
+        assert!(policy_manifest::parse_manifest("{not json").is_err());
+        assert!(policy_manifest::parse_manifest(&base_valid(r#""extra": 1"#)).is_err());
+        assert!(policy_manifest::parse_overlay(r#"{ "unknown_section": {} }"#).is_err());
+
+        let invalid_overlays = [
+            r#"{ "sensitive": { "shared": { "home_dirs": [[]] } } }"#,
+            r#"{ "sensitive": { "shared": { "home_files": [[]] } } }"#,
+            r#"{ "sensitive": { "shared": { "home_dirs": [[".."]] } } }"#,
+            r#"{ "sensitive": { "shared": { "home_dirs": [["."]] } } }"#,
+            r#"{ "sensitive": { "shared": { "home_dirs": [["a/b"]] } } }"#,
+            r#"{ "sensitive": { "shared": { "home_dirs": [["a\\b"]] } } }"#,
+            r#"{ "sensitive": { "shared": { "home_dirs": [["a\u0000b"]] } } }"#,
+            r#"{ "sensitive": { "shared": { "home_dirs": [["C:foo"]] } } }"#,
+            r#"{ "sensitive": { "shared": { "home_dirs": [[".ssh"], [".ssh"]] } } }"#,
+            r#"{ "sensitive": { "shared": { "env_dirs": [{ "env": "", "path": ["a"] }] } } }"#,
+            r#"{ "sensitive": { "shared": { "env_files": [{ "env": "A=B", "path": [] }] } } }"#,
+            r#"{ "environment": { "shared": [""] } }"#,
+            r#"{ "environment": { "shared": ["BAD NAME"] } }"#,
+            r#"{ "environment": { "shared": ["A=B"] } }"#,
+            r#"{ "environment": { "shared": ["PATH", "PATH"] } }"#,
+            r#"{ "platform_roots": { "macos": ["/"] } }"#,
+            r#"{ "platform_roots": { "macos": ["usr"] } }"#,
+            r#"{ "platform_roots": { "macos": ["/usr/"] } }"#,
+            r#"{ "platform_roots": { "linux": ["/usr//bin"] } }"#,
+            r#"{ "platform_roots": { "linux": ["/usr/../etc"] } }"#,
+            r#"{ "platform_roots": { "linux": ["/usr", "/usr"] } }"#,
+            r#"{ "platform_roots": { "windows": ["Windows"] } }"#,
+            r#"{ "platform_roots": { "windows": ["C:/Windows"] } }"#,
+            r#"{ "platform_roots": { "windows": ["C:\\Windows\\"] } }"#,
+            r#"{ "platform_roots": { "windows": ["C:\\..\\Windows"] } }"#,
+            r#"{ "platform_roots": { "windows": ["\\\\server"] } }"#,
+        ];
+
+        for case in invalid_overlays {
+            assert!(
+                policy_manifest::parse_overlay(case).is_err(),
+                "expected invalid overlay to fail: {case}"
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "../../build/sandbox_policy.rs"]
+mod policy_manifest;
