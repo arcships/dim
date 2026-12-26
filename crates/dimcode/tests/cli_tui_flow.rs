@@ -5127,6 +5127,7 @@ fn tui_export_dialog_matches_the_subcommand_and_cancel_sends_nothing() {
 fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
     for fullscreen in [false, true] {
         let home = Home::new();
+        let (submitted, received) = std::sync::mpsc::channel();
         let daemon = home.daemon(move |wire| {
             wire.hello(&[]);
             let attach = wire.read("session.attach");
@@ -5158,11 +5159,13 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
             let stop = wire.read("session.stop");
             wire.reply(&stop, json!({"sequence":13}));
             wire.notice("session.state", json!({"sessionId":"session","branchId":"main","running":false}));
+            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"stopped","sequence":14,"create_at":1,"type":"turn","name":"end","data":{"turn_id":"turn","status":"cancelled","reason":"User interrupted the run."}}}));
             wire.no_context();
             let submit = wire.read("session.submit");
             assert_eq!(submit["params"]["text"], "next input");
             wire.reply(&submit, json!({"event":{}}));
-            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"consumed","sequence":14,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"steer this"}}}));
+            submitted.send(()).unwrap();
+            wire.notice("session.event", json!({"sessionId":"session","branchId":"main","event":{"id":"consumed","sequence":15,"create_at":1,"type":"input","name":"consumed","data":{"input_id":"steer this"}}}));
             wire.hold();
         });
         let mut command = home.command();
@@ -5181,14 +5184,24 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
         terminal.write(b"x");
         terminal.until("steer this");
         terminal.write(b"\r");
-        terminal.until("already left the queue");
-        terminal.until("No queued messages.");
+        terminal.wait_for("already left the queue and No queued messages.", |tail| {
+            let left = tail.find("already left the queue")?;
+            let empty = tail.find("No queued messages.")?;
+            Some((left + "already left the queue".len()).max(empty + "No queued messages.".len()))
+        });
         terminal.until("\x1b[?2026l");
+        let transcript_so_far = strip_ansi(&terminal.transcript);
+        assert!(
+            transcript_so_far.contains("┃ steer this"),
+            "the applied input never entered the transcript: {transcript_so_far}"
+        );
+        terminal.consumed = terminal.transcript.len();
         let applied_start = terminal.transcript.len();
         terminal.write(b"\x1b[27u");
-        terminal.until("steer this");
+        terminal.until("Command");
         terminal.until("\x1b[?2026l");
         let applied = strip_ansi(&terminal.transcript[applied_start..]);
+        assert!(applied.contains("Command"), "{applied}");
         assert!(
             !applied.contains("Queue (") && !applied.contains("Incorporating"),
             "{applied}"
@@ -5197,19 +5210,24 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
         terminal.until("\x1b[?2026l");
         terminal.write(b"\x1b[27u");
         terminal.until("\x1b[?2026l");
+        terminal.consumed = terminal.transcript.len();
         let stopped_start = terminal.transcript.len();
         terminal.write(b"\x1b[27u");
+        terminal.until("stopped");
         terminal.until("\x1b[?2026l");
         let stopped = strip_ansi(&terminal.transcript[stopped_start..]);
+        assert!(stopped.contains("stopped"), "{stopped}");
         assert!(
             !stopped.contains("Unread") && !stopped.contains("Queue ("),
             "{stopped}"
         );
+        terminal.consumed = terminal.transcript.len();
         let panel_start = terminal.transcript.len();
         terminal.write(b"/queue\r");
         terminal.until("No queued messages.");
         terminal.until("\x1b[?2026l");
         let panel = strip_ansi(&terminal.transcript[panel_start..]);
+        assert!(panel.contains("No queued messages."), "{panel}");
         assert!(
             !panel.contains("Enter steer") && !panel.contains("delete held"),
             "{panel}"
@@ -5221,7 +5239,9 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
         terminal.until("\x1b[?2026l");
         terminal.write(b"\x1b[27u");
         terminal.until("\x1b[?2026l");
+        terminal.consumed = terminal.transcript.len();
         terminal.write(b"next input\r/queue\r");
+        received.recv_timeout(PATIENCE).unwrap();
         terminal.until("No queued messages.");
         let shown = strip_ansi(&terminal.transcript);
         assert!(
