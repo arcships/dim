@@ -33,12 +33,9 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
     collections::HashMap,
-    future::Future,
     num::NonZeroU64,
     path::PathBuf,
-    pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll},
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -404,20 +401,20 @@ impl Permission {
                     risk: request.risk.clone(),
                     decision: decision.clone(),
                 };
-                let mut probed = FirstPoll {
-                    future: (registration.value)(request),
-                    polled: false,
-                    immediate: false,
-                };
-                let advised = tokio::select! {
-                    biased;
-                    advised = &mut probed => Some(advised),
-                    _ = withdrawn(&self.advisors, &registration) => None,
-                    _ = effective.cancelled() => {
-                        return Err(DecisionError::Cancelled {
-                            reason: CANCELLED.into(),
-                        });
-                    }
+                let mut advised = Box::pin((registration.value)(request));
+                let probed = advised.as_mut().now_or_never();
+                let advised = match probed {
+                    Some(advised) => Some((advised, true)),
+                    None => tokio::select! {
+                        biased;
+                        advised = &mut advised => Some((advised, false)),
+                        _ = withdrawn(&self.advisors, &registration) => None,
+                        _ = effective.cancelled() => {
+                            return Err(DecisionError::Cancelled {
+                                reason: CANCELLED.into(),
+                            });
+                        }
+                    },
                 };
                 if effective.is_cancelled() {
                     return Err(DecisionError::Cancelled {
@@ -425,7 +422,7 @@ impl Permission {
                     });
                 }
                 match advised {
-                    None => {}
+                    None => waited = true,
                     Some((Err(_), false)) => waited = true,
                     Some((Err(_), true)) => {}
                     Some((Ok(outcome), immediate)) => {
@@ -1592,44 +1589,16 @@ impl Permission {
     }
 }
 
-impl Permission {
-    pub(crate) fn advise_hooks(
-        &self,
-        ctx: &Ctx,
-        name: String,
-        advise: impl Fn(AdviceRequest) -> AdvisorFuture + Send + Sync + 'static,
-    ) -> Result<(), Error> {
-        self.advisors
-            .register(ctx, name, Arc::new(advise))
-            .map(|_| ())
-    }
-}
-
-struct FirstPoll<F> {
-    future: F,
-    polled: bool,
-    immediate: bool,
-}
-
-impl<F: Future + Unpin> Future for FirstPoll<F> {
-    type Output = (F::Output, bool);
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        if this.polled {
-            return Pin::new(&mut this.future)
-                .poll(cx)
-                .map(|output| (output, this.immediate));
-        }
-        this.polled = true;
-        match Pin::new(&mut this.future).poll(cx) {
-            Poll::Ready(output) => {
-                this.immediate = true;
-                Poll::Ready((output, true))
-            }
-            Poll::Pending => Poll::Pending,
-        }
-    }
+pub(crate) fn advise_hooks(
+    permission: &Permission,
+    ctx: &Ctx,
+    name: String,
+    advise: impl Fn(AdviceRequest) -> AdvisorFuture + Send + Sync + 'static,
+) -> Result<(), Error> {
+    permission
+        .advisors
+        .register(ctx, name, Arc::new(advise))
+        .map(|_| ())
 }
 
 async fn withdrawn(

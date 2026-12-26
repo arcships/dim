@@ -2533,7 +2533,7 @@ impl DynPlugin for HooksBranchPlugin {
                 Ok(())
             })?;
             let advised = branch.clone();
-            permission.advise_hooks(ctx, "hooks".into(), move |request| {
+            crate::permission::advise_hooks(&permission, ctx, "hooks".into(), move |request| {
                 let branch = advised.clone();
                 Box::pin(async move {
                     branch

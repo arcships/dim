@@ -2028,10 +2028,12 @@ impl TestAdvisor {
             let _dropped = DropPermit(dropped);
             match answer {
                 Advice::Pause => {
+                    tokio::task::yield_now().await;
                     release.notified().await;
                     Ok(AdviceReply::None)
                 }
                 Advice::PauseAllow => {
+                    tokio::task::yield_now().await;
                     release.notified().await;
                     Ok(AdviceReply::Allow)
                 }
@@ -4147,6 +4149,70 @@ async fn a_revoked_resource_grant_does_not_ask_again_after_a_hook_allow() {
     })
     .await
     .expect("revoked resource grant flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_advisor_after_a_tightened_policy_denies_the_waiting_call() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let (hooks, handles) = advisor("hooks", Advice::Hold, asked.clone());
+        let (agent, mounted) = advised_agent(
+            Arc::new(RiskTools::default()),
+            Arc::new(PermissionRules::empty()),
+            vec![("hooks", hooks)],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::FullAccess)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
+        let approval = session
+            .line("main")
+            .and_then(|owner| owner.service::<Approval>())
+            .unwrap();
+        let admitted = tokio::spawn({
+            let approval = approval.clone();
+            async move {
+                approval
+                    .admit(
+                        AdmitRequest {
+                            risk: Some("execute_process".into()),
+                            env: None,
+                            ..exec_call("ls")
+                        },
+                        cancelled_fn(&CancellationToken::new()),
+                    )
+                    .await
+            }
+        });
+        entered(&handles).await;
+        permission
+            .update(0, preset(PermissionPreset::ReadOnly))
+            .await
+            .unwrap();
+        mounted.unload().await;
+        let outcome = tokio::time::timeout(Duration::from_secs(10), admitted)
+            .await
+            .expect("the waiting admission settled")
+            .unwrap();
+        let error = outcome.expect_err("a withdrawn advisor kept the pre-wait allow");
+        assert_eq!(
+            error.to_string(),
+            "Tool `exec` is not allowed by the read-only preset (starting processes)"
+        );
+        assert_eq!(approval_requests(&session).await, 0);
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("withdrawn advisor flow completed");
 }
 
 #[cfg(unix)]
