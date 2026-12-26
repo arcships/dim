@@ -1221,7 +1221,7 @@ async fn start_server(with_questions: bool) -> (tempfile::TempDir, RunningServer
 }
 
 async fn wait_for_agent(client: &mut RpcClient, agent_id: &str, present: bool) -> Option<Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let reply = client.rpc("agent.list", json!({})).await;
         assert_ok(&reply);
@@ -5219,6 +5219,62 @@ async fn external_agent_own_session_reopens_project_source_and_delivers_once() {
     server.join().await.expect("server shutdown");
 }
 
+fn report_result_id(data: &dim_agent_types::InputMessageData) -> Option<String> {
+    let [dim_agent_types::InputBlock::Raw { text, .. }] = data.blocks.as_slice() else {
+        return None;
+    };
+    text.starts_with("<dim-agent-report ")
+        .then(|| text.split_once("resultId \"")?.1.split_once('"'))
+        .flatten()
+        .map(|(id, _)| id.to_owned())
+}
+
+async fn settle_member_result(
+    server: &RunningServer,
+    client: &mut RpcClient,
+    lead: &str,
+    member: &str,
+    since: u64,
+) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let session = server
+            .agent()
+            .unwrap()
+            .get_session(lead)
+            .expect("leader session");
+        let events = dim_agent_runtime::testing::chain_events(&session, ROOT_BRANCH_ID, ..)
+            .await
+            .expect("leader chain events");
+        let result = events.iter().find(|event| {
+            event.sequence > since
+                && matches!(&event.kind, dim_agent_types::EventKind::CollaborationResult(data) if data.session_id == member)
+        });
+        if let Some(result) = result {
+            let reported = events.iter().any(|event| {
+                matches!(&event.kind, dim_agent_types::EventKind::InputMessage(data)
+                    if report_result_id(data).as_deref() == Some(result.id.as_str()))
+            });
+            if reported {
+                assert_ok(
+                    &client
+                        .rpc(
+                            "session.idle",
+                            json!({"sessionId": lead, "branchId": ROOT_BRANCH_ID}),
+                        )
+                        .await,
+                );
+                return;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for the member result to be taken: {member}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn external_agent_member_reopens_after_parent_project_reopen() {
     #[cfg(unix)]
@@ -5325,6 +5381,12 @@ async fn external_agent_member_reopens_after_parent_project_reopen() {
         .await;
     assert_ok(&off);
     let version = off["result"]["version"].as_u64().expect("version");
+    let leader_session = server
+        .agent()
+        .unwrap()
+        .get_session(&leader_id)
+        .expect("leader session loaded");
+    let mut since = leader_session.line(ROOT_BRANCH_ID).unwrap().sequence();
 
     let first_req = json!({
         "action": "request",
@@ -5357,6 +5419,7 @@ async fn external_agent_member_reopens_after_parent_project_reopen() {
             _ => None,
         })
         .expect("member session id from collaboration/delivered");
+    settle_member_result(&server, &mut client, &leader_id, &member_id, since).await;
 
     let reopened = client
         .rpc(
@@ -5367,6 +5430,7 @@ async fn external_agent_member_reopens_after_parent_project_reopen() {
     assert_ok(&reopened);
     assert_eq!(reopened["result"]["projectInstructions"], "auto");
 
+    since = leader_session.line(ROOT_BRANCH_ID).unwrap().sequence();
     let second_req = json!({
         "action": "request",
         "agentId": "external:reopen-member",
@@ -5378,14 +5442,6 @@ async fn external_agent_member_reopens_after_parent_project_reopen() {
     let turn2 = turn_input_text(&turns[1]);
     assert!(turn2.contains("PROJECT_RULE_V1"), "{turn2}");
     assert_eq!(turn2.matches("PROJECT_RULE_V1").count(), 1, "{turn2}");
-    assert_ok(
-        &client
-            .rpc(
-                "session.idle",
-                json!({"sessionId":member_id,"branchId":ROOT_BRANCH_ID}),
-            )
-            .await,
-    );
     assert!(
         !rule_revoked_in_text(
             &turn2,
@@ -5393,6 +5449,7 @@ async fn external_agent_member_reopens_after_parent_project_reopen() {
         ),
         "{turn2}"
     );
+    settle_member_result(&server, &mut client, &leader_id, &member_id, since).await;
 
     let third_req = json!({
         "action": "request",
