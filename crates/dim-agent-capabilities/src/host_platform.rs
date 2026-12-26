@@ -531,9 +531,7 @@ pub fn launch_boundary(
             kind: RefusalKind::BackendFailed,
             reason,
         },
-        SandboxBackend::Unavailable { reason }
-            if settings.strict || (cfg!(unix) && strict_boundary) =>
-        {
+        SandboxBackend::Unavailable { reason } if settings.strict || strict_boundary => {
             LaunchBoundary::Refused {
                 kind: RefusalKind::BackendUnavailable,
                 reason,
@@ -6920,6 +6918,71 @@ mod tests {
         let decoded_unsandboxed: ShellRequest =
             serde_json::from_value(encoded_unsandboxed).unwrap();
         assert_eq!(decoded_unsandboxed.confine, SpawnConfine::Unsandboxed);
+    }
+
+    #[test]
+    fn launch_boundary_refuses_unavailable_backend_under_strict_boundary() {
+        let default_switches = Switches::default();
+        let strict_switches = Switches {
+            strict: true,
+            ..Switches::default()
+        };
+        let unavailable = SandboxBackend::Unavailable {
+            reason: "no host sandbox backend",
+        };
+
+        assert_eq!(
+            launch_boundary(unavailable, true, &default_switches),
+            LaunchBoundary::Refused {
+                kind: RefusalKind::BackendUnavailable,
+                reason: "no host sandbox backend",
+            }
+        );
+        assert_eq!(
+            launch_boundary(unavailable, false, &strict_switches),
+            LaunchBoundary::Refused {
+                kind: RefusalKind::BackendUnavailable,
+                reason: "no host sandbox backend",
+            }
+        );
+        assert_eq!(
+            launch_boundary(unavailable, false, &default_switches),
+            LaunchBoundary::Open
+        );
+        assert_eq!(
+            launch_boundary(unavailable, true, &Switches::unsandboxed()),
+            LaunchBoundary::Open
+        );
+        assert_eq!(
+            launch_boundary(SandboxBackend::Available, true, &default_switches),
+            LaunchBoundary::StrictWorkspace
+        );
+        assert_eq!(
+            launch_boundary(
+                SandboxBackend::WriteOnly {
+                    reason: "write only",
+                },
+                true,
+                &default_switches,
+            ),
+            LaunchBoundary::Refused {
+                kind: RefusalKind::BackendUnavailable,
+                reason: WRITE_ONLY_STRICT_UNSUPPORTED,
+            }
+        );
+        assert_eq!(
+            launch_boundary(
+                SandboxBackend::Failed {
+                    reason: "probe failed",
+                },
+                true,
+                &default_switches,
+            ),
+            LaunchBoundary::Refused {
+                kind: RefusalKind::BackendFailed,
+                reason: "probe failed",
+            }
+        );
     }
 }
 
