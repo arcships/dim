@@ -1802,6 +1802,22 @@ impl Projection {
         }
     }
 
+    pub fn tag_inherited(&mut self, branch: &str) {
+        let prefix = format!("{branch}:");
+        for row in &mut self.rows {
+            let row = std::sync::Arc::make_mut(row);
+            row.row_id = format!("{prefix}{}", row.row_id);
+            row.provisional_id = row
+                .provisional_id
+                .as_ref()
+                .map(|id| format!("{prefix}{id}"));
+            row.parent_row = row.parent_row.as_ref().map(|id| format!("{prefix}{id}"));
+            row.branch_id = Some(branch.to_owned());
+            row.pending = false;
+            row.streaming = false;
+        }
+    }
+
     pub fn rows(&self) -> &[Arc<ViewRow>] {
         &self.rows
     }
@@ -2245,6 +2261,7 @@ impl Projection {
     fn blank_row(row_id: String, kind: RowKind, text: String) -> ViewRow {
         ViewRow {
             row_id,
+            branch_id: None,
             provisional_id: None,
             kind,
             text,
