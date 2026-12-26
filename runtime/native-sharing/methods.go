@@ -41,12 +41,18 @@ type status struct {
 	Types          []linkTypeStatus `json:"types"`
 }
 
+type routeStatus struct {
+	Address   string
+	Interface string
+}
+
 type linkTypeStatus struct {
-	Config json.RawMessage `json:"config,omitempty"`
-	ID     string          `json:"id"`
-	State  string          `json:"state"`
-	Routes []string        `json:"routes"`
-	Error  string          `json:"error,omitempty"`
+	Config     json.RawMessage `json:"config,omitempty"`
+	ID         string          `json:"id"`
+	State      string          `json:"state"`
+	Routes     []string        `json:"routes"`
+	Interfaces []string        `json:"interfaces,omitempty"`
+	Error      string          `json:"error,omitempty"`
 }
 
 func (s linkTypeStatus) withConfig(config any) linkTypeStatus {
@@ -56,6 +62,20 @@ func (s linkTypeStatus) withConfig(config any) linkTypeStatus {
 	}
 	s.Config = wire
 	return s
+}
+
+func (s *linkTypeStatus) setRoutes(routes []routeStatus) {
+	s.Routes = make([]string, len(routes))
+	s.Interfaces = make([]string, 0, len(routes))
+	named := false
+	for index, route := range routes {
+		s.Routes[index] = route.Address
+		s.Interfaces = append(s.Interfaces, route.Interface)
+		named = named || route.Interface != ""
+	}
+	if !named {
+		s.Interfaces = nil
+	}
 }
 
 func (s *status) projectRoutes() {

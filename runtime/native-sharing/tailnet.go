@@ -439,7 +439,7 @@ func (l *tailnetSharingListener) serve(ctx context.Context, st settings) {
 			status.State = snapshot.State
 			status.Error = snapshot.Reason
 			if snapshot.State == "ready" {
-				status.Routes = []string{name}
+				status.setRoutes([]routeStatus{{Address: name}})
 			}
 		}
 		if listener != nil {
@@ -453,7 +453,7 @@ func (l *tailnetSharingListener) serve(ctx context.Context, st settings) {
 			listener.close()
 			listener = nil
 			status.State = "unavailable"
-			status.Routes = []string{}
+			status.setRoutes(nil)
 			status.Error = "tailnet listener stopped"
 			l.publish(status)
 		case <-time.After(10 * time.Second):

@@ -186,7 +186,10 @@ test('a remembered shared link carries independent native streams, large frames 
   const {port, terminalPort} = types[0].config;
   assert.equal(port, Number(address.split(':').at(-1)));
   assert.ok(terminalPort > 0 && terminalPort !== port);
-  assert.deepEqual(types[0], {id: 'lan', state: 'ready', routes: [address], config: {port, terminalPort}});
+  assert.deepEqual(types[0].routes, [address]);
+  assert.ok(!('interfaces' in types[0]) || Array.isArray(types[0].interfaces));
+  const {routes: _routes, interfaces: _interfaces, ...lanStatus} = types[0];
+  assert.deepEqual(lanStatus, {id: 'lan', state: 'ready', config: {port, terminalPort}});
   assert.equal(types[1].id, 'tailscale');
   const runtime = path.join(b, 'rust', 'sharing', 'lan-runtime');
   const listener = (await readdir(runtime)).find(name => name.startsWith('listener-'));
