@@ -389,7 +389,7 @@ impl Permission {
             }
             let (mut allow, mut ask, mut deny) = (false, None, None);
             let mut waited = false;
-            for registration in self.advisors.all() {
+            for advisor in self.advisors.all() {
                 if effective.is_cancelled() {
                     return Err(DecisionError::Cancelled {
                         reason: CANCELLED.into(),
@@ -401,20 +401,16 @@ impl Permission {
                     risk: request.risk.clone(),
                     decision: decision.clone(),
                 };
-                let mut advised = Box::pin((registration.value)(request));
-                let probed = advised.as_mut().now_or_never();
-                let advised = match probed {
-                    Some(advised) => Some((advised, true)),
-                    None => tokio::select! {
-                        biased;
-                        advised = &mut advised => Some((advised, false)),
-                        _ = withdrawn(&self.advisors, &registration) => None,
-                        _ = effective.cancelled() => {
-                            return Err(DecisionError::Cancelled {
-                                reason: CANCELLED.into(),
-                            });
-                        }
-                    },
+                let mut pending = false;
+                let advised = tokio::select! {
+                    biased;
+                    advised = (advisor.value)(request) => Some(advised),
+                    _ = async { pending = true; withdrawn(&self.advisors, &advisor).await } => None,
+                    _ = effective.cancelled() => {
+                        return Err(DecisionError::Cancelled {
+                            reason: CANCELLED.into(),
+                        });
+                    }
                 };
                 if effective.is_cancelled() {
                     return Err(DecisionError::Cancelled {
@@ -423,13 +419,12 @@ impl Permission {
                 }
                 match advised {
                     None => waited = true,
-                    Some((Err(_), false)) => waited = true,
-                    Some((Err(_), true)) => {}
-                    Some((Ok(outcome), immediate)) => {
+                    Some(Err(_)) => waited |= pending,
+                    Some(Ok(outcome)) => {
                         match outcome.run {
                             AdvisorRun::HooksRan => waited = true,
                             AdvisorRun::HooksIdle => {}
-                            AdvisorRun::NotHooks if !immediate => waited = true,
+                            AdvisorRun::NotHooks if pending => waited = true,
                             AdvisorRun::NotHooks => {}
                         }
                         match outcome.reply {

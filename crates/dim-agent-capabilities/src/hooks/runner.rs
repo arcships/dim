@@ -2310,7 +2310,11 @@ impl Branch {
                 None if allow => AdviceReply::Allow,
                 None => AdviceReply::None,
             },
-            run: AdvisorRun::HooksRan,
+            run: if matching.iter().any(|handler| !handler.asynchronous) {
+                AdvisorRun::HooksRan
+            } else {
+                AdvisorRun::HooksIdle
+            },
         })
     }
 

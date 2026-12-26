@@ -6282,13 +6282,13 @@ async fn a_call_without_a_hook_that_runs_is_judged_once() {
 
     let unmatched = env.path("unmatched-hook");
     env.sources.set(document(serde_json::json!({
-        "PreToolUse": [command(serde_json::json!({
+        "PreToolUse": [{
             "matcher": "Read",
             "hooks": [{
                 "type": "command",
                 "command": format!("printf ran > {}", unmatched.display()),
             }],
-        }))],
+        }],
     })));
     let baseline = env.rules.reads();
     session
@@ -6332,6 +6332,35 @@ async fn a_call_without_a_hook_that_runs_is_judged_once() {
         env.rules.reads() - baseline,
         2,
         "a hook that ran without an opinion did not judge the call again"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_async_only_pre_tool_use_hook_is_not_a_wait() {
+    let env = Env::new().await;
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "async": true,
+            "command": "exit 0",
+        }))],
+    })));
+    let session = env.session().await;
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        env.rules.reads() - baseline,
+        1,
+        "an async-only hook was treated as a wait"
     );
     env.close().await;
 }

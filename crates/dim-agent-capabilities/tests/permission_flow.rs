@@ -410,13 +410,14 @@ async fn granted_agent_with_advisors(
             .collect();
         builder.require_feature(
             Feature::new("TestAdvice").branch("TestAdvice", move |names| {
+                let permission = names.key::<Permission>()?;
                 Ok(Box::new(AdviceOwner {
-                    injects: vec![names.key::<Permission>()?.erase()],
-                    mounted: Mutex::new(Some(AdvicePart {
-                        permission: names.key()?,
+                    injects: vec![permission.erase()],
+                    mounted: Mutex::new(Some(vec![AdvicePart {
+                        permission: permission.clone(),
                         entries: entries.clone(),
                         registered: Arc::new(Mutex::new(Vec::new())),
-                    })),
+                    }])),
                     views: Arc::new(Mutex::new(Vec::new())),
                 }))
             }),
@@ -1994,6 +1995,7 @@ enum Advice {
     Error,
     Pause,
     PauseAllow,
+    AllowAfterYield,
     Hold,
 }
 
@@ -2037,6 +2039,10 @@ impl TestAdvisor {
                     release.notified().await;
                     Ok(AdviceReply::Allow)
                 }
+                Advice::AllowAfterYield => {
+                    tokio::task::yield_now().await;
+                    Ok(AdviceReply::Allow)
+                }
                 Advice::Hold => {
                     std::future::pending::<()>().await;
                     Ok(AdviceReply::None)
@@ -2077,6 +2083,16 @@ impl Advised {
             .expect("an advisor part");
         view.dispose().await.unwrap();
     }
+    async fn unload_at(&self, index: usize) {
+        let view = self
+            .views
+            .lock()
+            .unwrap()
+            .get(index)
+            .cloned()
+            .expect("an advisor part");
+        view.dispose().await.unwrap();
+    }
 }
 
 struct AdvicePart {
@@ -2108,7 +2124,7 @@ impl DynPlugin for AdvicePart {
 }
 
 struct AdviceOwner {
-    mounted: Mutex<Option<AdvicePart>>,
+    mounted: Mutex<Option<Vec<AdvicePart>>>,
     injects: Vec<TypeKey>,
     views: Arc<Mutex<Vec<rutis::host::FiberView>>>,
 }
@@ -2121,14 +2137,16 @@ impl DynPlugin for AdviceOwner {
     }
     fn apply<'a>(&'a self, ctx: &'a rutis::Ctx) -> BoxFuture<'a, rutis::Result<Effect>> {
         Box::pin(async move {
-            let part = self
+            let parts = self
                 .mounted
                 .lock()
                 .unwrap()
                 .take()
-                .expect("the owner mounts its part once");
-            let view = dim_agent_runtime::mount_active(ctx, part).await?;
-            self.views.lock().unwrap().push(view);
+                .expect("the owner mounts its parts once");
+            for part in parts {
+                let view = dim_agent_runtime::mount_active(ctx, part).await?;
+                self.views.lock().unwrap().push(view);
+            }
             Ok(Effect::Done)
         })
     }
@@ -2138,6 +2156,13 @@ async fn advised_agent(
     tools: Arc<RiskTools>,
     rules: Arc<PermissionRules>,
     advisors: Vec<(&'static str, Advisor)>,
+) -> (MinimalHost, Advised) {
+    advised_agent_parts(tools, rules, vec![advisors]).await
+}
+async fn advised_agent_parts(
+    tools: Arc<RiskTools>,
+    rules: Arc<PermissionRules>,
+    parts: Vec<Vec<(&'static str, Advisor)>>,
 ) -> (MinimalHost, Advised) {
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder
@@ -2150,21 +2175,30 @@ async fn advised_agent(
     defaults::mock_model_hosts(&mut builder);
     defaults::tool_host(&mut builder, tools);
     let mounted = Advised::default();
-    let entries: Vec<(String, Advisor)> = advisors
+    let entries: Vec<Vec<(String, Advisor)>> = parts
         .into_iter()
-        .map(|(name, advise)| (name.to_owned(), advise))
+        .map(|part| {
+            part.into_iter()
+                .map(|(name, advise)| (name.to_owned(), advise))
+                .collect()
+        })
         .collect();
     let registered = mounted.registered.clone();
     let views = mounted.views.clone();
     builder.require_feature(
         Feature::new("TestAdvice").branch("TestAdvice", move |names| {
-            Ok(Box::new(AdviceOwner {
-                injects: vec![names.key::<Permission>()?.erase()],
-                mounted: Mutex::new(Some(AdvicePart {
-                    permission: names.key()?,
+            let permission = names.key::<Permission>()?;
+            let parts = entries
+                .iter()
+                .map(|entries| AdvicePart {
+                    permission: permission.clone(),
                     entries: entries.clone(),
                     registered: registered.clone(),
-                })),
+                })
+                .collect();
+            Ok(Box::new(AdviceOwner {
+                injects: vec![permission.erase()],
+                mounted: Mutex::new(Some(parts)),
                 views: views.clone(),
             }))
         }),
@@ -4213,6 +4247,67 @@ async fn a_withdrawn_advisor_after_a_tightened_policy_denies_the_waiting_call() 
     })
     .await
     .expect("withdrawn advisor flow completed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_withdrawn_advisor_cannot_answer_after_its_removal() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (paused, paused_handles) = advisor("a-pause", Advice::Pause, Arc::default());
+        let (allowing, _) = advisor("b-allow", Advice::AllowAfterYield, Arc::default());
+        let (agent, mounted) = advised_agent_parts(
+            Arc::new(RiskTools::default()),
+            Arc::new(PermissionRules::empty()),
+            vec![vec![("a-pause", paused)], vec![("b-allow", allowing)]],
+        )
+        .await;
+        let session = agent
+            .create_session(
+                config(preset(PermissionPreset::WorkspaceWrite)),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        let permission = session
+            .line("main")
+            .and_then(|owner| owner.service::<Permission>())
+            .unwrap();
+        let admitted = tokio::spawn({
+            let permission = permission.clone();
+            async move {
+                permission
+                    .admit_decision(
+                        AdmitDecisionRequest {
+                            call: exec_call("ls").call,
+                            risk: Some("execute_process".into()),
+                            source: BranchSource::Tool {
+                                turn_id: "turn".into(),
+                                request_id: "request".into(),
+                                call_id: "call".into(),
+                            },
+                        },
+                        cancelled_fn(&CancellationToken::new()),
+                    )
+                    .await
+            }
+        });
+        entered(&paused_handles).await;
+        mounted.unload_at(1).await;
+        paused_handles.release.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(10), admitted)
+            .await
+            .expect("the waiting admission settled")
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(&reply.decision, Decision::Ask { .. }),
+            "a withdrawn advisor answered after its removal: {:?}",
+            reply.decision
+        );
+        session.close().await.unwrap();
+        agent.close().await.unwrap();
+    })
+    .await
+    .expect("withdrawn answer flow completed");
 }
 
 #[cfg(unix)]
