@@ -8003,3 +8003,121 @@ async fn a_project_poll_after_a_reopened_batch_is_re_read_next_turn() {
     assert!(next.contains("NEWER_PROJECT_AFTER_BATCH"), "{next}");
     let _ = user;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_reopen_waits_for_a_reloaded_member_old_user_write() {
+    use dim_agent_capabilities::{
+        prompt::testing::{hold_member_order, hold_read},
+        tool_registry::ToolRegistry,
+    };
+    use dim_agent_types::ROOT_BRANCH_ID;
+
+    let (release, blocked) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: true,
+        marker: "RELOADED_MEMBER_USER",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(blocked)),
+    });
+    let home = private_temp_dir("dm-reopen-reload-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, _, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut client = instruction_updates(&server, 4).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (_, user) = files(&root);
+    let lead =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) =
+        super::members::delegate_default(&mut client, &server, &model, &lead, "hello").await;
+    let load = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":member,"branchId":"main"}),
+        )
+        .await;
+    settled("the member is loaded for restart", async {
+        loop {
+            if server.agent().unwrap().get_session(&member).is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let session = server.agent().unwrap().get_session(&member).unwrap();
+    let old = session.session_service::<ToolRegistry>().unwrap();
+    let part = session
+        .diagnostics()
+        .unwrap()
+        .plugins
+        .into_iter()
+        .find(|part| part.name == "ToolRegistry")
+        .unwrap()
+        .id;
+    let view = server.root().view(part).unwrap();
+    assert_ok(&client.response(load).await);
+    let mut held = hold_member_order(&member);
+    let reopen = r3_mode(&mut updates, &lead, "projectInstructions", "auto");
+    tokio::pin!(reopen);
+    tokio::select! {
+        _ = held.arrived() => {}
+        result = &mut reopen => panic!("parent reopen returned before the member order hook: {result:?}"),
+    }
+    settled("member registry restarted", view.restart())
+        .await
+        .unwrap();
+    settled("the restarted member has a fresh registry", async {
+        loop {
+            if let Ok(fresh) = session.session_service::<ToolRegistry>()
+                && !Arc::ptr_eq(&fresh, &old)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let params = json!({"sessionId":member,"branchId":"main"});
+    let mut last_refresh = None;
+    tokio::time::timeout(FLOW_GUARD, async {
+        loop {
+            let probe = client.send("session.prompt.refresh", params.clone()).await;
+            let reply = client.response(probe).await;
+            if reply.get("error").is_none() {
+                break;
+            }
+            last_refresh = Some(reply);
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the restarted member never accepted a refresh; last reply: {last_refresh:?}")
+    });
+    std::fs::write(&user, gate.marker).unwrap();
+    let refresh = client.send("session.prompt.refresh", params).await;
+    settled(
+        "the restarted generation reached its user write",
+        gate.entered.notified(),
+    )
+    .await;
+    let mut waiting = hold_read(&member, ROOT_BRANCH_ID);
+    held.release();
+    tokio::select! {
+        result = &mut reopen => panic!("parent reopen acknowledged before the restarted member user write: {result}"),
+        _ = waiting.arrived() => {}
+    }
+    assert!(
+        futures_util::poll!(&mut reopen).is_pending(),
+        "parent reopen acknowledged before the restarted member user write"
+    );
+    release.send(()).unwrap();
+    let reopened = reopen.await;
+    assert_eq!(reopened["projectInstructions"], "auto");
+    assert_ok(&client.response(refresh).await);
+    let after = turn_messages(&mut client, &model, &member, "main", "after reload").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(after.contains(gate.marker), "{after}");
+}
