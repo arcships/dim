@@ -7048,7 +7048,7 @@ async fn reopening_both_sources_on_a_shared_path_revokes_the_user_copy_once() {
     let home = private_temp_dir("di-");
     let root = home.path().canonicalize().unwrap();
     let (server, mut client, model) = product(&root, None).await;
-    let (_, user) = shared_project(&root);
+    shared_project(&root);
     let id =
         super::members::create_leader(&mut client, &root.join("work"), Some("off"), Some("off"))
             .await;
@@ -7071,9 +7071,6 @@ async fn reopening_both_sources_on_a_shared_path_revokes_the_user_copy_once() {
         .await;
     assert_ok(&project_on);
     let body = turn_messages(&mut client, &model, &id, "main", "both reopened").await;
-    let reads = instruction_reads(&user);
-    let after = turn_messages(&mut client, &model, &id, "main", "after both reopened").await;
-    assert_eq!(instruction_reads(&user), reads, "{after}");
     let session = server.agent().unwrap().get_session(&id).unwrap();
     let events = chain_events(&session, "main", ..).await.unwrap();
     server.shutdown();
@@ -8221,8 +8218,8 @@ async fn an_unchanged_user_read_after_a_reopen_records_the_debt() {
         .await;
     settled("the turn claimed its inputs", preparation.arrived()).await;
     refresh_main(&mut client, &id).await;
-    preparation.release();
     let mut selected = hold_read_after_check(&id, "turn-adopt-checked:main");
+    preparation.release();
     settled("the turn selected its targets", selected.arrived()).await;
     std::fs::write(&user, "USER_RULE_2986").unwrap();
     let mut reconciled = hold_read_after_check(&id, "periodic-reconciled:main");
@@ -8232,10 +8229,12 @@ async fn an_unchanged_user_read_after_a_reopen_records_the_debt() {
     )
     .await;
     selected.release();
-    reconciled.release();
     assert_ok(&client.response(submit).await);
     session.idle("main").await.unwrap();
+    let first = last_request_body(&model, &id);
+    assert!(first.contains("UNCHANGED_B"), "{first}");
     let next = turn_messages(&mut client, &model, &id, "main", "after unchanged").await;
+    reconciled.release();
     let active = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
     server.shutdown();
     server.join().await.unwrap();

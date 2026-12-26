@@ -239,6 +239,12 @@ pub struct Prompt {
     this: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
+enum InstructionStampCheck {
+    Accepted,
+    ReopenDropped,
+    Stale,
+}
+
 impl Prompt {
     fn validate_update(update: &ConfigureUpdate) -> Result<()> {
         let mut seen = BTreeSet::new();
@@ -376,39 +382,64 @@ impl Prompt {
         }))
     }
 
-    fn validate_instruction_stamp_locked(
+    fn check_instruction_stamp_locked(
         state: &PromptState,
         stamp: &InstructionStamp,
         root_branch_scope: bool,
-    ) -> bool {
+    ) -> InstructionStampCheck {
         if stamp.gate.mode == InstructionMode::Auto && stamp.gate.off_token.is_cancelled() {
-            return false;
+            return InstructionStampCheck::Stale;
         }
         if !Self::instruction_admitted_locked(state, stamp.source, &stamp.gate, stamp.turn_adoption)
         {
-            return false;
+            return if Self::source_read_reenabled(
+                state,
+                stamp.source,
+                &stamp.gate,
+                stamp.turn_adoption,
+            ) {
+                InstructionStampCheck::ReopenDropped
+            } else {
+                InstructionStampCheck::Stale
+            };
         }
-        !root_branch_scope
-            || (Self::instruction_user_read_current(state, stamp)
-                && stamp.start_seq >= state.instructions[stamp.source.index()].settled_seq)
-    }
-
-    fn instruction_user_read_current(state: &PromptState, stamp: &InstructionStamp) -> bool {
-        if stamp.source != InstructionSource::User {
-            return true;
+        if !root_branch_scope {
+            return InstructionStampCheck::Accepted;
         }
-        let token_open_now =
-            !stamp.gate.tokens.lock().unwrap()[InstructionSource::Project.index()].is_cancelled();
-        if (!stamp.project_open_at_read && project_open(state, &stamp.gate.tokens))
-            || (!stamp.project_token_open_at_read && token_open_now)
-        {
-            return false;
+        if stamp.source == InstructionSource::User {
+            let token_open_now = !stamp.gate.tokens.lock().unwrap()
+                [InstructionSource::Project.index()]
+            .is_cancelled();
+            let pin_open_now = state.turn_pin.as_ref().map_or(token_open_now, |(_, pin)| {
+                pin.mode(InstructionSource::Project) == InstructionMode::Auto
+            });
+            #[cfg(feature = "testing")]
+            eprintln!(
+                "CHECK_USER read_pin={} now_pin={} read_token={} now_token={} adoption={}",
+                stamp.project_open_at_read,
+                pin_open_now,
+                stamp.project_token_open_at_read,
+                token_open_now,
+                stamp.turn_adoption
+            );
+            if (!stamp.project_open_at_read && pin_open_now)
+                || (!stamp.project_token_open_at_read && token_open_now)
+            {
+                return InstructionStampCheck::ReopenDropped;
+            }
+            if !stamp.turn_adoption
+                && state
+                    .turn_pin
+                    .as_ref()
+                    .is_some_and(|(_, pin)| pin.reenabled(InstructionSource::Project))
+            {
+                return InstructionStampCheck::ReopenDropped;
+            }
         }
-        stamp.turn_adoption
-            || !state
-                .turn_pin
-                .as_ref()
-                .is_some_and(|(_, pin)| pin.reenabled(InstructionSource::Project))
+        if stamp.start_seq < state.instructions[stamp.source.index()].settled_seq {
+            return InstructionStampCheck::Stale;
+        }
+        InstructionStampCheck::Accepted
     }
 
     fn write_checked_instructions(
@@ -516,14 +547,15 @@ impl Prompt {
         stamp: &InstructionStamp,
         root_scope: bool,
     ) -> bool {
-        if Self::validate_instruction_stamp_locked(state, stamp, root_scope) {
-            return true;
+        match Self::check_instruction_stamp_locked(state, stamp, root_scope) {
+            InstructionStampCheck::Accepted => true,
+            InstructionStampCheck::ReopenDropped => {
+                let index = stamp.source.index();
+                state.read_owed[index] = state.read_owed[index].wrapping_add(1);
+                false
+            }
+            InstructionStampCheck::Stale => false,
         }
-        if Self::instruction_read_dropped(state, stamp) {
-            let index = stamp.source.index();
-            state.read_owed[index] = state.read_owed[index].wrapping_add(1);
-        }
-        false
     }
 
     fn record_instruction_stamps_locked(
@@ -1115,38 +1147,6 @@ impl Prompt {
             Err(_) if self.lifecycle.is_cancelled() => Ok(()),
             Err(_) => Err(AgentError::Closed("Prompt".into())),
         }
-    }
-
-    fn instruction_read_dropped_by_reenable(state: &PromptState, stamp: &InstructionStamp) -> bool {
-        if Self::source_read_reenabled(state, stamp.source, &stamp.gate, stamp.turn_adoption) {
-            return true;
-        }
-        let index = stamp.source.index();
-        let Some((_, pin)) = state.turn_pin.as_ref() else {
-            return false;
-        };
-        stamp.source == InstructionSource::User
-            && stamp.gate.mode == InstructionMode::Auto
-            && !stamp.gate.off_token.is_cancelled()
-            && !stamp.turn_adoption
-            && pin.mode(InstructionSource::User) == InstructionMode::Auto
-            && pin.generation(InstructionSource::User) == stamp.gate.generations[index]
-            && pin.reenabled(InstructionSource::Project)
-    }
-
-    fn user_read_dropped_by_rule3(state: &PromptState, stamp: &InstructionStamp) -> bool {
-        if stamp.source != InstructionSource::User {
-            return false;
-        }
-        let token_open_now =
-            !stamp.gate.tokens.lock().unwrap()[InstructionSource::Project.index()].is_cancelled();
-        (!stamp.project_open_at_read && project_open(state, &stamp.gate.tokens))
-            || (!stamp.project_token_open_at_read && token_open_now)
-    }
-
-    fn instruction_read_dropped(state: &PromptState, stamp: &InstructionStamp) -> bool {
-        Self::instruction_read_dropped_by_reenable(state, stamp)
-            || Self::user_read_dropped_by_rule3(state, stamp)
     }
 
     fn instruction_read_due(state: &PromptState, pin: &TurnPin, source: InstructionSource) -> bool {

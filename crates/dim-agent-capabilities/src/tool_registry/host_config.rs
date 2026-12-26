@@ -490,6 +490,11 @@ impl Shared {
             },
         );
         let effective = union_off(own, inherited);
+        #[cfg(feature = "testing")]
+        eprintln!(
+            "SYNC_TOKENS pending={} own={own:?} effective={effective:?}",
+            self.pending.is_some()
+        );
         let mut tokens = self.off_tokens.lock().unwrap();
         for source in InstructionSource::ALL {
             let token = &mut tokens[source.index()];
@@ -1234,6 +1239,16 @@ pub(crate) async fn restore(
                 }
                 let (result, notify, propagate) = {
                     let mut state = live.host_config.lock().unwrap();
+                    let order = state.instruction_order.clone();
+                    let _order = match order.try_write() {
+                        Ok(guard) => guard,
+                        Err(TryLockError::WouldBlock) => {
+                            #[cfg(feature = "testing")]
+                            crate::prompt::testing::host_order_blocked(&live.session_id);
+                            order.write().unwrap()
+                        }
+                        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                    };
                     let before = state.published.as_ref().map_or_else(
                         || live.config.tools.clone(),
                         |snapshot| snapshot.effective_tools(&live.config),
