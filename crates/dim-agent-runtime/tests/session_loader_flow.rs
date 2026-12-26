@@ -1,50 +1,158 @@
 use dim_agent_runtime::{
-    Modules, SessionInstanceDefinition, SessionInstanceError, SessionLoader, wait_active,
+    Modules, SessionInstance, SessionInstanceDefinition, SessionInstanceError, SessionLoader,
+    wait_active,
 };
-use rutis::host::{CtxHost, Key};
+use futures_util::FutureExt;
+use rutis::host::{CtxHost, FiberState, Key};
 use rutis::{Ctx, Plugin};
 use rutis_loader::{Layer, Loader, LoaderPlugin, Patch};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
-const GROUP: &str = "HeldInstances";
 const SETTLED: Duration = Duration::from_secs(10);
 const LONG: Duration = Duration::from_secs(3600);
+const SCENARIOS: usize = 10;
+
+type Created = std::result::Result<SessionInstance, SessionInstanceError>;
 
 struct Gate;
 struct Unprovided;
+struct HeldService;
 
-struct Provider {
-    provided: Arc<Notify>,
-    release: Arc<Notify>,
+struct Support {
+    runs: AtomicUsize,
+    started: mpsc::UnboundedSender<usize>,
+    first: Arc<Notify>,
+    second: Arc<Notify>,
 }
-impl Plugin for Provider {
+impl Plugin for Support {
     type Deps = ();
     fn name(&self) -> &str {
-        "test.gate"
+        "Support"
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         ctx.provide_at(Key::<Gate>::of(), Arc::new(Gate))?;
-        self.provided.notify_one();
-        self.release.notified().await;
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.started.send(run);
+        let gate = if run == 1 { &self.first } else { &self.second };
+        tokio::select! {
+            _ = gate.notified() => {}
+            _ = ctx.cancelled() => {}
+        }
         Ok(())
     }
 }
 
-struct Held {
-    activated: Arc<Notify>,
+struct RowA {
+    runs: Arc<AtomicUsize>,
+    started: mpsc::UnboundedSender<usize>,
+    gate: Arc<Notify>,
 }
-impl Plugin for Held {
+impl Plugin for RowA {
+    type Deps = Arc<Gate>;
+    fn name(&self) -> &str {
+        "RowA"
+    }
+    async fn apply(&self, ctx: &Ctx, _: Self::Deps) -> rutis::Result {
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.started.send(run);
+        tokio::select! {
+            _ = self.gate.notified() => {}
+            _ = ctx.cancelled() => {}
+        }
+        Ok(())
+    }
+}
+
+struct HeldRow {
+    runs: Arc<AtomicUsize>,
+    started: mpsc::UnboundedSender<usize>,
+    gate: Arc<Notify>,
+    fail: bool,
+}
+impl Plugin for HeldRow {
     type Deps = Arc<Gate>;
     fn name(&self) -> &str {
         "HeldRow"
     }
-    async fn apply(&self, _: &Ctx, _: Self::Deps) -> rutis::Result {
-        self.activated.notify_one();
+    async fn apply(&self, ctx: &Ctx, _: Self::Deps) -> rutis::Result {
+        ctx.provide_at(Key::<HeldService>::of(), Arc::new(HeldService))?;
+        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.started.send(run);
+        tokio::select! {
+            _ = self.gate.notified() => {
+                if self.fail && run > 1 {
+                    Err(rutis::Error::msg("the row failed on purpose"))
+                } else {
+                    Ok(())
+                }
+            }
+            _ = ctx.cancelled() => Ok(()),
+        }
+    }
+}
+
+struct RowB {
+    started: mpsc::UnboundedSender<()>,
+    gate: Arc<Notify>,
+}
+impl Plugin for RowB {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "RowB"
+    }
+    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        let _ = self.started.send(());
+        tokio::select! {
+            _ = self.gate.notified() => {}
+            _ = ctx.cancelled() => {}
+        }
         Ok(())
+    }
+}
+
+struct RowH {
+    started: mpsc::UnboundedSender<()>,
+    gate: Arc<Notify>,
+}
+impl Plugin for RowH {
+    type Deps = ();
+    fn name(&self) -> &str {
+        "RowH"
+    }
+    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+        let _ = self.started.send(());
+        tokio::select! {
+            _ = self.gate.notified() => {}
+            _ = ctx.cancelled() => {}
+        }
+        Ok(())
+    }
+}
+
+struct Waits;
+impl Plugin for Waits {
+    type Deps = Arc<Gate>;
+    fn name(&self) -> &str {
+        "Waits"
+    }
+    async fn apply(&self, _: &Ctx, _: Self::Deps) -> rutis::Result {
+        unreachable!("a row whose provider is still starting never applies")
+    }
+}
+
+struct WaitsTwo;
+impl Plugin for WaitsTwo {
+    type Deps = (Arc<Unprovided>, Arc<Gate>);
+    fn name(&self) -> &str {
+        "WaitsTwo"
+    }
+    async fn apply(&self, _: &Ctx, _: Self::Deps) -> rutis::Result {
+        unreachable!("a row with an unmet dependency never applies")
     }
 }
 
@@ -52,25 +160,26 @@ struct Failed;
 impl Plugin for Failed {
     type Deps = ();
     fn name(&self) -> &str {
-        "FailedRow"
+        "Failed"
     }
     async fn apply(&self, _: &Ctx, (): Self::Deps) -> rutis::Result {
         Err(rutis::Error::msg("the row failed on purpose"))
     }
 }
 
-struct Missing;
-impl Plugin for Missing {
-    type Deps = Arc<Unprovided>;
-    fn name(&self) -> &str {
-        "MissingRow"
-    }
-    async fn apply(&self, _: &Ctx, _: Self::Deps) -> rutis::Result {
-        unreachable!("a row whose provider is missing never starts")
-    }
+fn group(id: &str, rows: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "group": true,
+        "instanced": true,
+        "config": rows
+            .iter()
+            .map(|row| json!({"id": row, "name": row}))
+            .collect::<Vec<_>>(),
+    })
 }
 
-async fn install(root: &Ctx, builtins: Modules, row: &str, name: &str) -> Loader {
+async fn install(root: &Ctx, builtins: Modules, groups: Vec<Value>) -> Loader {
     let plugin = LoaderPlugin::new(builtins, Default::default());
     let loader = plugin.handle();
     let view = root.plugin(plugin);
@@ -80,12 +189,7 @@ async fn install(root: &Ctx, builtins: Modules, row: &str, name: &str) -> Loader
     let layer = Layer::new(
         "test",
         vec![Patch {
-            insert: Some(vec![json!({
-                "id": GROUP,
-                "group": true,
-                "instanced": true,
-                "config": [{"id": row, "name": name}],
-            })]),
+            insert: Some(groups),
             ..Default::default()
         }],
     );
@@ -96,6 +200,7 @@ async fn install(root: &Ctx, builtins: Modules, row: &str, name: &str) -> Loader
 fn session_loader(
     loader: Loader,
     root: &Ctx,
+    groups: &[&str],
     startup_timeout: Duration,
     closing: CancellationToken,
 ) -> Arc<SessionLoader> {
@@ -103,101 +208,376 @@ fn session_loader(
         loader,
         root.clone(),
         None,
-        [GROUP.to_owned()].into(),
+        groups
+            .iter()
+            .map(|group| (*group).to_owned())
+            .collect::<Vec<_>>()
+            .into(),
         startup_timeout,
         closing,
     ))
 }
 
-fn definition(id: &str) -> SessionInstanceDefinition {
+fn definition(group: &str) -> SessionInstanceDefinition {
     SessionInstanceDefinition {
-        group: GROUP.to_owned(),
-        definition_id: id.to_owned(),
+        group: group.to_owned(),
+        definition_id: "instance".to_owned(),
         instance_data: Value::Null,
     }
 }
 
-#[tokio::test]
-async fn create_waits_for_a_row_whose_provider_is_starting() {
-    let root = Ctx::root().unwrap();
-    let provided = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let activated = Arc::new(Notify::new());
-    let _provider = root.plugin(Provider {
-        provided: provided.clone(),
-        release: release.clone(),
-    });
-    tokio::time::timeout(SETTLED, provided.notified())
-        .await
-        .expect("the provider provides before create starts");
+fn state(root: &Ctx, name: &str) -> Option<FiberState> {
+    root.diagnostics()
+        .plugins
+        .iter()
+        .find(|plugin| plugin.name == name)
+        .map(|plugin| plugin.state)
+}
 
-    let mut builtins = Modules::new();
-    let start = activated.clone();
-    builtins
-        .builtins
-        .register_with::<Value, _, _>("HeldRow", move |_, _| {
-            Ok(Held {
-                activated: start.clone(),
-            })
-        });
-    let loader = install(&root, builtins, "HeldRow", "HeldRow").await;
-    let session_loader = session_loader(loader, &root, SETTLED, CancellationToken::new());
-    let creating = tokio::spawn({
-        let session_loader = session_loader.clone();
-        async move { session_loader.create(definition("held")).await }
-    });
-
+async fn wait_state(root: &Ctx, name: &str, wanted: FiberState) {
     tokio::time::timeout(SETTLED, async {
-        loop {
-            if creating.is_finished()
-                || root
-                    .diagnostics()
-                    .plugins
-                    .iter()
-                    .any(|plugin| plugin.name == "HeldRow")
-            {
-                break;
-            }
+        while state(root, name) != Some(wanted) {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("create reaches the held row");
+    .unwrap_or_else(|_| panic!("{name} never reached {wanted:?}"));
+}
 
-    let mut creating = creating;
-    for _ in 0..32 {
-        tokio::select! {
-            biased;
-            result = &mut creating => match result {
-                Ok(Ok(instance)) => panic!(
-                    "create returned the instance {} while the row could not start",
-                    instance.instance_id
-                ),
-                Ok(Err(error)) => {
-                    panic!("create returned while the row could not start: {error:?}")
-                }
-                Err(error) => panic!("create task failed: {error:?}"),
-            },
-            _ = tokio::task::yield_now() => {}
+async fn wait_service_gone<T: Send + Sync + 'static>(root: &Ctx, key: &Key<T>) {
+    tokio::time::timeout(SETTLED, async {
+        while root.get_at(key).is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the row's service is withdrawn");
+}
+
+async fn wait_plugin_gone(root: &Ctx, name: &str) {
+    tokio::time::timeout(SETTLED, async {
+        while root
+            .diagnostics()
+            .plugins
+            .iter()
+            .any(|plugin| plugin.name == name && plugin.state != FiberState::Disposed)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the row's fiber is gone");
+}
+
+fn spawn_create(session: &Arc<SessionLoader>, group: &str) -> tokio::task::JoinHandle<Created> {
+    tokio::spawn({
+        let session = session.clone();
+        let definition = definition(group);
+        async move { session.create(definition).await }
+    })
+}
+
+async fn abort_on_next_round(session: &Arc<SessionLoader>, row: &mut mpsc::UnboundedReceiver<()>) {
+    let mut abandoned = Box::pin(session.create(definition("AbandonRows")));
+    let _ = abandoned.as_mut().now_or_never();
+    assert_eq!(
+        tokio::time::timeout(SETTLED, row.recv()).await,
+        Ok(Some(()))
+    );
+    let _ = abandoned.as_mut().now_or_never();
+    drop(abandoned);
+}
+
+struct Stage {
+    root: Ctx,
+    session: Arc<SessionLoader>,
+    support: rutis::host::FiberView,
+    support_rx: mpsc::UnboundedReceiver<usize>,
+    a_rx: mpsc::UnboundedReceiver<usize>,
+    b_rx: mpsc::UnboundedReceiver<()>,
+    h_rx: mpsc::UnboundedReceiver<()>,
+    first: Arc<Notify>,
+    second: Arc<Notify>,
+    a_gate: Arc<Notify>,
+    b_gate: Arc<Notify>,
+    group: &'static str,
+    a_name: &'static str,
+}
+
+impl Stage {
+    async fn new(target: &'static str, held: Option<bool>) -> Self {
+        let root = Ctx::root().unwrap();
+        let (support_tx, support_rx) = mpsc::unbounded_channel::<usize>();
+        let first = Arc::new(Notify::new());
+        let second = Arc::new(Notify::new());
+        let support = root.plugin(Support {
+            runs: AtomicUsize::new(0),
+            started: support_tx,
+            first: first.clone(),
+            second: second.clone(),
+        });
+        let (a_tx, a_rx) = mpsc::unbounded_channel::<usize>();
+        let a_gate = Arc::new(Notify::new());
+        let (b_tx, b_rx) = mpsc::unbounded_channel::<()>();
+        let b_gate = Arc::new(Notify::new());
+        let (h_tx, h_rx) = mpsc::unbounded_channel::<()>();
+        let h_gate = Arc::new(Notify::new());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let mut builtins = Modules::new();
+        let a_name = match held {
+            Some(fail) => {
+                let gate = a_gate.clone();
+                let runs = runs.clone();
+                let started = a_tx.clone();
+                builtins
+                    .builtins
+                    .register_with::<Value, _, _>("HeldRow", move |_, _| {
+                        Ok(HeldRow {
+                            runs: runs.clone(),
+                            started: started.clone(),
+                            gate: gate.clone(),
+                            fail,
+                        })
+                    });
+                "HeldRow"
+            }
+            None => {
+                let gate = a_gate.clone();
+                let runs = runs.clone();
+                let started = a_tx.clone();
+                builtins
+                    .builtins
+                    .register_with::<Value, _, _>("RowA", move |_, _| {
+                        Ok(RowA {
+                            runs: runs.clone(),
+                            started: started.clone(),
+                            gate: gate.clone(),
+                        })
+                    });
+                "RowA"
+            }
+        };
+        let b_started = b_tx.clone();
+        let b_row_gate = b_gate.clone();
+        builtins
+            .builtins
+            .register_with::<Value, _, _>("RowB", move |_, _| {
+                Ok(RowB {
+                    started: b_started.clone(),
+                    gate: b_row_gate.clone(),
+                })
+            });
+        let h_started = h_tx.clone();
+        let h_row_gate = h_gate.clone();
+        builtins
+            .builtins
+            .register_with::<Value, _, _>("RowH", move |_, _| {
+                Ok(RowH {
+                    started: h_started.clone(),
+                    gate: h_row_gate.clone(),
+                })
+            });
+        let loader = install(
+            &root,
+            builtins,
+            vec![
+                group(target, &[a_name, "RowB"]),
+                group("AbandonRows", &["RowH"]),
+            ],
+        )
+        .await;
+        let session = session_loader(
+            loader,
+            &root,
+            &[target, "AbandonRows"],
+            LONG,
+            CancellationToken::new(),
+        );
+        Self {
+            root,
+            session,
+            support,
+            support_rx,
+            a_rx,
+            b_rx,
+            h_rx,
+            first,
+            second,
+            a_gate,
+            b_gate,
+            group: target,
+            a_name,
         }
     }
 
-    release.notify_one();
-    let instance = tokio::time::timeout(SETTLED, creating)
+    async fn reach_wait(&mut self) -> tokio::task::JoinHandle<Created> {
+        let creating = spawn_create(&self.session, self.group);
+        assert_eq!(
+            tokio::time::timeout(SETTLED, self.support_rx.recv()).await,
+            Ok(Some(1))
+        );
+        self.first.notify_one();
+        assert_eq!(
+            tokio::time::timeout(SETTLED, self.a_rx.recv()).await,
+            Ok(Some(1))
+        );
+        self.a_gate.notify_one();
+        assert_eq!(
+            tokio::time::timeout(SETTLED, self.b_rx.recv()).await,
+            Ok(Some(()))
+        );
+        wait_state(&self.root, self.a_name, FiberState::Active).await;
+
+        let restarting = tokio::spawn({
+            let support = self.support.clone();
+            async move { support.restart().await }
+        });
+        assert_eq!(
+            tokio::time::timeout(SETTLED, self.support_rx.recv()).await,
+            Ok(Some(2))
+        );
+        self.second.notify_one();
+        tokio::time::timeout(SETTLED, restarting)
+            .await
+            .expect("the provider restarts")
+            .expect("the restart did not panic")
+            .expect("the provider is running");
+        assert_eq!(
+            tokio::time::timeout(SETTLED, self.a_rx.recv()).await,
+            Ok(Some(2))
+        );
+
+        abort_on_next_round(&self.session, &mut self.h_rx).await;
+        self.b_gate.notify_one();
+        // The loader walks its rows in HashMap order, so the create may be
+        // waiting on either row when RowA is released; a few turns let it
+        // observe RowB before RowA is released.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        creating
+    }
+}
+
+#[tokio::test]
+async fn a_starting_row_is_waited_for_when_nothing_is_missing() {
+    // Each turn gets a new loader; ten turns make the hash order practically
+    // certain to hit the order that exposes a snapshot-based refusal.
+    for _ in 0..SCENARIOS {
+        let mut stage = Stage::new("WaitRows", None).await;
+        let creating = stage.reach_wait().await;
+        stage.a_gate.notify_one();
+        let instance = tokio::time::timeout(SETTLED, creating)
+            .await
+            .expect("create returns once RowA starts")
+            .expect("create did not panic")
+            .expect("the instance is kept");
+        assert_eq!(state(&stage.root, "RowA"), Some(FiberState::Active));
+        assert_eq!(state(&stage.root, "RowB"), Some(FiberState::Active));
+        stage
+            .session
+            .remove(instance)
+            .await
+            .expect("the instance is removed");
+        stage.root.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_row_that_fails_while_the_group_is_starting_is_refused() {
+    let mut stage = Stage::new("FailingRow", Some(true)).await;
+    let creating = stage.reach_wait().await;
+    stage.a_gate.notify_one();
+    let error = match tokio::time::timeout(SETTLED, creating)
         .await
-        .expect("create returns once the row starts")
-        .expect("create did not panic");
-    let instance = match instance {
-        Ok(instance) => instance,
-        Err(error) => panic!("the held instance is kept: {error:?}"),
+        .expect("the failed row ends the wait")
+        .expect("create did not panic")
+    {
+        Ok(instance) => panic!("the row did not fail: {}", instance.instance_id),
+        Err(error) => error,
     };
-    tokio::time::timeout(SETTLED, activated.notified())
+    assert!(
+        matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("Failed"))
+            || matches!(&error, SessionInstanceError::Cleanup(reason) if reason.contains("failed on purpose")),
+        "{error:?}"
+    );
+    wait_service_gone(&stage.root, &Key::<HeldService>::of()).await;
+    wait_plugin_gone(&stage.root, "HeldRow").await;
+    stage.root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_row_whose_provider_is_starting_is_refused_at_once() {
+    let root = Ctx::root().unwrap();
+    let (support_tx, mut support_rx) = mpsc::unbounded_channel();
+    let _support = root.plugin(Support {
+        runs: AtomicUsize::new(0),
+        started: support_tx,
+        first: Arc::new(Notify::new()),
+        second: Arc::new(Notify::new()),
+    });
+    assert_eq!(
+        tokio::time::timeout(SETTLED, support_rx.recv()).await,
+        Ok(Some(1))
+    );
+    let mut builtins = Modules::new();
+    builtins
+        .builtins
+        .register_with::<Value, _, _>("Waits", |_, _| Ok(Waits));
+    let loader = install(&root, builtins, vec![group("ProviderStarting", &["Waits"])]).await;
+    let session = session_loader(
+        loader,
+        &root,
+        &["ProviderStarting"],
+        LONG,
+        CancellationToken::new(),
+    );
+    let error = match tokio::time::timeout(SETTLED, session.create(definition("ProviderStarting")))
         .await
-        .expect("the row became active");
-    session_loader
-        .remove(instance)
+        .expect("a starting provider is refused without waiting")
+    {
+        Ok(instance) => panic!("the row is not ready: {}", instance.instance_id),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, SessionInstanceError::NotReady(_)),
+        "{error:?}"
+    );
+    root.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_row_with_a_missing_and_a_starting_dependency_is_refused_at_once() {
+    let root = Ctx::root().unwrap();
+    let (support_tx, mut support_rx) = mpsc::unbounded_channel();
+    let _support = root.plugin(Support {
+        runs: AtomicUsize::new(0),
+        started: support_tx,
+        first: Arc::new(Notify::new()),
+        second: Arc::new(Notify::new()),
+    });
+    assert_eq!(
+        tokio::time::timeout(SETTLED, support_rx.recv()).await,
+        Ok(Some(1))
+    );
+    let mut builtins = Modules::new();
+    builtins
+        .builtins
+        .register_with::<Value, _, _>("WaitsTwo", |_, _| Ok(WaitsTwo));
+    let loader = install(&root, builtins, vec![group("TwoDeps", &["WaitsTwo"])]).await;
+    let session = session_loader(loader, &root, &["TwoDeps"], LONG, CancellationToken::new());
+    let error = match tokio::time::timeout(SETTLED, session.create(definition("TwoDeps")))
         .await
-        .expect("the kept instance is removed cleanly");
+        .expect("an unmet dependency is refused without waiting")
+    {
+        Ok(instance) => panic!("the row is not ready: {}", instance.instance_id),
+        Err(error) => error,
+    };
+    assert!(
+        matches!(&error, SessionInstanceError::NotReady(_)),
+        "{error:?}"
+    );
+    root.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -206,14 +586,20 @@ async fn a_failed_row_is_refused_at_once() {
     let mut builtins = Modules::new();
     builtins
         .builtins
-        .register_with::<Value, _, _>("FailedRow", |_, _| Ok(Failed));
-    let loader = install(&root, builtins, "FailedRow", "FailedRow").await;
-    let session_loader = session_loader(loader, &root, SETTLED, CancellationToken::new());
-    let error = match tokio::time::timeout(SETTLED, session_loader.create(definition("failed")))
+        .register_with::<Value, _, _>("Failed", |_, _| Ok(Failed));
+    let loader = install(&root, builtins, vec![group("FailedRow", &["Failed"])]).await;
+    let session = session_loader(
+        loader,
+        &root,
+        &["FailedRow"],
+        LONG,
+        CancellationToken::new(),
+    );
+    let error = match tokio::time::timeout(SETTLED, session.create(definition("FailedRow")))
         .await
         .expect("a failed row is refused without waiting")
     {
-        Ok(instance) => panic!("a failed row is not ready: {}", instance.instance_id),
+        Ok(instance) => panic!("the row is not ready: {}", instance.instance_id),
         Err(error) => error,
     };
     assert!(
@@ -221,69 +607,5 @@ async fn a_failed_row_is_refused_at_once() {
             || matches!(&error, SessionInstanceError::Cleanup(reason) if reason.contains("failed on purpose")),
         "{error:?}"
     );
-}
-
-#[tokio::test]
-async fn a_row_whose_provider_is_missing_is_refused_at_once() {
-    let root = Ctx::root().unwrap();
-    let mut builtins = Modules::new();
-    builtins
-        .builtins
-        .register_with::<Value, _, _>("MissingRow", |_, _| Ok(Missing));
-    let loader = install(&root, builtins, "MissingRow", "MissingRow").await;
-    let session_loader = session_loader(loader, &root, LONG, CancellationToken::new());
-    let error = match tokio::time::timeout(SETTLED, session_loader.create(definition("missing")))
-        .await
-        .expect("a row waiting for a missing provider is refused without waiting")
-    {
-        Ok(instance) => panic!(
-            "a row with a missing provider is not ready: {}",
-            instance.instance_id
-        ),
-        Err(error) => error,
-    };
-    assert!(
-        matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("service missing")),
-        "{error:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_closing_session_ends_the_wait_at_once() {
-    let root = Ctx::root().unwrap();
-    let provided = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let _provider = root.plugin(Provider {
-        provided: provided.clone(),
-        release: release.clone(),
-    });
-    tokio::time::timeout(SETTLED, provided.notified())
-        .await
-        .expect("the provider provides before create starts");
-    let mut builtins = Modules::new();
-    builtins
-        .builtins
-        .register_with::<Value, _, _>("HeldRow", |_, _| {
-            Ok(Held {
-                activated: Arc::new(Notify::new()),
-            })
-        });
-    let loader = install(&root, builtins, "HeldRow", "HeldRow").await;
-    let closing = CancellationToken::new();
-    let session_loader = session_loader(loader, &root, SETTLED, closing.clone());
-    closing.cancel();
-    let error = match tokio::time::timeout(SETTLED, session_loader.create(definition("closing")))
-        .await
-        .expect("a closing session ends the wait without waiting")
-    {
-        Ok(instance) => panic!(
-            "a closing session does not keep a new instance: {}",
-            instance.instance_id
-        ),
-        Err(error) => error,
-    };
-    assert!(
-        matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("session closing")),
-        "{error:?}"
-    );
+    root.shutdown().await.unwrap();
 }

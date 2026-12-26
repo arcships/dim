@@ -1,5 +1,7 @@
 use crate::*;
+use SessionInstanceError::NotReady;
 use rutis::Ctx;
+use rutis::host::diagnostics::DependencyStatus;
 use rutis::host::{CtxHost, FiberState, FiberView, InstanceId, Key, Snapshot};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
@@ -112,36 +114,22 @@ impl SessionLoader {
         let instance = SessionInstance {
             instance_id: created.plugin.0,
         };
+        let mut undelivered = Undelivered {
+            instances: &self.instances,
+            instance: Some(instance.instance_id),
+        };
         self.instances
             .lock()
             .unwrap()
-            .insert(instance.instance_id, created.view);
-        if self.extension_groups.contains(&group) {
-            let deadline = tokio::time::Instant::now() + self.startup_timeout;
-            for (row, state) in &created.report {
-                if matches!(state, rutis_loader::edit::InstanceResult::Active) {
-                    continue;
-                }
-                let view = if matches!(state, rutis_loader::edit::InstanceResult::Waiting) {
-                    created
-                        .rows
-                        .iter()
-                        .find(|(id, _)| id == row)
-                        .map(|(_, view)| view)
-                } else {
-                    None
-                };
-                let Some(view) = view else {
-                    self.remove(instance).await?;
-                    return Err(SessionInstanceError::NotReady(format!("{row}: {state:?}")));
-                };
-                if let Err(error) = settled(row, view, &self.closing, &self.anchor, deadline).await
-                {
-                    self.remove(instance).await?;
-                    return Err(error);
-                }
-            }
+            .insert(instance.instance_id, created.view.clone());
+        if self.extension_groups.contains(&group)
+            && let Err(error) =
+                deliver(self.startup_timeout, &self.closing, &self.anchor, &created).await
+        {
+            self.remove(instance).await?;
+            return Err(error);
         }
+        undelivered.instance = None;
         Ok(instance)
     }
 
@@ -167,39 +155,81 @@ impl SessionLoader {
     }
 }
 
-async fn settled(
-    row: &str,
-    view: &FiberView,
+async fn deliver(
+    startup_timeout: Duration,
     closing: &CancellationToken,
     anchor: &Ctx,
-    deadline: tokio::time::Instant,
+    created: &rutis_loader::edit::Instance,
 ) -> std::result::Result<(), SessionInstanceError> {
-    let anchor_stopped = anchor.cancellation_token();
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let running = view.running(remaining);
-    tokio::pin!(running);
-    let mut states = view.watch();
-    let reason = tokio::select! {
+    for (row, state) in &created.report {
+        let handled = created.rows.iter().any(|(id, _)| id == row);
+        if !matches!(state, rutis_loader::edit::InstanceResult::Active)
+            && !(handled && matches!(state, rutis_loader::edit::InstanceResult::Waiting))
+        {
+            return Err(NotReady(format!("{row}: {state:?}")));
+        }
+    }
+    let session = anchor.cancellation_token();
+    tokio::select! {
         biased;
-        _ = closing.cancelled() => "session closing".to_owned(),
-        _ = anchor_stopped.cancelled() => "session closing".to_owned(),
-        state = stopped(&mut states) => state.to_owned(),
-        result = &mut running => match result {
-            Ok(()) => return Ok(()),
-            Err(error) => error.to_string(),
-        },
-    };
-    Err(SessionInstanceError::NotReady(format!("{row}: {reason}")))
+        _ = closing.cancelled() => Err(NotReady("session closing".into())),
+        _ = session.cancelled() => Err(NotReady("session closing".into())),
+        _ = tokio::time::sleep(startup_timeout) => Err(NotReady("startup timeout".into())),
+        outcome = settle(created, anchor) => outcome,
+    }
 }
 
-async fn stopped(states: &mut tokio::sync::watch::Receiver<Snapshot>) -> &'static str {
+async fn settle(
+    created: &rutis_loader::edit::Instance,
+    anchor: &Ctx,
+) -> std::result::Result<(), SessionInstanceError> {
     loop {
-        let state = states.borrow_and_update().state;
-        if state == FiberState::Disposed {
-            return "disposed before it settled";
+        let mut diagnostics = None;
+        let mut waiting: Option<tokio::sync::watch::Receiver<Snapshot>> = None;
+        for (row, view) in &created.rows {
+            let mut states = view.watch();
+            let state = states.borrow_and_update().state;
+            match state {
+                FiberState::Active => continue,
+                FiberState::Pending | FiberState::Loading => {}
+                _ => return Err(NotReady(format!("{row}: {state:?}"))),
+            }
+            let diagnostics = diagnostics.get_or_insert_with(|| anchor.diagnostics());
+            let unmet = diagnostics
+                .plugins
+                .iter()
+                .find(|plugin| plugin.id == view.id)
+                .is_some_and(|plugin| {
+                    plugin
+                        .injects
+                        .iter()
+                        .any(|dependency| dependency.status != DependencyStatus::Ready)
+                });
+            if unmet {
+                return Err(NotReady(format!("{row}: {state:?}")));
+            }
+            if waiting.is_none() {
+                waiting = Some(states);
+            }
         }
-        if states.changed().await.is_err() {
-            return "disposed before it settled";
+        let mut states = match waiting {
+            Some(states) => states,
+            None => return Ok(()),
+        };
+        let _ = states.changed().await;
+    }
+}
+
+struct Undelivered<'a> {
+    instances: &'a Mutex<std::collections::HashMap<u64, FiberView>>,
+    instance: Option<u64>,
+}
+impl Drop for Undelivered<'_> {
+    fn drop(&mut self) {
+        if let Some(instance) = self.instance.take()
+            && let Some(view) = self.instances.lock().unwrap().remove(&instance)
+        {
+            drop(view.shutdown());
         }
     }
 }
@@ -262,48 +292,134 @@ impl PublicService for SessionConfig {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
     use rutis::Plugin;
+    use rutis_loader::edit::{Instance, InstanceResult};
+    use tokio::sync::Notify;
+
+    const SETTLED: Duration = Duration::from_secs(10);
+    const LONG: Duration = Duration::from_secs(3600);
+
+    struct HeldService;
 
     struct Ready;
     impl Plugin for Ready {
         type Deps = ();
         fn name(&self) -> &str {
-            "test.ready"
+            "test.group"
         }
         async fn apply(&self, _: &Ctx, (): Self::Deps) -> rutis::Result {
             Ok(())
         }
     }
 
+    struct Held {
+        gate: Arc<Notify>,
+        started: Arc<Notify>,
+    }
+    impl Plugin for Held {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "test.held"
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            ctx.provide_at(Key::<HeldService>::of(), Arc::new(HeldService))?;
+            self.started.notify_one();
+            tokio::select! {
+                _ = self.gate.notified() => Ok(()),
+                _ = ctx.cancelled() => Ok(()),
+            }
+        }
+    }
+
+    struct WithChild {
+        gate: Arc<Notify>,
+        started: Arc<Notify>,
+    }
+    impl Plugin for WithChild {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "test.child-group"
+        }
+        async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
+            ctx.plugin(Held {
+                gate: self.gate.clone(),
+                started: self.started.clone(),
+            });
+            Ok(())
+        }
+    }
+
+    fn instance(group: &FiberView, row: &FiberView) -> Instance {
+        Instance {
+            plugin: group.id,
+            view: group.clone(),
+            report: vec![("row".to_owned(), InstanceResult::Waiting)],
+            rows: vec![("row".to_owned(), row.clone())],
+        }
+    }
+
     #[tokio::test]
-    async fn a_disposed_row_is_refused_at_once() {
+    async fn deliver_stops_when_the_session_closes() {
         let root = Ctx::root().unwrap();
-        let view = root.plugin(Ready);
-        crate::wait_active(
-            &root,
-            std::slice::from_ref(&view),
-            Duration::from_secs(10),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
-        view.shutdown().await.unwrap();
-        let error = tokio::time::timeout(
-            Duration::from_secs(5),
-            settled(
-                "test.ready",
-                &view,
-                &CancellationToken::new(),
-                &root,
-                tokio::time::Instant::now() + Duration::from_secs(3600),
-            ),
-        )
-        .await
-        .expect("a disposed row is refused without waiting")
-        .expect_err("a disposed row is not ready");
+        let group = root.plugin(Ready);
+        let gate = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        let row = root.plugin(Held {
+            gate: gate.clone(),
+            started: started.clone(),
+        });
+        tokio::time::timeout(SETTLED, started.notified())
+            .await
+            .expect("the row starts");
+        let created = instance(&group, &row);
+        let closing = CancellationToken::new();
+        let mut delivery = Box::pin(deliver(LONG, &closing, &root, &created));
+        assert!(delivery.as_mut().now_or_never().is_none(), "deliver waits");
+        closing.cancel();
+        let error = tokio::time::timeout(SETTLED, delivery)
+            .await
+            .expect("the closing session ends the wait")
+            .expect_err("the session is closing");
         assert!(
-            matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("disposed")),
+            matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("session closing")),
             "{error:?}"
         );
+        gate.notify_one();
+        row.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_an_undelivered_instance_shuts_it_down() {
+        let root = Ctx::root().unwrap();
+        let gate = Arc::new(Notify::new());
+        let started = Arc::new(Notify::new());
+        let group = root.plugin(WithChild {
+            gate: gate.clone(),
+            started: started.clone(),
+        });
+        tokio::time::timeout(SETTLED, started.notified())
+            .await
+            .expect("the child starts");
+        let instances = Mutex::new(std::collections::HashMap::from([(1, group.clone())]));
+        let guard = Undelivered {
+            instances: &instances,
+            instance: Some(1),
+        };
+        drop(guard);
+        assert!(
+            instances.lock().unwrap().is_empty(),
+            "the instance is forgotten"
+        );
+        tokio::time::timeout(SETTLED, async {
+            while group.state().state != FiberState::Disposed {
+                tokio::task::yield_now().await;
+            }
+            while root.get_at(&Key::<HeldService>::of()).is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the dropped instance is shut down");
     }
 }
