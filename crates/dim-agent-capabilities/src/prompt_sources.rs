@@ -534,6 +534,7 @@ pub(crate) struct InstructionStamp {
     pub turn_adoption: bool,
     pub dedupes_user: bool,
     pub project_open_at_read: bool,
+    pub project_token_open_at_read: bool,
     pub owed: u64,
 }
 
@@ -558,6 +559,7 @@ pub(crate) struct InstructionAdmission {
     pub gate: InstructionGate,
     pub start_seq: u64,
     pub project_open_at_read: bool,
+    pub project_token_open_at_read: bool,
     pub turn_adoption: bool,
     pub owed: u64,
 }
@@ -1469,6 +1471,7 @@ impl Sources {
             gate,
             start_seq,
             project_open_at_read,
+            project_token_open_at_read,
             turn_adoption,
             owed,
         } = admission;
@@ -1480,6 +1483,8 @@ impl Sources {
             turn_adoption,
             dedupes_user: false,
             project_open_at_read: source == InstructionSource::User && project_open_at_read,
+            project_token_open_at_read: source == InstructionSource::User
+                && project_token_open_at_read,
             owed,
         };
         if stamp.gate.mode == InstructionMode::Off {
@@ -1621,6 +1626,7 @@ impl LoadPrompt for Sources {
                                 gate,
                                 start_seq: 0,
                                 project_open_at_read,
+                                project_token_open_at_read: project_open_at_read,
                                 turn_adoption: false,
                                 owed: 0,
                             },

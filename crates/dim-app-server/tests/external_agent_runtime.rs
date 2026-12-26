@@ -5201,6 +5201,7 @@ async fn external_agent_own_session_reopens_project_source_and_delivers_once() {
     let turns = wait_for_recorded_turns(&state, 3).await;
     let turn3 = turn_input_text(&turns[2]);
     assert!(turn3.contains("PROJECT_RULE_V2"), "{turn3}");
+    assert_eq!(turn3.matches("PROJECT_RULE_V2").count(), 1, "{turn3}");
     assert!(
         !rule_revoked_in_text(
             &turn3,
@@ -5376,6 +5377,7 @@ async fn external_agent_member_reopens_after_parent_project_reopen() {
     let turns = wait_for_recorded_turns(&state, 2).await;
     let turn2 = turn_input_text(&turns[1]);
     assert!(turn2.contains("PROJECT_RULE_V1"), "{turn2}");
+    assert_eq!(turn2.matches("PROJECT_RULE_V1").count(), 1, "{turn2}");
     assert!(
         !rule_revoked_in_text(
             &turn2,

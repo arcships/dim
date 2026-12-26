@@ -214,8 +214,8 @@ struct PromptState {
     pending: BTreeMap<String, Pending>,
     instructions: [SourceMeta; 2],
     turn_pin: Option<(String, TurnPin)>,
-    user_owed: [u64; 2],
-    user_paid: [u64; 2],
+    read_owed: [u64; 2],
+    read_paid: [u64; 2],
 }
 
 pub struct Prompt {
@@ -315,7 +315,7 @@ impl Prompt {
             && (turn_adoption || !pin.reenabled(source))
     }
 
-    fn admission_blocked_by_reenable(
+    fn source_read_reenabled(
         state: &PromptState,
         source: InstructionSource,
         gate: &InstructionGate,
@@ -349,14 +349,16 @@ impl Prompt {
             return Ok(None);
         }
         if !Self::instruction_admitted_locked(&state, source, &gate, turn_adoption) {
-            if Self::admission_blocked_by_reenable(&state, source, &gate, turn_adoption) {
+            if Self::source_read_reenabled(&state, source, &gate, turn_adoption) {
                 let index = source.index();
-                state.user_owed[index] = state.user_owed[index].wrapping_add(1);
+                state.read_owed[index] = state.read_owed[index].wrapping_add(1);
             }
             return Ok(None);
         }
-        let owed = state.user_owed[source.index()];
+        let owed = state.read_owed[source.index()];
         let project_open_at_read = project_open(&state, &gate.tokens);
+        let project_token_open_at_read =
+            !gate.tokens.lock().unwrap()[InstructionSource::Project.index()].is_cancelled();
         let start_seq = if root_branch_scope {
             let meta = &mut state.instructions[source.index()];
             meta.next_seq += 1;
@@ -368,6 +370,7 @@ impl Prompt {
             gate,
             start_seq,
             project_open_at_read,
+            project_token_open_at_read,
             turn_adoption,
             owed,
         }))
@@ -394,7 +397,11 @@ impl Prompt {
         if stamp.source != InstructionSource::User {
             return true;
         }
-        if !stamp.project_open_at_read && project_open(state, &stamp.gate.tokens) {
+        let token_open_now =
+            !stamp.gate.tokens.lock().unwrap()[InstructionSource::Project.index()].is_cancelled();
+        if (!stamp.project_open_at_read && project_open(state, &stamp.gate.tokens))
+            || (!stamp.project_token_open_at_read && token_open_now)
+        {
             return false;
         }
         stamp.turn_adoption
@@ -419,14 +426,9 @@ impl Prompt {
             .map(|(stamp, _)| stamp.gate.order.read().unwrap());
         let mut current = true;
         for (stamp, root_scope) in accepted_stamps {
-            if Self::validate_instruction_stamp_locked(&state, stamp, *root_scope) {
-                continue;
+            if !Self::accept_instruction_stamp(&mut state, stamp, *root_scope) {
+                current = false;
             }
-            if Self::instruction_read_dropped(&state, stamp) {
-                let index = stamp.source.index();
-                state.user_owed[index] = state.user_owed[index].wrapping_add(1);
-            }
-            current = false;
         }
         if !current {
             *retry_stale = true;
@@ -470,11 +472,7 @@ impl Prompt {
                 LoadedValue::Instruction(None) => {}
                 LoadedValue::Instruction(Some(InstructionLoad { entry, stamp })) => {
                     let root_scope = is_root_branch_scope(&target.scope);
-                    if !Self::validate_instruction_stamp_locked(state, stamp, root_scope) {
-                        if Self::instruction_read_dropped(state, stamp) {
-                            let index = stamp.source.index();
-                            state.user_owed[index] = state.user_owed[index].wrapping_add(1);
-                        }
+                    if !Self::accept_instruction_stamp(state, stamp, root_scope) {
                         continue;
                     }
                     if stamp.gate.mode == InstructionMode::Off && root_scope {
@@ -513,6 +511,21 @@ impl Prompt {
         Self::record_instruction_stamps_locked(&mut state, accepted, false);
     }
 
+    fn accept_instruction_stamp(
+        state: &mut PromptState,
+        stamp: &InstructionStamp,
+        root_scope: bool,
+    ) -> bool {
+        if Self::validate_instruction_stamp_locked(state, stamp, root_scope) {
+            return true;
+        }
+        if Self::instruction_read_dropped(state, stamp) {
+            let index = stamp.source.index();
+            state.read_owed[index] = state.read_owed[index].wrapping_add(1);
+        }
+        false
+    }
+
     fn record_instruction_stamps_locked(
         state: &mut PromptState,
         accepted: &[(InstructionStamp, bool)],
@@ -521,13 +534,16 @@ impl Prompt {
         if state.closed {
             return;
         }
+        let mut valid = Vec::with_capacity(accepted.len());
         for (stamp, root_scope) in accepted {
-            if !*root_scope || !Self::validate_instruction_stamp_locked(state, stamp, true) {
-                continue;
+            if *root_scope && Self::accept_instruction_stamp(state, stamp, true) {
+                valid.push(stamp);
             }
+        }
+        for stamp in valid {
             let index = stamp.source.index();
-            state.user_paid[index] = state.user_paid[index].max(stamp.owed);
-            let settled = &mut state.instructions[stamp.source.index()].settled_seq;
+            state.read_paid[index] = state.read_paid[index].max(stamp.owed);
+            let settled = &mut state.instructions[index].settled_seq;
             *settled = (*settled).max(stamp.start_seq);
             if advance_user && stamp.gate.mode == InstructionMode::Auto && stamp.dedupes_user {
                 let user = &mut state.instructions[InstructionSource::User.index()];
@@ -1102,28 +1118,30 @@ impl Prompt {
     }
 
     fn instruction_read_dropped_by_reenable(state: &PromptState, stamp: &InstructionStamp) -> bool {
+        if Self::source_read_reenabled(state, stamp.source, &stamp.gate, stamp.turn_adoption) {
+            return true;
+        }
         let index = stamp.source.index();
         let Some((_, pin)) = state.turn_pin.as_ref() else {
             return false;
         };
-        if stamp.gate.mode != InstructionMode::Auto
-            || stamp.gate.off_token.is_cancelled()
-            || stamp.turn_adoption
-        {
-            return false;
-        }
-        if stamp.source == InstructionSource::User && pin.reenabled(InstructionSource::Project) {
-            return true;
-        }
-        pin.mode(stamp.source) == InstructionMode::Auto
-            && pin.generation(stamp.source) == stamp.gate.generations[index]
-            && pin.reenabled(stamp.source)
+        stamp.source == InstructionSource::User
+            && stamp.gate.mode == InstructionMode::Auto
+            && !stamp.gate.off_token.is_cancelled()
+            && !stamp.turn_adoption
+            && pin.mode(InstructionSource::User) == InstructionMode::Auto
+            && pin.generation(InstructionSource::User) == stamp.gate.generations[index]
+            && pin.reenabled(InstructionSource::Project)
     }
 
     fn user_read_dropped_by_rule3(state: &PromptState, stamp: &InstructionStamp) -> bool {
-        stamp.source == InstructionSource::User
-            && !stamp.project_open_at_read
-            && project_open(state, &stamp.gate.tokens)
+        if stamp.source != InstructionSource::User {
+            return false;
+        }
+        let token_open_now =
+            !stamp.gate.tokens.lock().unwrap()[InstructionSource::Project.index()].is_cancelled();
+        (!stamp.project_open_at_read && project_open(state, &stamp.gate.tokens))
+            || (!stamp.project_token_open_at_read && token_open_now)
     }
 
     fn instruction_read_dropped(state: &PromptState, stamp: &InstructionStamp) -> bool {
@@ -1134,7 +1152,7 @@ impl Prompt {
     fn instruction_read_due(state: &PromptState, pin: &TurnPin, source: InstructionSource) -> bool {
         let index = source.index();
         pin.reenable[index]
-            || (state.user_owed[index] > state.user_paid[index]
+            || (state.read_owed[index] > state.read_paid[index]
                 && pin.mode(source) == InstructionMode::Auto)
     }
 
@@ -2244,11 +2262,7 @@ pub(crate) async fn configure_periodic(
             let entry = match &value {
                 LoadedValue::Plain(entry) => entry.as_ref(),
                 LoadedValue::Instruction(Some(loaded)) => {
-                    if !Prompt::validate_instruction_stamp_locked(&state, &loaded.stamp, true) {
-                        if Prompt::instruction_read_dropped(&state, &loaded.stamp) {
-                            let index = loaded.stamp.source.index();
-                            state.user_owed[index] = state.user_owed[index].wrapping_add(1);
-                        }
+                    if !Prompt::accept_instruction_stamp(&mut state, &loaded.stamp, true) {
                         continue;
                     }
                     loaded.entry.as_ref()
@@ -2335,7 +2349,7 @@ pub async fn initial_completion(prompt: &Prompt) -> Result<()> {
 
 pub(crate) fn instruction_read_owed(prompt: &Prompt) -> [bool; 2] {
     let state = prompt.state.lock().unwrap();
-    std::array::from_fn(|index| state.user_owed[index] > state.user_paid[index])
+    std::array::from_fn(|index| state.read_owed[index] > state.read_paid[index])
 }
 
 pub fn snapshot(prompt: &Prompt) -> crate::prompt_state::PromptSnapshot {
