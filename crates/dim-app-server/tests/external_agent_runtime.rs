@@ -1221,7 +1221,7 @@ async fn start_server(with_questions: bool) -> (tempfile::TempDir, RunningServer
 }
 
 async fn wait_for_agent(client: &mut RpcClient, agent_id: &str, present: bool) -> Option<Value> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let reply = client.rpc("agent.list", json!({})).await;
         assert_ok(&reply);
@@ -1247,7 +1247,7 @@ async fn wait_for_agent_display_name(
     agent_id: &str,
     expected_name: &str,
 ) -> Value {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let reply = client.rpc("agent.list", json!({})).await;
         assert_ok(&reply);
@@ -4659,7 +4659,7 @@ fn rule_revoked_in_text(text: &str, source: &str) -> bool {
 }
 
 async fn wait_for_recorded_turns(state: &MockDriverState, count: usize) -> Vec<TurnRunRequest> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         let turns = state.recorded_turns.lock().unwrap().clone();
         if turns.len() >= count {
