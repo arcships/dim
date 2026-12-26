@@ -17574,6 +17574,7 @@ mod tests {
             let reports = |strict_workspace| {
                 Update::IsolationBackend(Ok(SandboxBackend {
                     unavailable: None,
+                    write_only: None,
                     strict_workspace,
                 }))
             };
@@ -17590,6 +17591,7 @@ mod tests {
             drawn.app.apply(mode(PermissionPreset::WorkspaceWrite));
             drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
                 unavailable: Some("bubblewrap not found".into()),
+                write_only: None,
                 strict_workspace: Some(false),
             })));
             assert!(render(&mut drawn).contains("bubblewrap not found"));
@@ -17625,6 +17627,7 @@ mod tests {
             drawn.app.apply(mode(PermissionPreset::FullAccess));
             drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
                 unavailable: None,
+                write_only: None,
                 strict_workspace: Some(true),
             })));
             let strict = render(&mut drawn);
@@ -17658,6 +17661,112 @@ mod tests {
                 assert!(drawn.app.prompt.is_none());
             }
         }
+    }
+
+    #[test]
+    fn permissions_panel_updates_backend_status_across_network_toggles_while_open() {
+        use crate::model::session::{ExecutionSnapshot, SandboxBackend};
+        use crate::ui::render::panel::strip_escapes;
+        use dim_agent_types::{PermissionPolicy, PermissionPreset};
+
+        let mut drawn = Drawn::new((112, 40), None, true);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        drawn.app.host = Box::new(Recorder(sent.clone()));
+        let render = |drawn: &mut Drawn| {
+            let frame = drawn.app.frame((112, 40));
+            frame
+                .overlay
+                .as_ref()
+                .map_or(&frame.live, |overlay| &overlay.rows)
+                .iter()
+                .map(|row| strip_escapes(row))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace('│', " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+
+        drawn.app.apply(Update::Permissions(Ok(PermissionPolicy {
+            preset: PermissionPreset::WorkspaceWrite,
+            ..Default::default()
+        })));
+        typed(&mut drawn.app, "/permissions");
+        drawn.key(KeyCode::Enter);
+        for _ in 0..4 {
+            drawn.key(KeyCode::Down);
+        }
+        drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
+            unavailable: Some("offline --unshare-net probe failed".into()),
+            write_only: None,
+            strict_workspace: Some(false),
+        })));
+        drawn.app.apply(Update::Isolation(Ok(ExecutionSnapshot {
+            revision: "r1".into(),
+            sandbox: true,
+            network: false,
+        })));
+        let initial = render(&mut drawn);
+        assert!(initial.contains("Network access Off"), "{initial}");
+        assert!(
+            initial.contains("offline --unshare-net probe failed"),
+            "{initial}"
+        );
+
+        drawn.key(KeyCode::Enter);
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::SaveIsolation {
+                expected_revision,
+                sandbox: true,
+                network: true,
+            }) if expected_revision == "r1"
+        ));
+        drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
+            unavailable: None,
+            write_only: None,
+            strict_workspace: Some(false),
+        })));
+        drawn.app.apply(Update::Isolation(Ok(ExecutionSnapshot {
+            revision: "r2".into(),
+            sandbox: true,
+            network: true,
+        })));
+        let online = render(&mut drawn);
+        assert!(online.contains("Network access On"), "{online}");
+        assert!(online.contains("can use the network."), "{online}");
+        assert!(
+            !online.contains("offline --unshare-net probe failed"),
+            "{online}"
+        );
+
+        drawn.key(KeyCode::Enter);
+        assert!(matches!(
+            sent.borrow().last(),
+            Some(Command::SaveIsolation {
+                expected_revision,
+                sandbox: true,
+                network: false,
+            }) if expected_revision == "r2"
+        ));
+        drawn.app.apply(Update::IsolationBackend(Ok(SandboxBackend {
+            unavailable: Some("offline --unshare-net probe failed".into()),
+            write_only: None,
+            strict_workspace: Some(false),
+        })));
+        drawn.app.apply(Update::Isolation(Ok(ExecutionSnapshot {
+            revision: "r3".into(),
+            sandbox: true,
+            network: false,
+        })));
+        let offline = render(&mut drawn);
+        assert!(offline.contains("Network access Off"), "{offline}");
+        assert!(
+            offline.contains("offline --unshare-net probe failed"),
+            "{offline}"
+        );
+        assert!(!offline.contains("have no network."), "{offline}");
     }
 
     #[test]
@@ -17942,6 +18051,7 @@ mod tests {
         app.apply(Update::IsolationBackend(Ok(
             crate::model::session::SandboxBackend {
                 unavailable: Some("bubblewrap not found".into()),
+                write_only: None,
                 strict_workspace: Some(false),
             },
         )));
@@ -17951,6 +18061,30 @@ mod tests {
         app.apply(Update::IsolationBackend(Ok(
             crate::model::session::SandboxBackend {
                 unavailable: None,
+                write_only: Some("write isolation only".into()),
+                strict_workspace: Some(false),
+            },
+        )));
+        for (sandbox, network, expected) in [
+            (true, true, "⏵⏵ Workspace write · Write-only sandbox"),
+            (true, false, "⏵⏵ Workspace write · Commands refused"),
+            (false, false, "⏵⏵ Workspace write · Sandbox off"),
+        ] {
+            app.apply(Update::Isolation(Ok(
+                crate::model::session::ExecutionSnapshot {
+                    revision: "r0".into(),
+                    sandbox,
+                    network,
+                },
+            )));
+            let (_, _, footer) = composer_chrome(&mut app, 100);
+            assert_eq!(footer.trim(), expected);
+        }
+
+        app.apply(Update::IsolationBackend(Ok(
+            crate::model::session::SandboxBackend {
+                unavailable: None,
+                write_only: None,
                 strict_workspace: Some(false),
             },
         )));
@@ -17982,6 +18116,7 @@ mod tests {
         app.apply(Update::IsolationBackend(Ok(
             crate::model::session::SandboxBackend {
                 unavailable: None,
+                write_only: None,
                 strict_workspace: Some(false),
             },
         )));
@@ -22490,19 +22625,19 @@ mod tests {
         ),
         (
             9,
-            "cbf29ce484222325,208ddc85f0e63506,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,44afcd5f7f0adfa2,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,69578886b8f23681,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,be5fa90ae47f1c2a,cbf29ce484222325",
+            "cbf29ce484222325,208ddc85f0e63506,211ab586916432e5,58392f9e9e7ebf69,278d2453ce5a2df7,09d80ab96e310fae,070e111f5ca67dcd,163e9e0bb2ad520d,0016be587cf0b95d,42d253eb4a40e16d,69578886b8f23681,138fce58fabc1748,db28d32ba0dc2bf8,236d15536a850810,be5fa90ae47f1c2a,cbf29ce484222325",
         ),
         (
             10,
-            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,63c86a62d9323fbf,cbf29ce484222325,152f6f51043d5606,cbf29ce484222325,45988b98c95686ec,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,caa5809629d2ee8c,cbf29ce484222325,cbf29ce484222325",
+            "cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,63c86a62d9323fbf,cbf29ce484222325,f86fe9292a797a3b,cbf29ce484222325,45988b98c95686ec,cbf29ce484222325,cbf29ce484222325,cbf29ce484222325,caa5809629d2ee8c,cbf29ce484222325,cbf29ce484222325",
         ),
         (
             11,
-            "cbf29ce484222325,0e35dfdbd660f945,eefd602fabe3d3f0,41ea8bdb4f94b5b5,e5f159f2f22f5fd9,3b10b55ca48c1add,cbf29ce484222325",
+            "cbf29ce484222325,0e35dfdbd660f945,eefd602fabe3d3f0,eb070af2a72c0bbc,e5f159f2f22f5fd9,3b10b55ca48c1add,cbf29ce484222325",
         ),
         (
             12,
-            "cbf29ce484222325,032819e6cdc309fb,ce50b2d837a31996,a4372f212b343d1b,77fd9501fd17407b,90d3649592f1daef,0d6dc56a2e517969,cbf29ce484222325,ba668cbeab294522,cbf29ce484222325",
+            "cbf29ce484222325,032819e6cdc309fb,ce50b2d837a31996,a4372f212b343d1b,77fd9501fd17407b,90d3649592f1daef,0d6dc56a2e517969,cbf29ce484222325,999945b14c2b720b,cbf29ce484222325",
         ),
         (
             13,

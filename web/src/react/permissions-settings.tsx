@@ -6,7 +6,7 @@ import { Plus, Trash2 } from "lucide-react"
 import { useEffect, useState, type FormEvent } from "react"
 import { RpcError } from "../rpc/client"
 import {
-  buildIsolationDocument, readApprovalReviewSettings, readExecutionSettings, readRevision, readRules, readSandboxBackend, readWorkspaceGrants,
+  buildIsolationDocument, isolationModeOptions, readApprovalReviewSettings, readExecutionSettings, readRevision, readRules, readSandboxBackend, readWorkspaceGrants, writeOnlyIsolationBanner,
   type ApprovalReviewSettings, type CommandRule, type ExecutionSettings, type RulesView, type SandboxBackend, type WorkspaceGrant,
 } from "../rpc/general-settings"
 import type { ModelId } from "../rpc/protocol"
@@ -178,6 +178,16 @@ export function PermissionsSettings({ text, onDirty }: {
       }, readExecutionSettings)
       setExecution(next)
       setIsolation(next)
+      if (connection.supports("host.execution.backend")) {
+        try {
+          setBackend(await connection.client.call("host.execution.backend", {}, readSandboxBackend))
+        } catch (backendCause) {
+          setIsolationError(text(
+            `Isolation settings saved, but failed to refresh sandbox status: ${errorMessage(backendCause)}`,
+            `隔离设置已保存，但刷新沙盒状态失败：${errorMessage(backendCause)}`,
+          ))
+        }
+      }
       setStatus(text("Isolation settings saved.", "隔离设置已保存。"))
     } catch (cause) {
       const conflict = cause instanceof RpcError && cause.appError === "settings_conflict"
@@ -242,6 +252,7 @@ export function PermissionsSettings({ text, onDirty }: {
   }
 
   const mode = !isolation.sandbox ? "off" : isolation.network ? "network" : "isolated"
+  const writeOnlyBanner = writeOnlyIsolationBanner(backend, execution, text)
   return <article className="rw-settings">
     {dialog}
     <h1>{text("Permissions", "权限")}</h1>
@@ -258,6 +269,9 @@ export function PermissionsSettings({ text, onDirty }: {
       {backend?.available === false && <p className="rw-error">
         {text("Sandbox unavailable on this host", "此主机上沙盒不可用")} · {backend.reason}
       </p>}
+      {writeOnlyBanner && <p className={writeOnlyBanner.kind === "error" ? "rw-error" : "rw-muted"} role={writeOnlyBanner.kind === "error" ? "alert" : undefined}>
+        {writeOnlyBanner.message}
+      </p>}
       <div className="rw-select-field">
         {text("Isolation mode", "隔离模式")}
         <FieldSelect label={text("Isolation mode", "隔离模式")} value={mode} disabled={disabled || !canSetIsolation}
@@ -265,11 +279,7 @@ export function PermissionsSettings({ text, onDirty }: {
             const value = selectedValue
             setIsolation({ sandbox: value !== "off", network: value === "network" })
             setStatus("")
-          }} options={[
-            { value: "off", label: text("Off · Host files and network", "关闭 · 使用主机文件和网络") },
-            { value: "isolated", label: text("Sandboxed · No network", "沙盒隔离 · 禁止网络") },
-            { value: "network", label: text("Sandboxed · Network allowed", "沙盒隔离 · 允许网络") },
-          ]} />
+          }} options={isolationModeOptions(backend, execution, isolation, text)} />
       </div>
       <div className="rw-setting-options">
         <Button type="button" size="sm" variant="secondary"

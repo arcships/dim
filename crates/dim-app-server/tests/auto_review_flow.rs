@@ -4,7 +4,7 @@ use dim_agent_capabilities::{
     execution_settings::{ExecutionSettings, Switches},
     file_storage::FileStoragePlugin,
     host::*,
-    host_platform::{HostFacts, ShellStatus, testing},
+    host_platform::{HostFacts, SandboxBackend, ShellStatus, testing},
     methods::SessionMethods,
     permission::{Permission, PermissionRules, ReadCommandRules},
     provider_service::{
@@ -465,6 +465,32 @@ async fn start_host_with_store(
     sandbox_enabled: bool,
     store: Arc<dyn TimelineStore>,
 ) -> TestHost {
+    start_host_with_switches(
+        tools,
+        provider,
+        config,
+        rules,
+        Switches {
+            sandbox: sandbox_enabled,
+            network: true,
+            strict: false,
+            env: Vec::new(),
+        },
+        None,
+        store,
+    )
+    .await
+}
+
+async fn start_host_with_switches(
+    tools: Arc<ProbeTools>,
+    provider: Arc<MockReviewerProvider>,
+    config: AutoReviewConfig,
+    rules: Option<Arc<MutableRules>>,
+    switches: Switches,
+    backend_override: Option<SandboxBackend>,
+    store: Arc<dyn TimelineStore>,
+) -> TestHost {
     let home = std::env::temp_dir().join(format!("dim-auto-review-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
     let home = std::fs::canonicalize(&home).unwrap();
@@ -477,12 +503,7 @@ async fn start_host_with_store(
     let mut builder = AgentBuilder::new(AgentConfig::default());
     builder.timeline_store(TimelineStoreBinding::new(store));
     builder.process_value(Arc::new(ProviderService::new(provider)));
-    let execution_settings = Arc::new(ExecutionSettings::fixed(Switches {
-        sandbox: sandbox_enabled,
-        network: true,
-        strict: false,
-        env: Vec::new(),
-    }));
+    let execution_settings = Arc::new(ExecutionSettings::fixed(switches));
     let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
         code: "TEST_SHELL",
         reason: "test shell".into(),
@@ -490,7 +511,11 @@ async fn start_host_with_store(
     .unwrap();
     facts.execution = Some(execution_settings.clone());
     builder.process_value(execution_settings);
-    builder.process_value(Arc::new(testing::platform_with(facts)));
+    let mut platform = testing::platform_with(facts);
+    if let Some(backend) = backend_override {
+        platform = testing::with_sandbox_backend(platform, backend);
+    }
+    builder.process_value(Arc::new(platform));
     if let Some(reader) = rules {
         builder.session_value(Arc::new(PermissionRules::new(reader)));
     } else {
@@ -1739,4 +1764,347 @@ async fn provider_error_fallback_and_totals_dedup_stage1_preservation_and_mixed_
     assert_eq!(totals.approval_review.calls, 1);
     assert_eq!(totals.approval_review.total_tokens, 25.0);
     assert_eq!(totals.total.total_tokens, 185.0);
+}
+
+#[tokio::test]
+async fn write_only_sandbox_reports_truthful_escalation_and_snapshot_state() {
+    let tools = Arc::new(ProbeTools::default());
+    let write_only_backend = SandboxBackend::WriteOnly {
+        reason: "legacy Windows write-only sandbox",
+    };
+
+    for (network_enabled, expected_fragment) in [
+        (
+            true,
+            "write-only sandbox, which confines writes but cannot mask credential reads or disable network access",
+        ),
+        (
+            false,
+            "local command launch is blocked by the current sandbox settings",
+        ),
+    ] {
+        let provider = MockReviewerProvider::new(
+            vec![ScriptedInvoke::Allow {
+                reason: "Allowed external API call under write-only host",
+                prompt_tokens: 15.0,
+                completion_tokens: 5.0,
+            }],
+            vec![],
+        );
+        let test = start_host_with_switches(
+            tools.clone(),
+            provider.clone(),
+            AutoReviewConfig::default(),
+            None,
+            Switches {
+                sandbox: true,
+                network: network_enabled,
+                strict: false,
+                env: Vec::new(),
+            },
+            Some(write_only_backend),
+            Arc::new(MemoryTimelineStore::default()),
+        )
+        .await;
+
+        let session = test
+            .host
+            .create_session(auto_review_session_config(), Default::default())
+            .await
+            .unwrap();
+        let main = session.line("main").unwrap();
+        let approval = main.service::<Approval>().unwrap();
+
+        let local_exec = approval.clone();
+        let exec_task = tokio::spawn(async move {
+            local_exec
+                .admit(
+                    dim_agent_capabilities::approval::AdmitRequest {
+                        source: BranchSource::Tool {
+                            turn_id: "t1".into(),
+                            request_id: "r1".into(),
+                            call_id: "c1".into(),
+                        },
+                        call: ApprovalCallData {
+                            name: "exec".into(),
+                            input: json!({"command": "echo hi"}).as_object().cloned().unwrap(),
+                        },
+                        risk: Some("execute_process".into()),
+                        env: None,
+                    },
+                    cancelled_on(&CancellationToken::new()),
+                )
+                .await
+        });
+        let pending = wait_pending(&approval).await;
+        assert!(
+            pending.reason.contains(expected_fragment),
+            "expected '{expected_fragment}', got: {}",
+            pending.reason
+        );
+        assert!(
+            !pending.reason.contains("would run unsandboxed on the host"),
+            "write-only host must not claim unsandboxed: {}",
+            pending.reason
+        );
+        approval
+            .decide(DecideRequest::new(
+                pending.approval_id,
+                ApprovalDecision::Deny,
+            ))
+            .await
+            .unwrap();
+        assert!(exec_task.await.unwrap().is_err());
+
+        let api_decision = approval
+            .admit(
+                dim_agent_capabilities::approval::AdmitRequest {
+                    source: BranchSource::Tool {
+                        turn_id: "t1".into(),
+                        request_id: "r2".into(),
+                        call_id: "c2".into(),
+                    },
+                    call: ApprovalCallData {
+                        name: "fetch_api".into(),
+                        input: json!({"url": "https://example.com"})
+                            .as_object()
+                            .cloned()
+                            .unwrap(),
+                    },
+                    risk: Some("network".into()),
+                    env: None,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
+            .await;
+        assert!(api_decision.is_ok(), "{api_decision:?}");
+
+        let snapshot_text = provider
+            .captured_invokes
+            .lock()
+            .unwrap()
+            .last()
+            .expect("reviewer received non-process snapshot")
+            .messages
+            .iter()
+            .filter_map(|msg| match &msg.content {
+                MessageContent::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if network_enabled {
+            assert!(
+                snapshot_text.contains("sandbox_active: true")
+                    && snapshot_text.contains("sandbox_write_only: true")
+                    && snapshot_text.contains("unsandboxed: false"),
+                "{snapshot_text}"
+            );
+        } else {
+            assert!(
+                snapshot_text.contains("sandbox_active: false")
+                    && snapshot_text.contains("sandbox_write_only: false")
+                    && snapshot_text.contains("unsandboxed: false"),
+                "{snapshot_text}"
+            );
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test]
+async fn auto_review_checks_network_mode_sandbox_readiness() {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "dim-auto-review-net-probe-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let bin = base.join("bin");
+    let home = base.join("home");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let bwrap = bin.join("bwrap");
+    std::fs::write(
+        &bwrap,
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--unshare-net\" ]; then\n    exit 1\n  fi\ndone\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let config = AutoReviewConfig {
+        model: Some(ModelId {
+            provider_id: "review".into(),
+            model_id: "safe-1".into(),
+        }),
+        decision_model: None,
+    };
+    let build_host = |network: bool, provider: Arc<MockReviewerProvider>, dir: PathBuf| {
+        let bin = bin.clone();
+        let config = config.clone();
+        async move {
+            std::fs::create_dir_all(&dir).unwrap();
+            let dir = std::fs::canonicalize(&dir).unwrap();
+            std::fs::write(
+                dir.join("approval-review.json"),
+                serde_json::to_vec(&config).unwrap(),
+            )
+            .unwrap();
+            let mut builder = AgentBuilder::new(AgentConfig::default());
+            builder.timeline_store(TimelineStoreBinding::new(Arc::new(
+                MemoryTimelineStore::default(),
+            )));
+            builder.process_value(Arc::new(ProviderService::new(provider)));
+            let execution_settings = Arc::new(ExecutionSettings::fixed(Switches {
+                sandbox: true,
+                network,
+                strict: false,
+                env: Vec::new(),
+            }));
+            let mut facts = HostFacts::from_process(ShellStatus::Unavailable {
+                code: "TEST_SHELL",
+                reason: "test shell".into(),
+            })
+            .unwrap();
+            facts.env = vec![(OsString::from("PATH"), bin.into_os_string())];
+            facts.execution = Some(execution_settings.clone());
+            builder.process_value(execution_settings);
+            builder.process_value(Arc::new(testing::platform_with(facts)));
+            builder.session_value(Arc::new(PermissionRules::empty()));
+            let home_for_files = dir.clone();
+            builder.plugin(move |_| {
+                Ok(Box::new(FileStoragePlugin::new(vec![
+                    home_for_files.clone(),
+                ])))
+            });
+            builder.plugin(|names| Ok(Box::new(SettingsPlugin::new(names, 0, Vec::new())?)));
+            dim_app_server::auto_review::install(&mut builder);
+            dim_agent_capabilities::prompt_sources::install_fixed(
+                &mut builder,
+                Arc::new(EmptyPromptHost),
+                None,
+            );
+            defaults::install_with_prompt_capability(
+                &mut builder,
+                dim_agent_capabilities::model_provider::ModelProviderPlugin::new,
+            );
+            builder.require_feature(Feature::new("ContextMethods").session(
+                "ContextMethods",
+                |names| {
+                    Ok(Box::new(
+                        dim_agent_capabilities::context_methods::ContextMethodsPlugin::new(names)?,
+                    ))
+                },
+            ));
+            defaults::mock_model_hosts(&mut builder);
+            defaults::tool_host(&mut builder, Arc::new(ProbeTools::default()));
+            MinimalHost::start(&builder).await.unwrap()
+        }
+    };
+
+    let offline_provider = MockReviewerProvider::new(
+        vec![ScriptedInvoke::Allow {
+            reason: "should not be reached",
+            prompt_tokens: 10.0,
+            completion_tokens: 5.0,
+        }],
+        vec![],
+    );
+    let offline_host = build_host(false, offline_provider.clone(), home.join("offline")).await;
+    let offline_session = offline_host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let offline_approval = offline_session
+        .line("main")
+        .unwrap()
+        .service::<Approval>()
+        .unwrap();
+    let admit_offline = offline_approval.clone();
+    let offline_task = tokio::spawn(async move {
+        admit_offline
+            .admit(
+                dim_agent_capabilities::approval::AdmitRequest {
+                    source: BranchSource::Tool {
+                        turn_id: "t1".into(),
+                        request_id: "r1".into(),
+                        call_id: "c1".into(),
+                    },
+                    call: ApprovalCallData {
+                        name: "exec".into(),
+                        input: json!({"command": "echo hi"}).as_object().cloned().unwrap(),
+                    },
+                    risk: Some("execute_process".into()),
+                    env: None,
+                },
+                cancelled_on(&CancellationToken::new()),
+            )
+            .await
+    });
+    let pending = wait_pending(&offline_approval).await;
+    assert!(
+        pending
+            .reason
+            .contains("local command launch is blocked by the current sandbox settings")
+            && pending.reason.contains("--unshare-net"),
+        "{}",
+        pending.reason
+    );
+    assert_eq!(offline_provider.captured_invokes.lock().unwrap().len(), 0);
+    offline_approval
+        .decide(DecideRequest::new(
+            pending.approval_id,
+            ApprovalDecision::Deny,
+        ))
+        .await
+        .unwrap();
+    assert!(offline_task.await.unwrap().is_err());
+    offline_host.close().await.unwrap();
+
+    let online_provider = MockReviewerProvider::new(
+        vec![ScriptedInvoke::Allow {
+            reason: "safe echo inside active sandbox",
+            prompt_tokens: 10.0,
+            completion_tokens: 5.0,
+        }],
+        vec![],
+    );
+    let online_host = build_host(true, online_provider.clone(), home.join("online")).await;
+    let online_session = online_host
+        .create_session(auto_review_session_config(), Default::default())
+        .await
+        .unwrap();
+    let online_approval = online_session
+        .line("main")
+        .unwrap()
+        .service::<Approval>()
+        .unwrap();
+    online_approval
+        .admit(
+            dim_agent_capabilities::approval::AdmitRequest {
+                source: BranchSource::Tool {
+                    turn_id: "t1".into(),
+                    request_id: "r2".into(),
+                    call_id: "c2".into(),
+                },
+                call: ApprovalCallData {
+                    name: "exec".into(),
+                    input: json!({"command": "echo hi"}).as_object().cloned().unwrap(),
+                },
+                risk: Some("execute_process".into()),
+                env: None,
+            },
+            cancelled_on(&CancellationToken::new()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(online_provider.captured_invokes.lock().unwrap().len(), 1);
+    let online_events = branch_events(&online_session, "main", ..).await.unwrap();
+    let online_records = read_review_records(&online_events);
+    assert_eq!(online_records.len(), 1);
+    assert_eq!(online_records[0].outcome, ReviewOutcome::Allow);
+    online_host.close().await.unwrap();
+
+    std::fs::remove_dir_all(base).unwrap();
 }

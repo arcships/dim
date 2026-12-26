@@ -896,14 +896,14 @@ fn draft(name: &str, data: &impl Serialize) -> EventDraft {
 }
 
 #[derive(Clone)]
-pub(crate) struct HostAdoption {
-    pub snapshot: Arc<Snapshot>,
-    pub config: Arc<SessionConfig>,
-    pub mount: Arc<Mount>,
-    pub pin: TurnPin,
-    pub split_creation: bool,
-    pub apply: bool,
-    pub instructions: Option<SettledInstructions>,
+pub struct HostAdoption {
+    pub(crate) snapshot: Arc<Snapshot>,
+    pub(crate) config: Arc<SessionConfig>,
+    pub(crate) mount: Arc<Mount>,
+    pub(crate) pin: TurnPin,
+    pub(crate) split_creation: bool,
+    pub(crate) apply: bool,
+    pub(crate) instructions: Option<SettledInstructions>,
 }
 
 fn adopted_body(prompts: &PromptSnapshot, source: &str, target: Option<&String>) -> bool {
