@@ -5117,3 +5117,284 @@ async fn external_agent_member_revokes_queued_rule_when_parent_session_disables_
     server.shutdown();
     server.join().await.expect("server shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_own_session_reopens_project_source_and_delivers_once() {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-reopen-own-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set private permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-reopen-own-")
+        .tempdir()
+        .expect("temp dir");
+    let root = dir.path().canonicalize().expect("canonical root");
+    let work = root.join("work");
+    let user = root.join("user");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    let project_file = work.join("AGENTS.md");
+    std::fs::write(&project_file, "PROJECT_RULE_V1").unwrap();
+    std::fs::write(user.join("AGENTS.md"), "USER_RULE_V1").unwrap();
+
+    let server = start_instruction_server(&root).await;
+    let state = MockDriverState::new(
+        "reopen-own",
+        MockTurnBehavior::SimpleText {
+            text: "ok".into(),
+            resume_token: Some("resume-reopen-own".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@reopen-own".into(),
+        state: state.clone(),
+    });
+    let mut client = RpcClient::connect_local_with_features(
+        &server,
+        &[
+            "session.host_config.instructions",
+            "session.host_config.update.instructions",
+        ],
+    )
+    .await;
+    wait_for_agent(&mut client, "external:reopen-own", true).await;
+    let session_id = create_attached_session(&mut client, &work, Some("external:reopen-own")).await;
+    submit_and_wait_turn_end(&mut client, &session_id, "task 1").await;
+    let turns = wait_for_recorded_turns(&state, 1).await;
+    assert!(turn_input_text(&turns[0]).contains("PROJECT_RULE_V1"));
+
+    let off = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId": session_id, "expectedVersion": 0, "projectInstructions": "off"}),
+        )
+        .await;
+    assert_ok(&off);
+    let version = off["result"]["version"].as_u64().expect("version");
+    submit_and_wait_turn_end(&mut client, &session_id, "task 2").await;
+    let turns = wait_for_recorded_turns(&state, 2).await;
+    assert!(rule_revoked_in_text(
+        &turn_input_text(&turns[1]),
+        dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS
+    ));
+
+    std::fs::write(&project_file, "PROJECT_RULE_V2").unwrap();
+    let reopened = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId": session_id, "expectedVersion": version, "projectInstructions": "auto"}),
+        )
+        .await;
+    assert_ok(&reopened);
+    assert_eq!(reopened["result"]["projectInstructions"], "auto");
+
+    submit_and_wait_turn_end(&mut client, &session_id, "task 3").await;
+    let turns = wait_for_recorded_turns(&state, 3).await;
+    let turn3 = turn_input_text(&turns[2]);
+    assert!(turn3.contains("PROJECT_RULE_V2"), "{turn3}");
+    assert!(
+        !rule_revoked_in_text(
+            &turn3,
+            dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS
+        ),
+        "{turn3}"
+    );
+
+    submit_and_wait_turn_end(&mut client, &session_id, "task 4").await;
+    let turns = wait_for_recorded_turns(&state, 4).await;
+    let turn4 = turn_input_text(&turns[3]);
+    assert!(!turn4.contains("PROJECT_RULE_V2"), "{turn4}");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_member_reopens_after_parent_project_reopen() {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-reopen-member-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("set private permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-reopen-member-")
+        .tempdir()
+        .expect("temp dir");
+    let root = dir.path().canonicalize().expect("canonical root");
+    let work = root.join("work");
+    let user = root.join("user");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::create_dir_all(&user).unwrap();
+    std::fs::write(work.join("AGENTS.md"), "PROJECT_RULE_V1").unwrap();
+    std::fs::write(user.join("AGENTS.md"), "USER_RULE_V1").unwrap();
+
+    let server = start_instruction_server(&root).await;
+    let state = MockDriverState::new(
+        "reopen-member",
+        MockTurnBehavior::SimpleText {
+            text: "member done".into(),
+            resume_token: Some("resume-reopen-member".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@reopen-member".into(),
+        state: state.clone(),
+    });
+    let mut client = RpcClient::connect_local_with_features(
+        &server,
+        &[
+            "session.host_config.instructions",
+            "session.host_config.update.instructions",
+        ],
+    )
+    .await;
+    wait_for_agent(&mut client, "external:reopen-member", true).await;
+
+    let provider = uuid::Uuid::new_v4().to_string();
+    assert_ok(
+        &client
+            .rpc(
+                "provider.create",
+                json!({
+                    "providerId": provider,
+                    "displayName": "Fixture",
+                    "connection": {
+                        "driverKind": "openai-compatible",
+                        "baseUrl": "http://127.0.0.1:9/v1",
+                        "auth": { "type": "anonymous" }
+                    },
+                    "models": [{
+                        "modelId": "alpha",
+                        "displayName": "alpha",
+                        "status": "active",
+                        "capabilities": dim_agent_types::CatalogCapabilities::with_limits(32000, 2048)
+                    }],
+                    "enabled": true
+                }),
+            )
+            .await,
+    );
+    assert_ok(
+        &client
+            .rpc(
+                "provider.select",
+                json!({"providerId": provider, "modelId": "alpha"}),
+            )
+            .await,
+    );
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "cwd": work.to_str().unwrap(),
+                "tools": ["agent"],
+                "permissionPolicy": { "preset": "read-only", "allowedTools": ["agent"] },
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    let leader_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_ok(
+        &client
+            .rpc("session.attach", json!({"sessionId": leader_id}))
+            .await,
+    );
+    let off = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId": leader_id, "expectedVersion": 0, "projectInstructions": "off"}),
+        )
+        .await;
+    assert_ok(&off);
+    let version = off["result"]["version"].as_u64().expect("version");
+
+    let first_req = json!({
+        "action": "request",
+        "agentId": "external:reopen-member",
+        "prompt": "delegated task 1",
+    });
+    submit_and_wait_turn_end(&mut client, &leader_id, &format!("tool:agent {first_req}")).await;
+    let turns = wait_for_recorded_turns(&state, 1).await;
+    let turn1 = turn_input_text(&turns[0]);
+    assert!(!turn1.contains("PROJECT_RULE_V1"), "{turn1}");
+    assert!(turn1.contains("USER_RULE_V1"), "{turn1}");
+
+    let leader_session = server
+        .agent()
+        .unwrap()
+        .get_session(&leader_id)
+        .expect("leader session loaded");
+    let member_id = dim_agent_runtime::testing::chain_events(&leader_session, ROOT_BRANCH_ID, ..)
+        .await
+        .expect("leader chain events")
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            dim_agent_types::EventKind::CollaborationDelivered(
+                dim_agent_types::CollaborationDeliveredData {
+                    delivery: dim_agent_types::CollaborationDelivery::Ok { session_id, .. },
+                    ..
+                },
+            ) => Some(session_id.clone()),
+            _ => None,
+        })
+        .expect("member session id from collaboration/delivered");
+
+    let reopened = client
+        .rpc(
+            "session.host_config.update",
+            json!({"sessionId": leader_id, "expectedVersion": version, "projectInstructions": "auto"}),
+        )
+        .await;
+    assert_ok(&reopened);
+    assert_eq!(reopened["result"]["projectInstructions"], "auto");
+
+    let second_req = json!({
+        "action": "request",
+        "agentId": "external:reopen-member",
+        "sessionId": member_id,
+        "prompt": "delegated task 2",
+    });
+    submit_and_wait_turn_end(&mut client, &leader_id, &format!("tool:agent {second_req}")).await;
+    let turns = wait_for_recorded_turns(&state, 2).await;
+    let turn2 = turn_input_text(&turns[1]);
+    assert!(turn2.contains("PROJECT_RULE_V1"), "{turn2}");
+    assert!(
+        !rule_revoked_in_text(
+            &turn2,
+            dim_agent_capabilities::prompt_sources::PROJECT_INSTRUCTIONS
+        ),
+        "{turn2}"
+    );
+
+    let third_req = json!({
+        "action": "request",
+        "agentId": "external:reopen-member",
+        "sessionId": member_id,
+        "prompt": "delegated task 3",
+    });
+    submit_and_wait_turn_end(&mut client, &leader_id, &format!("tool:agent {third_req}")).await;
+    let turns = wait_for_recorded_turns(&state, 3).await;
+    let turn3 = turn_input_text(&turns[2]);
+    assert!(!turn3.contains("PROJECT_RULE_V1"), "{turn3}");
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
+}
