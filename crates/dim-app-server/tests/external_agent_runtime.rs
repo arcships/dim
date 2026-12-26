@@ -5378,6 +5378,14 @@ async fn external_agent_member_reopens_after_parent_project_reopen() {
     let turn2 = turn_input_text(&turns[1]);
     assert!(turn2.contains("PROJECT_RULE_V1"), "{turn2}");
     assert_eq!(turn2.matches("PROJECT_RULE_V1").count(), 1, "{turn2}");
+    assert_ok(
+        &client
+            .rpc(
+                "session.idle",
+                json!({"sessionId":member_id,"branchId":ROOT_BRANCH_ID}),
+            )
+            .await,
+    );
     assert!(
         !rule_revoked_in_text(
             &turn2,
