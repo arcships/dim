@@ -1,14 +1,20 @@
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
-use dim_agent_types::{BranchCreateFailedData, ROOT_BRANCH_ID};
+use dim_agent_types::{BranchCreateFailedData, ContextCompactionData, ROOT_BRANCH_ID, ToolUseView};
 
 use super::*;
-use crate::model::view::{MemberTarget, TaskKind, WorkflowAction};
+use crate::model::view::{CompactionDetailState, MemberTarget, TaskKind, ViewRow, WorkflowAction};
+
+const INHERITED_FIRST_WAIT: Duration = Duration::from_secs(1);
+pub(super) const INHERITED_TIMEOUT: Duration = Duration::from_secs(5);
+const INHERITED_PAGES_PER_READ: usize = 4;
 
 #[derive(Default)]
 pub(super) struct BranchHistory {
     pub(super) window: dim_client::window::Window,
     pub done: bool,
+    pub consumed: HashSet<String>,
     pub ended: bool,
     pub error: Option<String>,
     live: Vec<Event>,
@@ -37,6 +43,340 @@ pub(super) struct HistoryRequest {
     branch_id: String,
     current: bool,
     stage: ReadStage,
+}
+
+pub(super) struct InheritedRequest {
+    pub id: u64,
+    branch_id: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct InheritedToolKey {
+    branch_id: String,
+    request_id: String,
+    call_id: String,
+}
+
+pub(super) struct InheritedTool {
+    pub id: u64,
+    key: InheritedToolKey,
+    pub deadline: Instant,
+}
+
+impl InheritedTool {
+    fn is(&self, branch: &str, request: &str, call: &str) -> bool {
+        self.key.branch_id == branch && self.key.request_id == request && self.key.call_id == call
+    }
+}
+
+struct InheritedRound {
+    deadline: Instant,
+    pages_left: usize,
+    queried_directory: bool,
+}
+
+#[derive(Default)]
+pub(super) struct InheritedHistory {
+    segments: Vec<InheritedSegment>,
+    chain_complete: bool,
+    auto_started: bool,
+    round: Option<InheritedRound>,
+    pub(super) request: Option<InheritedRequest>,
+    first_frame_deadline: Option<Instant>,
+    first_frame_settled: bool,
+    pub(super) tool_request: Option<InheritedTool>,
+    tool_queue: VecDeque<InheritedToolKey>,
+}
+
+pub(super) struct InheritedSegment {
+    branch_id: String,
+    window: dim_client::window::Window,
+    events: Vec<Event>,
+    consumed: HashSet<String>,
+    done: bool,
+    dirty: bool,
+    pub(super) projection: Projection,
+    tools: std::collections::HashMap<(String, String), Option<ToolUseView>>,
+    compactions: std::collections::HashMap<
+        (String, u64),
+        (CompactionDetailState, Option<ContextCompactionData>),
+    >,
+}
+
+impl InheritedHistory {
+    pub(super) fn reading(&self) -> bool {
+        self.round.is_some()
+    }
+
+    pub(super) fn is_at_start(&self) -> bool {
+        self.chain_complete && self.segments.iter().all(|segment| segment.done)
+    }
+
+    pub(super) fn hold_history(&mut self) -> bool {
+        if self.first_frame_settled {
+            return false;
+        }
+        let Some(deadline) = self.first_frame_deadline else {
+            return false;
+        };
+        if Instant::now() < deadline {
+            return true;
+        }
+        self.settle_first_frame();
+        false
+    }
+
+    pub(super) fn settle_first_frame(&mut self) -> bool {
+        if self.first_frame_settled {
+            return false;
+        }
+        self.first_frame_settled = true;
+        self.first_frame_deadline = None;
+        true
+    }
+
+    fn start_round(
+        &mut self,
+        segments: Vec<dim_client::window::AncestorSegmentSpec>,
+        reaches_root: bool,
+    ) {
+        self.apply_chain(segments, reaches_root);
+        self.auto_started = true;
+        let now = Instant::now();
+        self.round = Some(InheritedRound {
+            deadline: now + INHERITED_TIMEOUT,
+            pages_left: INHERITED_PAGES_PER_READ,
+            queried_directory: false,
+        });
+        if !self.first_frame_settled && self.first_frame_deadline.is_none() {
+            self.first_frame_deadline = Some(now + INHERITED_FIRST_WAIT);
+        }
+        if self.is_at_start() {
+            self.round = None;
+            self.settle_first_frame();
+        }
+    }
+
+    pub(super) fn apply_chain(
+        &mut self,
+        segments: Vec<dim_client::window::AncestorSegmentSpec>,
+        reaches_root: bool,
+    ) {
+        let keep = self
+            .segments
+            .iter()
+            .zip(&segments)
+            .take_while(|(segment, spec)| {
+                segment.branch_id == spec.branch_id && segment.cut() == spec.cut
+            })
+            .count();
+        if reaches_root || keep < segments.len() {
+            self.segments.truncate(keep);
+            self.segments.extend(
+                segments
+                    .into_iter()
+                    .skip(keep)
+                    .map(|spec| InheritedSegment::new(spec.branch_id, spec.cut)),
+            );
+        }
+        self.chain_complete = reaches_root;
+    }
+
+    fn end_round(&mut self, child: Option<&HashSet<String>>) {
+        self.round = None;
+        self.settle_first_frame();
+        let Some(child) = child else {
+            return;
+        };
+        for index in 0..self.segments.len() {
+            if self.segments[index].dirty {
+                self.refresh_segment(index, child);
+            }
+        }
+    }
+
+    pub(super) fn segment(&self, branch: &str) -> Option<&InheritedSegment> {
+        self.segments
+            .iter()
+            .find(|segment| segment.branch_id == branch)
+    }
+
+    pub(super) fn segment_mut(&mut self, branch: &str) -> Option<&mut InheritedSegment> {
+        self.segments
+            .iter_mut()
+            .find(|segment| segment.branch_id == branch)
+    }
+
+    fn next_unread(&self) -> Option<usize> {
+        self.segments.iter().position(|segment| !segment.done)
+    }
+
+    fn allowed(&self, index: usize, child: &HashSet<String>) -> HashSet<String> {
+        let mut allowed = child.clone();
+        for segment in &self.segments[..=index] {
+            allowed.extend(segment.consumed.iter().cloned());
+        }
+        allowed
+    }
+
+    fn refresh_segment(&mut self, index: usize, child: &HashSet<String>) {
+        let allowed = self.allowed(index, child);
+        self.segments[index].refresh(&allowed);
+    }
+
+    pub(super) fn refresh_all(&mut self, child: &HashSet<String>) {
+        for index in 0..self.segments.len() {
+            self.refresh_segment(index, child);
+        }
+    }
+
+    pub(super) fn rows(&self) -> impl DoubleEndedIterator<Item = &Arc<ViewRow>> {
+        self.segments
+            .iter()
+            .rev()
+            .flat_map(|segment| segment.projection.rows().iter())
+    }
+}
+
+impl InheritedSegment {
+    fn new(branch_id: String, cut: u64) -> Self {
+        Self {
+            window: dim_client::window::Window::through(cut),
+            branch_id,
+            events: Vec::new(),
+            consumed: HashSet::new(),
+            done: false,
+            dirty: false,
+            projection: Projection::default(),
+            tools: Default::default(),
+            compactions: Default::default(),
+        }
+    }
+
+    fn cut(&self) -> u64 {
+        self.window.through.unwrap_or(0)
+    }
+
+    fn refresh(&mut self, consumed: &HashSet<String>) {
+        let events = std::mem::take(&mut self.events);
+        let events = inherited_events(
+            dim_client::window::settle_inherited_events(events),
+            consumed,
+        );
+        self.projection = Projection::for_branch(&self.branch_id);
+        for event in &events {
+            self.projection.replay(&self.branch_id, event);
+        }
+        for ((request, call), origin) in &self.tools {
+            self.projection.tool_lookup(request, call, origin.clone());
+        }
+        for ((event_id, sequence), (state, data)) in &self.compactions {
+            self.projection
+                .compaction_detail(event_id, *sequence, state.clone(), data.as_ref());
+        }
+        if self.done {
+            self.projection.whole_history(&self.branch_id);
+        } else {
+            self.projection.missing_history(&self.branch_id);
+        }
+        self.projection.tag_inherited(&self.branch_id);
+        self.events = events;
+        self.dirty = false;
+    }
+
+    fn tool_lookup(&mut self, request: &str, call: &str, origin: Option<ToolUseView>) {
+        self.tools
+            .insert((request.to_owned(), call.to_owned()), origin.clone());
+        self.projection.tool_lookup(request, call, origin);
+    }
+
+    pub(super) fn set_compaction(
+        &mut self,
+        event_id: &str,
+        sequence: u64,
+        state: CompactionDetailState,
+        data: Option<&ContextCompactionData>,
+    ) -> bool {
+        self.compactions.insert(
+            (event_id.to_owned(), sequence),
+            (state.clone(), data.cloned()),
+        );
+        self.projection
+            .compaction_detail(event_id, sequence, state, data)
+    }
+
+    fn unrendered_tool(&self, request_id: &str, call_id: &str) -> bool {
+        self.projection.rows().iter().any(|row| {
+            row.batch.as_deref() == Some(request_id)
+                && row.call_id.as_deref() == Some(call_id)
+                && !row.tool_lookup_done
+        })
+    }
+}
+
+fn tool_origin(
+    result: Result<serde_json::Value, client::RpcError>,
+    branch: &str,
+    request: &str,
+    call: &str,
+) -> (Option<ToolUseView>, Option<String>) {
+    let read = result.map_err(|error| error.to_string()).and_then(|value| {
+        serde_json::from_value::<dim_agent_types::ToolRead>(value)
+            .map_err(|error| error.to_string())
+    });
+    match read {
+        Ok(read)
+            if read.branch_id == branch
+                && read
+                    .call
+                    .as_ref()
+                    .is_none_or(|known| known.request_id == request && known.call.id == call) =>
+        {
+            (read.call, None)
+        }
+        Ok(_) => (None, Some("Tool origin identity changed".to_owned())),
+        Err(error) => (None, Some(format!("Tool origin: {error}"))),
+    }
+}
+
+fn inherited_events(events: Vec<Event>, consumed: &HashSet<String>) -> Vec<Event> {
+    let applied: HashSet<String> = events
+        .iter()
+        .filter_map(|event| match &event.content {
+            EventContent::InputApplied(data) => Some(data.input_id.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut inherited = Vec::with_capacity(events.len());
+    for event in events {
+        match &event.content {
+            EventContent::Input(data) if data.user.is_some() => {
+                if !consumed.contains(&event.id) {
+                    continue;
+                }
+                let synthetic = (!applied.contains(&event.id)).then(|| Event {
+                    id: format!("{}-applied", event.id),
+                    sequence: event.sequence,
+                    create_at: event.create_at,
+                    parent_call_id: event.parent_call_id.clone(),
+                    content: EventContent::InputApplied(dim_agent_types::InputAppliedData {
+                        input_id: event.id.clone(),
+                        mode: data.mode,
+                    }),
+                });
+                inherited.push(event);
+                if let Some(synthetic) = synthetic {
+                    inherited.push(synthetic);
+                }
+            }
+            EventContent::Input(_) => {}
+            EventContent::InputApplied(data) if !consumed.contains(&data.input_id) => {}
+            EventContent::InputDeleted(data) if !consumed.contains(&data.input_id) => {}
+            EventContent::InputWithdraw(data) if !consumed.contains(&data.input_id) => {}
+            _ => inherited.push(event),
+        }
+    }
+    inherited
 }
 
 enum ReadStage {
@@ -97,6 +437,9 @@ impl Worker {
         self.lines.clear();
         self.task_history.clear();
         self.task_history_queue.clear();
+        self.directory = None;
+        self.directory_request = None;
+        self.inherited = None;
         self.workflow.clear();
         if let Some(request) = &mut self.task_history_request {
             request.current = false;
@@ -124,7 +467,13 @@ impl Worker {
         history.seen_reply = history.latest_reply;
         if !creation_failed
             && ((!self.lines.contains_key(branch_id)
-                && (history.window.through.is_some() || history.done || history.error.is_some()))
+                && (history.window.through.is_some()
+                    || history.done
+                    || history.error.is_some()
+                    || self
+                        .task_history_request
+                        .as_ref()
+                        .is_some_and(|request| request.current && request.branch_id == branch_id)))
                 || history.window_error.is_some())
         {
             history.window = Default::default();
@@ -276,9 +625,17 @@ impl Worker {
         if self.earlier_member(report_start) {
             return;
         }
-        let Some(history) = self.task_history.get_mut(line) else {
+        let Some(history) = self.task_history.get(line) else {
             return;
         };
+        if line == self.default_branch
+            && self.focus == self.default_branch
+            && self.default_branch != ROOT_BRANCH_ID
+            && history.window.before.is_none()
+        {
+            self.earlier_inherited(report_start);
+            return;
+        }
         if !history.done || history.earlier == EarlierRead::Reading {
             return;
         }
@@ -288,6 +645,7 @@ impl Worker {
             }
             return;
         }
+        let history = self.task_history.get_mut(line).expect("a line's history");
         history.earlier = EarlierRead::Reading;
         history.error = None;
         self.task_history_queue.push_back(line.to_owned());
@@ -300,9 +658,16 @@ impl Worker {
         self.task_history
             .get(&self.focus)
             .map_or(Earlier::AtStart, |history| {
-                if history.earlier == EarlierRead::Reading {
+                let inherited_reading = self.focus == self.default_branch
+                    && self
+                        .inherited
+                        .as_ref()
+                        .is_some_and(InheritedHistory::reading);
+                if history.earlier == EarlierRead::Reading || inherited_reading {
                     Earlier::Reading
-                } else if history.window.before.is_some() {
+                } else if history.window.before.is_some()
+                    || self.focus == self.default_branch && !self.inherited_at_start()
+                {
                     Earlier::Unread
                 } else {
                     Earlier::AtStart
@@ -310,7 +675,531 @@ impl Worker {
             })
     }
 
+    fn inherited_at_start(&self) -> bool {
+        self.default_branch == ROOT_BRANCH_ID
+            || self
+                .inherited
+                .as_ref()
+                .is_none_or(InheritedHistory::is_at_start)
+    }
+
+    pub(super) fn ancestor_chain(
+        &self,
+    ) -> Option<(Vec<dim_client::window::AncestorSegmentSpec>, bool)> {
+        let directory = self.directory.as_ref()?;
+        Some(dim_client::window::ancestor_segments(
+            directory,
+            &self.default_branch,
+        ))
+    }
+
+    fn child_window_ready(&self) -> bool {
+        self.task_history
+            .get(&self.default_branch)
+            .is_some_and(|history| {
+                (history.done || history.window_complete) && history.window.before.is_none()
+            })
+    }
+
+    fn ensure_inherited(&mut self) -> Option<&mut InheritedHistory> {
+        if self.default_branch == ROOT_BRANCH_ID {
+            return None;
+        }
+        Some(self.inherited.get_or_insert_with(InheritedHistory::default))
+    }
+
+    fn start_inherited_round(&mut self) {
+        let (segments, reaches_root) = self.ancestor_chain().unwrap_or_default();
+        if let Some(inherited) = &mut self.inherited {
+            inherited.start_round(segments, reaches_root);
+        }
+        self.changed();
+    }
+
+    pub(super) fn begin_inherited(&mut self) {
+        if self.session_id.is_empty() || self.focus != self.default_branch {
+            return;
+        }
+        let ready = self.child_window_ready();
+        let Some(inherited) = self.ensure_inherited() else {
+            return;
+        };
+        if inherited.auto_started || inherited.reading() || !ready {
+            return;
+        }
+        self.start_inherited_round();
+    }
+
+    pub(super) fn reset_inherited(&mut self) {
+        let settled = self.focus == self.default_branch && self.child_window_ready();
+        self.inherited = (self.default_branch != ROOT_BRANCH_ID).then(InheritedHistory::default);
+        if settled && let Some(inherited) = &mut self.inherited {
+            inherited.settle_first_frame();
+        }
+    }
+
+    pub(super) fn register_directory(&mut self, directory: dim_client::wire::BranchDirectory) {
+        for entry in &directory.branches {
+            self.projection.directory(entry);
+            if entry.state == "ended" {
+                let history = self
+                    .task_history
+                    .entry(entry.branch_id.clone())
+                    .or_default();
+                history.ended = true;
+                history.done = true;
+            } else {
+                self.discover_branch(&entry.branch_id);
+            }
+        }
+        self.directory = Some(directory);
+    }
+
+    fn accept_directory(&mut self, directory: dim_client::wire::BranchDirectory) {
+        let known = directory
+            .branches
+            .iter()
+            .any(|entry| entry.branch_id == self.default_branch);
+        let (segments, reaches_root) =
+            dim_client::window::ancestor_segments(&directory, &self.default_branch);
+        self.register_directory(directory);
+        let mut ended = !known;
+        if let Some(inherited) = &mut self.inherited {
+            inherited.apply_chain(segments, reaches_root);
+            if !known {
+                inherited.request = None;
+            } else if let Some(round) = &inherited.round
+                && (inherited.next_unread().is_none() || round.pages_left == 0)
+            {
+                ended = true;
+            }
+        }
+        if ended {
+            self.end_inherited_round();
+        } else {
+            self.begin_inherited();
+            self.changed();
+        }
+    }
+
+    pub(super) fn directory_reply(&mut self, result: Result<serde_json::Value, client::RpcError>) {
+        if self.directory_request.take().is_none() {
+            return;
+        }
+        match result.map_err(|error| error.to_string()).and_then(|value| {
+            serde_json::from_value::<dim_client::wire::BranchDirectory>(value)
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(directory) => self.accept_directory(directory),
+            Err(error) => {
+                self.end_inherited_round();
+                self.send(Update::Notice(format!("Branches: {error}")));
+            }
+        }
+    }
+
+    pub(super) fn enqueue_inherited_tool(&mut self, branch: &str, request: &str, call: &str) {
+        let Some(inherited) = &mut self.inherited else {
+            return;
+        };
+        let Some(segment) = inherited.segment(branch) else {
+            return;
+        };
+        let queued = inherited
+            .tool_request
+            .as_ref()
+            .is_some_and(|tool| tool.is(branch, request, call));
+        if !segment.unrendered_tool(request, call) || queued {
+            return;
+        }
+        let key = InheritedToolKey {
+            branch_id: branch.to_owned(),
+            request_id: request.to_owned(),
+            call_id: call.to_owned(),
+        };
+        if !inherited.tool_queue.contains(&key) {
+            inherited.tool_queue.push_back(key);
+        }
+    }
+
+    pub(super) fn set_inherited_tool_lookup(
+        &mut self,
+        branch: &str,
+        request: &str,
+        call: &str,
+        origin: Option<dim_agent_types::ToolUseView>,
+    ) {
+        let Some(segment) = self
+            .inherited
+            .as_mut()
+            .and_then(|inherited| inherited.segment_mut(branch))
+        else {
+            return;
+        };
+        segment.tool_lookup(request, call, origin);
+        self.changed();
+    }
+
+    pub(super) fn set_tool_lookup(
+        &mut self,
+        branch: &str,
+        request: &str,
+        call: &str,
+        origin: Option<dim_agent_types::ToolUseView>,
+    ) {
+        if let Some(projection) = transcript_mut(&mut self.projection, &mut self.lines, branch) {
+            projection.tool_lookup(request, call, origin);
+        }
+    }
+
+    pub(super) fn tool_origin_needed(&self, branch: &str, request: &str, call: &str) -> bool {
+        let projection = if branch == ROOT_BRANCH_ID {
+            &self.projection
+        } else if let Some(line) = self.lines.get(branch) {
+            &line.projection
+        } else {
+            return false;
+        };
+        projection.rows().iter().any(|row| {
+            row.batch.as_deref() == Some(request)
+                && row.call_id.as_deref() == Some(call)
+                && !row.tool_lookup_done
+        })
+    }
+
+    fn earlier_inherited(&mut self, report_start: bool) {
+        let ready = self.child_window_ready();
+        let inherited = self.ensure_inherited().expect("a non-root default line");
+        if inherited.is_at_start() {
+            if report_start {
+                self.send(Update::Notice("Beginning of conversation".into()));
+            }
+            return;
+        }
+        if inherited.reading() || !ready {
+            return;
+        }
+        self.start_inherited_round();
+    }
+
+    fn end_inherited_round(&mut self) {
+        let child = self
+            .task_history
+            .get(&self.default_branch)
+            .map(|history| &history.consumed);
+        if let Some(inherited) = &mut self.inherited {
+            inherited.end_round(child);
+        }
+        self.changed();
+    }
+
+    pub(super) fn inherited_deadline(&self) -> Option<Instant> {
+        let inherited = self.inherited.as_ref()?;
+        let round = inherited.round.as_ref().map(|round| round.deadline);
+        let first = (!inherited.first_frame_settled)
+            .then_some(inherited.first_frame_deadline)
+            .flatten();
+        let tool = inherited.tool_request.as_ref().map(|tool| tool.deadline);
+        [round, first, tool].into_iter().flatten().min()
+    }
+
+    pub(super) fn inherited_timed_out(&mut self) {
+        let now = Instant::now();
+        let mut changed = false;
+        let expired_tool = self
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.tool_request.as_ref())
+            .filter(|tool| now >= tool.deadline)
+            .map(|tool| tool.key.clone());
+        if let Some(key) = expired_tool {
+            if let Some(inherited) = &mut self.inherited {
+                inherited.tool_request = None;
+            }
+            self.set_inherited_tool_lookup(&key.branch_id, &key.request_id, &key.call_id, None);
+            self.send(Update::Notice("Tool origin: the read timed out".into()));
+            changed = true;
+        }
+        let released = self.inherited.as_mut().is_some_and(|inherited| {
+            inherited
+                .first_frame_deadline
+                .is_some_and(|deadline| now >= deadline)
+                && inherited.settle_first_frame()
+        });
+        changed |= released;
+        let expired_round = self
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.round.as_ref())
+            .is_some_and(|round| now >= round.deadline);
+        if expired_round {
+            if let Some(inherited) = &mut self.inherited {
+                inherited.request = None;
+            }
+            self.directory_request = None;
+            self.end_inherited_round();
+            self.send(Update::Notice("Earlier history: the read timed out".into()));
+            changed = true;
+        }
+        if changed {
+            self.changed();
+        }
+    }
+
+    pub(super) fn inherited_tool_reply(
+        &mut self,
+        result: Result<serde_json::Value, client::RpcError>,
+    ) {
+        let Some(tool) = self
+            .inherited
+            .as_mut()
+            .and_then(|inherited| inherited.tool_request.take())
+        else {
+            return;
+        };
+        let (origin, notice) = tool_origin(
+            result,
+            &tool.key.branch_id,
+            &tool.key.request_id,
+            &tool.key.call_id,
+        );
+        self.set_inherited_tool_lookup(
+            &tool.key.branch_id,
+            &tool.key.request_id,
+            &tool.key.call_id,
+            origin,
+        );
+        if let Some(notice) = notice {
+            self.send(Update::Notice(notice));
+        }
+    }
+
+    pub(super) fn history_read(&self) -> (bool, dim_client::window::DisplayMode) {
+        let display = self
+            .client
+            .supports(&["session.history.display", "session.history.detail"]);
+        let mode =
+            dim_client::window::DisplayMode::negotiate(|feature| self.client.offers(feature));
+        (display, mode)
+    }
+
+    async fn poll_inherited(&mut self) {
+        if self.session_id.is_empty() {
+            return;
+        }
+        let Some(inherited) = self.inherited.as_ref() else {
+            return;
+        };
+        let Some(round) = &inherited.round else {
+            return;
+        };
+        if Instant::now() >= round.deadline {
+            self.inherited_timed_out();
+            return;
+        }
+        if inherited.request.is_some() || self.directory_request.is_some() {
+            return;
+        }
+        if let Some(index) = inherited.next_unread() {
+            if round.pages_left == 0 {
+                self.end_inherited_round();
+                return;
+            }
+            let (display, mode) = self.history_read();
+            let branch = inherited.segments[index].branch_id.clone();
+            let params = inherited.segments[index].window.params_with_display(
+                &self.session_id,
+                &branch,
+                mode,
+            );
+            let method = if display {
+                "session.history.display"
+            } else {
+                "session.history"
+            };
+            return match self.client.send(method, params).await {
+                Ok(id) => {
+                    if let Some(inherited) = &mut self.inherited {
+                        inherited.request = Some(InheritedRequest {
+                            id,
+                            branch_id: branch,
+                        });
+                    }
+                }
+                Err(error) => {
+                    self.end_inherited_round();
+                    self.send(Update::Notice(format!("Earlier history: {error}")));
+                }
+            };
+        }
+        if inherited.chain_complete || round.pages_left == 0 {
+            self.end_inherited_round();
+            return;
+        }
+        if round.queried_directory {
+            self.end_inherited_round();
+            return;
+        }
+        if !self.client.supports(&["session.branches"]) {
+            self.end_inherited_round();
+            self.send(Update::Notice(
+                "Branches: this daemon cannot read the branch directory".into(),
+            ));
+            return;
+        }
+        match self
+            .client
+            .send("session.branches", json!({"sessionId": self.session_id}))
+            .await
+        {
+            Ok(id) => {
+                self.directory_request = Some(id);
+                if let Some(round) = self
+                    .inherited
+                    .as_mut()
+                    .and_then(|inherited| inherited.round.as_mut())
+                {
+                    round.queried_directory = true;
+                }
+            }
+            Err(error) => {
+                self.end_inherited_round();
+                self.send(Update::Notice(format!("Branches: {error}")));
+            }
+        }
+    }
+
+    pub(super) fn inherited_reply(
+        &mut self,
+        result: Result<serde_json::Value, client::RpcError>,
+    ) -> crate::Result<()> {
+        let Some(request) = self
+            .inherited
+            .as_mut()
+            .and_then(|inherited| inherited.request.take())
+        else {
+            return Ok(());
+        };
+        if self
+            .inherited
+            .as_ref()
+            .is_none_or(|inherited| inherited.round.is_none())
+        {
+            return Ok(());
+        }
+        if let Err(error) = &result
+            && client::is_shutdown_rpc_error(error)
+        {
+            return Err(Box::new(result.unwrap_err()));
+        }
+        let index = self.inherited.as_ref().and_then(|inherited| {
+            inherited
+                .segments
+                .iter()
+                .position(|segment| segment.branch_id == request.branch_id)
+        });
+        let Some(index) = index else {
+            self.end_inherited_round();
+            self.send(Update::Notice("Earlier history line changed".into()));
+            return Ok(());
+        };
+        let (display, mode) = self.history_read();
+        let parsed = result.map_err(|error| error.to_string()).and_then(|value| {
+            let inherited = self.inherited.as_mut().expect("an inherited read");
+            let segment = &mut inherited.segments[index];
+            if display {
+                let page: dim_client::wire::DisplayPage = serde_json::from_value(value)
+                    .map_err(|error| format!("Invalid history reply: {error}"))?;
+                segment
+                    .window
+                    .push_display(page, mode)
+                    .map_err(|error| error.to_string())
+            } else {
+                let page: dim_client::wire::HistoryWindow = serde_json::from_value(value)
+                    .map_err(|error| format!("Invalid history reply: {error}"))?;
+                segment.window.push(page).map_err(|error| error.to_string())
+            }
+        });
+        let (done, events) = match parsed {
+            Ok(_) => {
+                let inherited = self.inherited.as_mut().expect("an inherited read");
+                let segment = &mut inherited.segments[index];
+                (segment.window.before.is_none(), segment.window.take())
+            }
+            Err(error) => {
+                self.end_inherited_round();
+                self.send(Update::Notice(format!("Earlier history: {error}")));
+                return Ok(());
+            }
+        };
+        let consumed = events.iter().filter_map(|event| match &event.content {
+            EventContent::InputConsumed(data) => Some(data.input_id.clone()),
+            _ => None,
+        });
+        let inherited = self.inherited.as_mut().expect("an inherited read");
+        let segment = &mut inherited.segments[index];
+        segment.consumed.extend(consumed);
+        segment.done = done;
+        segment.dirty = true;
+        segment.events.splice(0..0, events);
+        if let Some(round) = &mut inherited.round {
+            round.pages_left = round.pages_left.saturating_sub(1);
+        }
+        let finished = inherited.round.as_ref().is_some_and(|round| {
+            round.pages_left == 0 || round.queried_directory && inherited.next_unread().is_none()
+        }) || inherited.chain_complete && inherited.next_unread().is_none();
+        if finished {
+            self.end_inherited_round();
+        }
+        Ok(())
+    }
+
+    async fn poll_inherited_tool(&mut self) {
+        if self.session_id.is_empty() {
+            return;
+        }
+        let Some(inherited) = self.inherited.as_mut() else {
+            return;
+        };
+        if inherited.tool_request.is_some() {
+            return;
+        }
+        let Some(key) = inherited.tool_queue.pop_front() else {
+            return;
+        };
+        let needed = inherited
+            .segment(&key.branch_id)
+            .is_some_and(|segment| segment.unrendered_tool(&key.request_id, &key.call_id));
+        if !needed {
+            return;
+        }
+        let params = json!({
+            "sessionId": self.session_id,
+            "branchId": key.branch_id,
+            "requestId": key.request_id,
+            "callId": key.call_id,
+        });
+        match self.client.send("session.tool.get", params).await {
+            Ok(id) => {
+                if let Some(inherited) = &mut self.inherited {
+                    inherited.tool_request = Some(InheritedTool {
+                        id,
+                        key,
+                        deadline: Instant::now() + INHERITED_TIMEOUT,
+                    });
+                }
+            }
+            Err(error) => {
+                self.set_inherited_tool_lookup(&key.branch_id, &key.request_id, &key.call_id, None);
+                self.send(Update::Notice(format!("Tool origin: {error}")));
+                self.changed();
+            }
+        }
+    }
+
     pub(super) async fn poll_task_history(&mut self) -> crate::Result<()> {
+        self.poll_inherited().await;
+        self.poll_inherited_tool().await;
         if self.task_history_request.is_some() || self.session_id.is_empty() {
             return Ok(());
         }
@@ -344,15 +1233,7 @@ impl Worker {
             }
         }
         if let Some((branch_id, request_id, call_id)) = self.tool_origins.pop_front() {
-            if !transcript_mut(&mut self.projection, &mut self.lines, &branch_id).is_some_and(
-                |projection| {
-                    projection.rows().iter().any(|row| {
-                        row.batch.as_deref() == Some(&request_id)
-                            && row.call_id.as_deref() == Some(&call_id)
-                            && !row.tool_lookup_done
-                    })
-                },
-            ) {
+            if !self.tool_origin_needed(&branch_id, &request_id, &call_id) {
                 return Ok(());
             }
             let params = json!({
@@ -375,11 +1256,7 @@ impl Worker {
                     })
                 }
                 Err(error) => {
-                    if let Some(projection) =
-                        transcript_mut(&mut self.projection, &mut self.lines, &branch_id)
-                    {
-                        projection.tool_lookup(&request_id, &call_id, None);
-                    }
+                    self.set_tool_lookup(&branch_id, &request_id, &call_id, None);
                     self.send(Update::Notice(format!("Tool origin: {error}")));
                     self.changed();
                 }
@@ -518,39 +1395,10 @@ impl Worker {
             call_id,
         } = &request.stage
         {
-            let read = result.map_err(|error| error.to_string()).and_then(|value| {
-                serde_json::from_value::<dim_agent_types::ToolRead>(value)
-                    .map_err(|error| error.to_string())
-            });
-            match read {
-                Ok(read)
-                    if read.branch_id == request.branch_id
-                        && read.call.as_ref().is_none_or(|call| {
-                            call.request_id == *request_id && call.call.id == *call_id
-                        }) =>
-                {
-                    if let Some(projection) =
-                        transcript_mut(&mut self.projection, &mut self.lines, &request.branch_id)
-                    {
-                        projection.tool_lookup(request_id, call_id, read.call);
-                    }
-                }
-                Ok(_) => {
-                    if let Some(projection) =
-                        transcript_mut(&mut self.projection, &mut self.lines, &request.branch_id)
-                    {
-                        projection.tool_lookup(request_id, call_id, None);
-                    }
-                    self.send(Update::Notice("Tool origin identity changed".into()));
-                }
-                Err(error) => {
-                    if let Some(projection) =
-                        transcript_mut(&mut self.projection, &mut self.lines, &request.branch_id)
-                    {
-                        projection.tool_lookup(request_id, call_id, None);
-                    }
-                    self.send(Update::Notice(format!("Tool origin: {error}")));
-                }
+            let (origin, notice) = tool_origin(result, &request.branch_id, request_id, call_id);
+            self.set_tool_lookup(&request.branch_id, request_id, call_id, origin);
+            if let Some(notice) = notice {
+                self.send(Update::Notice(notice));
             }
             self.changed();
             return Ok(());
@@ -618,27 +1466,36 @@ impl Worker {
             .map(str::to_owned);
         let fatal =
             request.branch_id == self.default_branch && !self.task_history[&request.branch_id].done;
-        let display = self
-            .client
-            .supports(&["session.history.display", "session.history.detail"]);
+        let (display, mode) = self.history_read();
         let transcript = self.client.offers("session.history.display.transcript");
         let mut at_start = false;
+        let needs_ancestors =
+            self.default_branch != ROOT_BRANCH_ID && request.branch_id == self.default_branch;
         let result = result.map_err(|error| error.to_string()).and_then(|value| {
-            let page = if display {
+            let history = self
+                .task_history
+                .get_mut(&request.branch_id)
+                .expect("current history");
+            if display {
                 let page: dim_client::wire::DisplayPage = serde_json::from_value(value)
                     .map_err(|error| format!("Invalid history reply: {error}"))?;
                 at_start = transcript && page.done();
-                page.into()
+                if needs_ancestors {
+                    history
+                        .window
+                        .push_display(page, mode)
+                        .map_err(|error| error.to_string())
+                } else {
+                    history
+                        .window
+                        .push(page.into())
+                        .map_err(|error| error.to_string())
+                }
             } else {
-                serde_json::from_value(value)
-                    .map_err(|error| format!("Invalid history reply: {error}"))?
-            };
-            self.task_history
-                .get_mut(&request.branch_id)
-                .expect("current history")
-                .window
-                .push(page)
-                .map_err(|error| error.to_string())
+                let page: dim_client::wire::HistoryWindow = serde_json::from_value(value)
+                    .map_err(|error| format!("Invalid history reply: {error}"))?;
+                history.window.push(page).map_err(|error| error.to_string())
+            }
         });
         let window_ready = matches!(result, Ok(true));
         match result {
@@ -661,11 +1518,20 @@ impl Worker {
                     .get_mut(&request.branch_id)
                     .expect("current history");
                 history.window_error = None;
+                let earlier = history.earlier == EarlierRead::Reading;
                 let events = history.window.take_transcript(at_start);
+                let mut consumed_changed = false;
+                if request.branch_id != ROOT_BRANCH_ID {
+                    for event in &events {
+                        if let EventContent::InputConsumed(data) = &event.content {
+                            consumed_changed |= history.consumed.insert(data.input_id.clone());
+                        }
+                    }
+                }
                 let missing_prefix =
                     history.window.dropped_pages() || history.window.before.is_some() && !at_start;
                 history.window_complete = true;
-                if history.earlier == EarlierRead::Reading {
+                if earlier {
                     history.earlier = EarlierRead::None;
                     let mut older = Projection::for_branch(&request.branch_id);
                     for event in events {
@@ -684,6 +1550,18 @@ impl Worker {
                     }
                     self.task_history_queue.push_back(request.branch_id.clone());
                 }
+                if consumed_changed && request.branch_id == self.default_branch {
+                    let consumed = self
+                        .task_history
+                        .get(&self.default_branch)
+                        .map(|history| &history.consumed);
+                    if let Some(consumed) = consumed
+                        && let Some(inherited) = &mut self.inherited
+                    {
+                        inherited.refresh_all(consumed);
+                    }
+                }
+                self.begin_inherited();
                 if missing_prefix {
                     self.projection.missing_history(&request.branch_id);
                     if let Some(line) = self.lines.get_mut(&request.branch_id) {
@@ -782,6 +1660,7 @@ impl Worker {
                 self.task_event(branch, event);
             }
         }
+        self.begin_inherited();
         self.changed();
     }
 
@@ -3330,5 +4209,2369 @@ mod tests {
         assert_eq!(initial["params"]["transcript"], true);
         assert!(initial["params"].get("entries").is_none());
         assert_eq!(initial["params"]["limit"], 32);
+    }
+
+    fn inherited_directory(value: serde_json::Value) -> dim_client::wire::BranchDirectory {
+        serde_json::from_value(value).expect("a branch directory")
+    }
+
+    fn consumed(sequence: u64, input_id: &str) -> serde_json::Value {
+        json!({
+            "id": format!("consumed-{sequence}"), "sequence": sequence, "create_at": 2000,
+            "type": "input", "name": "consumed", "data": {"input_id": input_id}
+        })
+    }
+
+    fn applied(sequence: u64, input_id: &str) -> serde_json::Value {
+        json!({
+            "id": format!("applied-{sequence}"), "sequence": sequence, "create_at": 2000,
+            "type": "input", "name": "applied", "data": {"input_id": input_id, "mode": "append"}
+        })
+    }
+
+    fn message(sequence: u64, input_id: &str, text: &str) -> serde_json::Value {
+        json!({
+            "id": input_id, "sequence": sequence, "create_at": 2000,
+            "type": "input", "name": "message",
+            "data": {"user": {"content": [{"type": "text", "text": text}]}, "mode": "append"}
+        })
+    }
+
+    fn raw(sequence: u64, text: &str) -> serde_json::Value {
+        json!({
+            "id": format!("raw-{sequence}"), "sequence": sequence, "create_at": 2000,
+            "type": "input", "name": "message",
+            "data": {"blocks": [{"type": "raw", "text": text}]}
+        })
+    }
+
+    async fn inherited_reply(worker: &mut Worker, page: serde_json::Value) {
+        let id = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.request.as_ref())
+            .expect("an inherited read in flight")
+            .id;
+        worker
+            .message(Message::Response {
+                id,
+                result: Ok(page),
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn inherited_fail(worker: &mut Worker) {
+        let id = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.request.as_ref())
+            .expect("an inherited read in flight")
+            .id;
+        worker
+            .message(Message::Response {
+                id,
+                result: Err(client::RpcError {
+                    code: -32603,
+                    message: "the parent read failed".into(),
+                    data: None,
+                }),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_default_child_inherits_the_parent_history_up_to_its_cut() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 6},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 6, "state": "open", "head": 3}
+            ]
+        })));
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window.through = Some(3);
+            history.consumed.insert("root-first".into());
+        }
+        worker.replay("child", tell(message(1, "child-input", "edited question")));
+        worker.replay("child", tell(consumed(2, "child-input")));
+
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        let branch = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.request.as_ref())
+            .expect("the parent read is in flight")
+            .branch_id
+            .clone();
+        assert_eq!(branch, "main", "the direct parent is read first");
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [
+                    message(1, "root-first", "first question"),
+                    applied(2, "root-first"),
+                    text(3, "root-answer", "the first answer"),
+                    raw(4, "! echo hidden"),
+                    message(5, "queued", "queued and never taken"),
+                    applied(6, "queued"),
+                ],
+                "through": 6,
+                "nextBefore": 1,
+                "nextAfter": 6,
+            }),
+        )
+        .await;
+
+        let rows: Vec<_> = worker.inherited.as_ref().unwrap().rows().cloned().collect();
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            vec!["first question", "the first answer"],
+            "only the consumed question and its answer are inherited"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.branch_id.as_deref() == Some("main")),
+            "inherited rows name the line they came from"
+        );
+        assert!(
+            rows.iter().all(|row| row.row_id.starts_with("main:")),
+            "inherited row identities are separated by line"
+        );
+        assert_eq!(
+            worker.earlier_view(),
+            Earlier::AtStart,
+            "the parent reached its start, so the conversation is complete"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_boundary_zero_ancestor_is_skipped_and_the_next_ancestor_is_inherited() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 6},
+                {"branchId": "first", "parentBranchId": "main", "branchPoint": 6, "state": "open", "head": 2},
+                {"branchId": "child", "parentBranchId": "first", "branchPoint": 0, "state": "open", "head": 2}
+            ]
+        })));
+        worker.discover_branch("child");
+        let history = worker.task_history.get_mut("child").unwrap();
+        history.done = true;
+        history.window.through = Some(2);
+
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        let branch = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.request.as_ref())
+            .expect("an ancestor read is in flight")
+            .branch_id
+            .clone();
+        assert_eq!(
+            branch, "main",
+            "a zero cut skips the empty direct parent but keeps its ancestor"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_page_that_reaches_its_start_continues_into_the_parent() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 20},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 20, "state": "open", "head": 20}
+            ]
+        })));
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window.before = Some(10);
+            history.window.through = Some(20);
+            history.consumed.insert("root-first".into());
+        }
+        worker.apply("child", tell(text(19, "child-answer", "the child answer")));
+
+        worker.earlier("child", false);
+        assert_eq!(worker.earlier_view(), Earlier::Reading);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            json!({
+                "events": [
+                    message(1, "child-input", "edited question"),
+                    consumed(2, "child-input"),
+                ],
+                "through": 20,
+                "nextBefore": 1,
+                "nextAfter": 2,
+            }),
+        )
+        .await;
+        assert!(
+            worker.task_history["child"].window.before.is_none(),
+            "the child page reached the start of its own line"
+        );
+        worker.poll_task_history().await.unwrap();
+        assert_eq!(
+            worker
+                .inherited
+                .as_ref()
+                .and_then(|inherited| inherited.request.as_ref())
+                .map(|request| request.branch_id.as_str()),
+            Some("main"),
+            "the same earlier scroll continues into the parent"
+        );
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [
+                    message(1, "root-first", "first question"),
+                    applied(2, "root-first"),
+                    text(3, "root-answer", "the first answer"),
+                ],
+                "through": 20,
+                "nextBefore": 1,
+                "nextAfter": 3,
+            }),
+        )
+        .await;
+        let rows: Vec<_> = worker.inherited.as_ref().unwrap().rows().cloned().collect();
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            vec!["first question", "the first answer"]
+        );
+        assert_eq!(worker.earlier_view(), Earlier::AtStart);
+    }
+
+    #[tokio::test]
+    async fn a_consumed_append_without_applied_keeps_its_place_and_is_not_pending() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 4},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 4, "state": "open", "head": 2}
+            ]
+        })));
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window.through = Some(2);
+        }
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [
+                    text(1, "root-answer", "before the append"),
+                    message(2, "appended", "appended while the parent was open"),
+                    consumed(3, "appended"),
+                    text(4, "root-after", "after the append"),
+                ],
+                "through": 4,
+                "nextBefore": 1,
+                "nextAfter": 4,
+            }),
+        )
+        .await;
+        let rows: Vec<_> = worker.inherited.as_ref().unwrap().rows().cloned().collect();
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            vec![
+                "before the append",
+                "appended while the parent was open",
+                "after the append"
+            ],
+            "the inherited append stays at its place between the parent's rows"
+        );
+        let appended = rows
+            .iter()
+            .find(|row| row.text == "appended while the parent was open")
+            .unwrap();
+        assert!(!appended.pending, "an inherited append is not pending");
+    }
+
+    #[tokio::test]
+    async fn a_failed_parent_read_leaves_the_child_usable_and_retries() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 6},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 6, "state": "open", "head": 2}
+            ]
+        })));
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window.through = Some(2);
+        }
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_fail(&mut worker).await;
+        assert_eq!(
+            worker.earlier_view(),
+            Earlier::Unread,
+            "a failed parent read leaves earlier history to read"
+        );
+        assert!(
+            worker.task_history["child"].error.is_none(),
+            "the child line's history is not failed by the parent read"
+        );
+
+        worker.earlier("child", false);
+        worker.poll_task_history().await.unwrap();
+        assert!(
+            worker
+                .inherited
+                .as_ref()
+                .is_some_and(|inherited| inherited.request.is_some()),
+            "scrolling up retries the parent read"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_parent_read_does_not_take_the_child_history_request_slot() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 6},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 6, "state": "open", "head": 2}
+            ]
+        })));
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window.through = Some(2);
+        }
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        assert!(
+            worker
+                .inherited
+                .as_ref()
+                .is_some_and(|inherited| inherited.request.is_some())
+        );
+
+        worker.discover_branch("other");
+        worker
+            .lines
+            .insert("other".into(), LineProjection::new("other"));
+        worker.task_history_queue.push_back("other".into());
+        worker.poll_task_history().await.unwrap();
+        assert!(
+            worker.task_history_request.is_some(),
+            "the child keeps its own request slot while the parent read is in flight"
+        );
+        assert!(
+            worker
+                .inherited
+                .as_ref()
+                .is_some_and(|inherited| inherited.request.is_some()),
+            "the parent read stays in its own slot"
+        );
+    }
+    fn tool_result(sequence: u64, request: &str, call: &str, text: &str) -> serde_json::Value {
+        json!({
+            "id": format!("result-{sequence}"), "sequence": sequence, "create_at": 2000,
+            "type": "step", "name": "tool-result",
+            "data": {"turn_id": "t2", "request_id": request,
+                "results": [{"call_id": call, "result": {"content": text}}]}
+        })
+    }
+
+    fn compaction_start(sequence: u64) -> serde_json::Value {
+        json!({
+            "id": format!("compaction-start-{sequence}"), "sequence": sequence, "create_at": 2000,
+            "type": "context", "name": "compaction-start",
+            "data": {"through": 2, "trigger": "threshold", "strategy": "summary"}
+        })
+    }
+
+    fn compaction_summary(sequence: u64, start: u64) -> serde_json::Value {
+        json!({
+            "id": format!("compaction-summary-{sequence}"), "sequence": sequence, "create_at": 2000,
+            "type": "display", "name": "compaction",
+            "data": {"start": start, "strategy": "summary"}
+        })
+    }
+
+    fn tool_origin(name: &str) -> ToolUseView {
+        serde_json::from_value(json!({
+            "turn_id": "t2", "request_id": "r1",
+            "call": {"id": "c1", "name": name, "input": {"path": "x"}}
+        }))
+        .expect("a tool use")
+    }
+
+    async fn inherited_worker() -> Worker {
+        let features = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.history.detail",
+        ];
+        let (mut worker, _receiver, _sent) = crate::session_host::test_worker(&features).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.reset_inherited();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        worker.discover_branch("child");
+        let history = worker.task_history.get_mut("child").unwrap();
+        history.done = true;
+        history.window.through = Some(2);
+        worker
+    }
+
+    #[tokio::test]
+    async fn inherited_tool_lookup_survives_a_replay_and_is_asked_once() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [tool_result(6, "r1", "c1", "ok")],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 6,
+            }),
+        )
+        .await;
+        worker.enqueue_inherited_tool("main", "r1", "c1");
+        assert_eq!(worker.inherited.as_ref().unwrap().tool_queue.len(), 1);
+        worker.poll_task_history().await.unwrap();
+        let id = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.tool_request.as_ref())
+            .expect("an inherited tool read")
+            .id;
+        worker
+            .message(Message::Response {
+                id,
+                result: Ok(json!({
+                    "branchId": "main",
+                    "through": 8,
+                    "call": {
+                        "turn_id": "t2",
+                        "request_id": "r1",
+                        "call": {"id": "c1", "name": "read", "input": {"path": "x"}}
+                    }
+                })),
+            })
+            .await
+            .unwrap();
+        let find = |worker: &Worker, call: &str| {
+            worker
+                .inherited
+                .as_ref()
+                .unwrap()
+                .rows()
+                .find(|row| row.call_id.as_deref() == Some(call))
+                .cloned()
+                .unwrap()
+        };
+        let row = find(&worker, "c1");
+        assert_eq!(row.tool_name.as_deref(), Some("read"));
+        assert_eq!(row.tool_input.as_ref().unwrap()["path"], json!("x"));
+        worker.enqueue_inherited_tool("main", "r1", "c1");
+        assert!(
+            worker.inherited.as_ref().unwrap().tool_queue.is_empty(),
+            "a resolved call is not asked again"
+        );
+
+        worker
+            .inherited
+            .as_mut()
+            .unwrap()
+            .refresh_all(&Default::default());
+        let row = find(&worker, "c1");
+        assert_eq!(row.tool_name.as_deref(), Some("read"));
+        assert_eq!(row.tool_input.as_ref().unwrap()["path"], json!("x"));
+    }
+
+    #[tokio::test]
+    async fn inherited_compaction_detail_survives_a_replay() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [compaction_start(6), compaction_summary(7, 6)],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 7,
+            }),
+        )
+        .await;
+        let target = crate::model::view::CompactionTarget {
+            session_id: "s1".into(),
+            branch_id: "main".into(),
+            event_id: "compaction-summary-7".into(),
+            sequence: 7,
+            inherited: true,
+        };
+        worker.compaction_targets(std::collections::BTreeSet::from([target.clone()]));
+        worker.poll_compaction().await;
+        assert!(worker.compaction_in_flight());
+        worker.compaction_reply(Ok(json!({
+            "eventId": "compaction-summary-7",
+            "sequence": 7,
+            "data": {
+                "through": 8,
+                "status": "completed",
+                "retain_from": "compaction-summary-7",
+                "replacement": [],
+                "strategy": "summary",
+                "diagnostics": {
+                    "reason": "auto",
+                    "trigger": "threshold",
+                    "estimatedInputTokens": 300.0,
+                    "entriesReplaced": 3,
+                    "modelCallCount": 1,
+                    "durationMs": 10,
+                    "strategy": {"kind": "summary"}
+                }
+            }
+        })));
+        let state = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .rows()
+            .find_map(|row| row.compaction.as_ref()?.detail.as_ref())
+            .map(|detail| detail.state.clone());
+        assert_eq!(state, Some(CompactionDetailState::Loaded));
+
+        worker
+            .inherited
+            .as_mut()
+            .unwrap()
+            .refresh_all(&Default::default());
+        let state = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .rows()
+            .find_map(|row| row.compaction.as_ref()?.detail.as_ref())
+            .map(|detail| detail.state.clone());
+        assert_eq!(state, Some(CompactionDetailState::Loaded));
+    }
+
+    #[tokio::test]
+    async fn an_inherited_timeout_notifies_once_and_retries_on_scroll() {
+        let (mut worker, receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        worker.discover_branch("child");
+        let history = worker.task_history.get_mut("child").unwrap();
+        history.done = true;
+        history.window.through = Some(2);
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        let old = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.request.as_ref())
+            .unwrap()
+            .id;
+        worker
+            .inherited
+            .as_mut()
+            .unwrap()
+            .round
+            .as_mut()
+            .unwrap()
+            .deadline = Instant::now();
+        worker.inherited_timed_out();
+        assert!(
+            worker
+                .inherited
+                .as_ref()
+                .is_some_and(|inherited| inherited.request.is_none())
+        );
+        assert_eq!(worker.earlier_view(), Earlier::Unread);
+        let notices: Vec<_> = receiver
+            .try_iter()
+            .filter_map(|update| match update {
+                Update::Notice(text) => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            notices
+                .iter()
+                .filter(|text| text.contains("timed out"))
+                .count(),
+            1
+        );
+
+        worker.earlier("child", false);
+        worker.poll_task_history().await.unwrap();
+        let fresh = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.request.as_ref())
+            .unwrap()
+            .id;
+        assert_ne!(fresh, old);
+        worker
+            .message(Message::Response {
+                id: old,
+                result: Ok(json!({
+                    "events": [text(1, "r0", "late")],
+                    "through": 8,
+                    "nextBefore": 1,
+                    "nextAfter": 1,
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(worker.inherited.as_ref().unwrap().rows().next().is_none());
+    }
+    #[tokio::test]
+    async fn a_stale_directory_is_read_before_the_parent_history() {
+        let (mut worker, _receiver, _sent) = crate::session_host::test_worker(&[
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.branches",
+        ])
+        .await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window.through = Some(2);
+        }
+        worker.directory = None;
+        worker.begin_inherited();
+        assert!(worker.inherited.as_ref().unwrap().reading());
+        worker.poll_task_history().await.unwrap();
+        let id = worker
+            .directory_request
+            .expect("a directory read in flight");
+        worker
+            .message(Message::Response {
+                id,
+                result: Ok(json!({
+                    "defaultBranchId": "child",
+                    "branches": [
+                        {"branchId": "main", "state": "open", "head": 8},
+                        {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+                    ]
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(worker.inherited.as_ref().unwrap().reading());
+        assert_eq!(
+            worker
+                .inherited
+                .as_ref()
+                .and_then(|inherited| inherited.request.as_ref())
+                .map(|request| request.branch_id.as_str()),
+            None
+        );
+        worker.poll_task_history().await.unwrap();
+        assert_eq!(
+            worker
+                .inherited
+                .as_ref()
+                .and_then(|inherited| inherited.request.as_ref())
+                .map(|request| request.branch_id.as_str()),
+            Some("main")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_newly_listed_child_rebuilds_the_inherited_chain() {
+        let mut worker = inherited_worker().await;
+        worker.default_branch = "new".into();
+        worker.focus = "new".into();
+        worker.discover_branch("new");
+        {
+            let history = worker.task_history.get_mut("new").unwrap();
+            history.done = true;
+            history.window.through = Some(2);
+        }
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "new",
+            "branches": [{"branchId":"main","state":"open","head":8}]
+        })));
+        worker.begin_inherited();
+        assert!(worker.inherited.as_ref().unwrap().reading());
+        assert!(worker.inherited.as_ref().unwrap().rows().next().is_none());
+        worker.accept_directory(inherited_directory(json!({
+            "defaultBranchId": "new",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "new", "parentBranchId": "main", "branchPoint": 8,
+                    "state": "open", "head": 2}
+            ]
+        })));
+        assert!(
+            worker
+                .inherited
+                .as_ref()
+                .and_then(|inherited| inherited.request.as_ref())
+                .is_none()
+        );
+        worker.poll_task_history().await.unwrap();
+        assert_eq!(
+            worker
+                .inherited
+                .as_ref()
+                .and_then(|inherited| inherited.request.as_ref())
+                .map(|request| request.branch_id.as_str()),
+            Some("main")
+        );
+    }
+    fn exec_started(sequence: u64, task: &str) -> serde_json::Value {
+        json!({
+            "id": format!("exec-started-{sequence}"),
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "exec",
+            "name": "started",
+            "data": {
+                "turn_id": "t2",
+                "request_id": "r1",
+                "call_id": "c2",
+                "task_id": task,
+                "description": format!("run {task}"),
+                "output_path": "/tmp/out"
+            }
+        })
+    }
+
+    fn exec_ended(sequence: u64, task: &str) -> serde_json::Value {
+        json!({
+            "id": format!("exec-ended-{sequence}"),
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "exec",
+            "name": "ended",
+            "data": {"task_id": task, "status": "completed", "result": {"content": "done"}}
+        })
+    }
+
+    fn collaboration_request(sequence: u64, id: &str) -> serde_json::Value {
+        json!({
+            "id": id,
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "collaboration",
+            "name": "request",
+            "data": {
+                "turn_id": "t2",
+                "request_id": "r1",
+                "call_id": "c1",
+                "target": {"kind": "agent", "agent_id": "helper"},
+                "prompt": "help"
+            }
+        })
+    }
+
+    fn collaboration_result(sequence: u64, request: &str) -> serde_json::Value {
+        json!({
+            "id": format!("collaboration-result-{sequence}"),
+            "sequence": sequence,
+            "create_at": 2000,
+            "type": "collaboration",
+            "name": "result",
+            "data": {
+                "request_event_id": request,
+                "agent_id": "helper",
+                "session_id": "member",
+                "text": "done",
+                "status": "completed"
+            }
+        })
+    }
+
+    fn sample_inherited_events() -> Vec<serde_json::Value> {
+        vec![
+            said(1, "old input"),
+            text(
+                2,
+                "r0",
+                "part one with a literal <thinking>example</thinking> tail",
+            ),
+            tool_use_start(3, "r1", "c1"),
+            tool_result(4, "r1", "c1", "tool output"),
+            exec_started(5, "task-a"),
+            exec_ended(6, "task-a"),
+            collaboration_request(7, "collab-7"),
+            collaboration_result(8, "collab-7"),
+            compaction_start(9),
+            compaction_summary(10, 9),
+            message(11, "q2", "queued input"),
+            applied(12, "q2"),
+            input_deleted(13, "withdrawn"),
+            text(14, "r2", "<thinking>literal example</thinking> after"),
+            consumed(15, "q2"),
+            exec_started(16, "task-b"),
+        ]
+    }
+
+    fn inherited_row_signature(row: &ViewRow) -> String {
+        format!(
+            "{:?}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+            row.kind,
+            row.text,
+            row.branch_id,
+            row.call_id,
+            row.tool_name,
+            row.tool_input,
+            row.result_text,
+            row.compaction.as_ref().map(|view| (
+                &view.state,
+                &view.text,
+                view.detail.as_ref().map(|detail| (
+                    &detail.event_id,
+                    detail.sequence,
+                    &detail.state
+                ))
+            )),
+            row.pending
+        )
+    }
+
+    async fn inherited_rows_per_page(pages: Vec<serde_json::Value>) -> Vec<Vec<String>> {
+        let mut worker = inherited_worker().await;
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 30},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 30, "state": "open", "head": 2}
+            ]
+        })));
+        worker
+            .task_history
+            .get_mut("child")
+            .unwrap()
+            .consumed
+            .insert("q2".into());
+        worker.begin_inherited();
+        let mut seen = Vec::new();
+        let count = pages.len();
+        for (index, page) in pages.into_iter().enumerate() {
+            if index > 0 {
+                worker.earlier("child", false);
+            }
+            worker.poll_task_history().await.unwrap();
+            worker
+                .inherited
+                .as_mut()
+                .unwrap()
+                .round
+                .as_mut()
+                .unwrap()
+                .pages_left = 1;
+            inherited_reply(&mut worker, page).await;
+            seen.push(
+                worker
+                    .inherited
+                    .as_ref()
+                    .unwrap()
+                    .rows()
+                    .map(|row| inherited_row_signature(row))
+                    .collect::<Vec<_>>(),
+            );
+            assert!(
+                index + 1 == count || !worker.inherited.as_ref().unwrap().reading(),
+                "one page ends its round"
+            );
+        }
+        seen
+    }
+
+    async fn inherited_rows_for(page: serde_json::Value) -> Vec<String> {
+        inherited_rows_per_page(vec![page])
+            .await
+            .pop()
+            .expect("one page")
+    }
+
+    fn inherited_page(
+        events: &[serde_json::Value],
+        next_before: u64,
+        next_after: u64,
+    ) -> serde_json::Value {
+        json!({
+            "events": events,
+            "through": 30,
+            "nextBefore": next_before,
+            "nextAfter": next_after,
+        })
+    }
+
+    #[tokio::test]
+    async fn every_pagination_boundary_replays_the_same_inherited_rows() {
+        let events = sample_inherited_events();
+        for event in &events {
+            tell(event.clone());
+        }
+        let last = events.len() as u64;
+        let whole = inherited_rows_for(inherited_page(&events, 1, last)).await;
+        let text = whole.join("\n");
+        assert!(text.contains("part one"), "{text}");
+        assert!(text.contains("tool output"), "{text}");
+        assert!(text.contains("MemberResult"), "{text}");
+        assert!(text.contains("Compaction"), "{text}");
+        assert!(text.contains("queued input"), "{text}");
+        assert!(!text.contains("withdrawn"), "{text}");
+        for boundary in 1..events.len() {
+            let suffix = inherited_rows_for(inherited_page(
+                &events[boundary..],
+                boundary as u64 + 1,
+                last,
+            ))
+            .await;
+            let per_page = inherited_rows_per_page(vec![
+                inherited_page(&events[boundary..], boundary as u64 + 1, last),
+                inherited_page(&events[..boundary], 1, boundary as u64),
+            ])
+            .await;
+            assert_eq!(per_page[0], suffix, "suffix at boundary {boundary}");
+            assert_eq!(per_page[1], whole, "full replay at boundary {boundary}");
+        }
+    }
+    #[tokio::test]
+    async fn a_finished_background_line_does_not_restart_a_stopped_inherited_read() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        let inherited = worker.inherited.as_mut().unwrap();
+        inherited.round = None;
+        inherited.request = None;
+        worker.finish_window("child");
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert!(!inherited.reading());
+        assert!(inherited.request.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_expired_round_stops_reads_and_retries_on_scroll() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        worker
+            .inherited
+            .as_mut()
+            .unwrap()
+            .round
+            .as_mut()
+            .unwrap()
+            .deadline = Instant::now();
+        worker.inherited_timed_out();
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert!(!inherited.reading());
+        assert!(inherited.request.is_none());
+        assert!(worker.directory_request.is_none());
+        assert_eq!(worker.earlier_view(), Earlier::Unread);
+        worker.earlier("child", false);
+        assert!(worker.inherited.as_ref().unwrap().reading());
+    }
+
+    #[tokio::test]
+    async fn the_root_default_keeps_its_history_cursor() {
+        let features = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.history.display",
+            "session.history.detail",
+            "session.history.display.transcript",
+        ];
+        let (mut worker, _receiver, _sent) = crate::session_host::test_worker(&features).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = ROOT_BRANCH_ID.into();
+        worker.focus = ROOT_BRANCH_ID.into();
+        worker.discover_branch(ROOT_BRANCH_ID);
+        worker.task_history_request = Some(HistoryRequest {
+            id: 7,
+            session_id: "s1".into(),
+            branch_id: ROOT_BRANCH_ID.into(),
+            current: true,
+            stage: ReadStage::History,
+        });
+        worker
+            .message(Message::Response {
+                id: 7,
+                result: Ok(json!({
+                    "items": [message(2, "root-input", "hello")],
+                    "through": 4,
+                    "nextBefore": 2,
+                    "nextAfter": 4,
+                    "done": true,
+                })),
+            })
+            .await
+            .unwrap();
+        assert_eq!(worker.task_history[ROOT_BRANCH_ID].window.before, Some(2));
+    }
+    #[tokio::test]
+    async fn a_child_page_records_consumed_inputs_before_splitting_pages() {
+        let mut worker = inherited_worker().await;
+        worker.task_history.get_mut("child").unwrap().window = Default::default();
+        worker.task_history_request = Some(HistoryRequest {
+            id: 3,
+            session_id: "s1".into(),
+            branch_id: "child".into(),
+            current: true,
+            stage: ReadStage::History,
+        });
+        worker
+            .message(Message::Response {
+                id: 3,
+                result: Ok(json!({
+                    "events": [text(3, "r0", "newer text")],
+                    "through": 4,
+                    "nextBefore": 3,
+                    "nextAfter": 3,
+                })),
+            })
+            .await
+            .unwrap();
+        worker.earlier("child", false);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            json!({
+                "events": [
+                    message(1, "q", "inherited question"),
+                    consumed(2, "q"),
+                ],
+                "through": 4,
+                "nextBefore": 1,
+                "nextAfter": 2,
+            }),
+        )
+        .await;
+        assert!(
+            worker.task_history["child"].consumed.contains("q"),
+            "the earlier child page records consumed before it is split: {:?}",
+            worker.task_history["child"].consumed
+        );
+        worker.task_history.get_mut("child").unwrap().done = true;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [message(1, "q", "inherited question")],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            worker
+                .inherited
+                .as_ref()
+                .unwrap()
+                .rows()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["inherited question"]
+        );
+    }
+    #[tokio::test]
+    async fn leaving_an_inherited_compaction_clears_loading_and_allows_a_new_request() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [compaction_start(7), compaction_summary(8, 7)],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 8,
+            }),
+        )
+        .await;
+        let row = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .rows()
+            .find(|row| row.compaction.is_some())
+            .cloned()
+            .expect("a compaction row");
+        let detail = row.compaction.as_ref().unwrap().detail.as_ref().unwrap();
+        let target = crate::model::view::CompactionTarget {
+            session_id: "s1".into(),
+            branch_id: "main".into(),
+            event_id: detail.event_id.clone(),
+            sequence: detail.sequence,
+            inherited: true,
+        };
+        worker.compaction_targets(std::collections::BTreeSet::from([target.clone()]));
+        worker.poll_compaction().await;
+        let state = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .rows()
+            .find(|row| row.compaction.is_some())
+            .and_then(|row| {
+                row.compaction
+                    .as_ref()
+                    .and_then(|view| view.detail.as_ref())
+                    .map(|detail| detail.state.clone())
+            });
+        assert_eq!(state, Some(CompactionDetailState::Loading));
+        worker.focus = "main".into();
+        worker.compaction_targets(Default::default());
+        let state = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .rows()
+            .find(|row| row.compaction.is_some())
+            .and_then(|row| {
+                row.compaction
+                    .as_ref()
+                    .and_then(|view| view.detail.as_ref())
+                    .map(|detail| detail.state.clone())
+            });
+        assert_eq!(state, Some(CompactionDetailState::Unloaded));
+    }
+    #[tokio::test]
+    async fn a_directory_update_keeps_matching_segments_and_rebuilds_others() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [text(7, "r1", "parent text")],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 8,
+            }),
+        )
+        .await;
+        let before = worker.inherited.as_ref().unwrap().segments[0].window.before;
+        {
+            let inherited = worker.inherited.as_ref().unwrap();
+            assert!(inherited.segments[0].done, "the page reached the start");
+            assert_eq!(inherited.segments[0].events.len(), 1);
+            assert!(!inherited.reading());
+        }
+        worker.accept_directory(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        assert_eq!(
+            worker.inherited.as_ref().unwrap().segments[0].window.before,
+            before
+        );
+        assert_eq!(
+            worker
+                .inherited
+                .as_ref()
+                .unwrap()
+                .rows()
+                .map(|row| row.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["parent text"]
+        );
+        worker.accept_directory(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 7},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 7, "state": "open", "head": 2}
+            ]
+        })));
+        assert!(!worker.inherited.as_ref().unwrap().reading());
+        assert!(worker.inherited.as_ref().unwrap().rows().next().is_none());
+        worker.earlier("child", false);
+        assert!(worker.inherited.as_ref().unwrap().reading());
+    }
+
+    #[tokio::test]
+    async fn a_directory_without_the_default_branch_stops_and_asks_again() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        worker.accept_directory(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8}
+            ]
+        })));
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert!(!inherited.reading());
+        assert!(worker.directory.is_some(), "a partial directory is kept");
+        assert_eq!(worker.earlier_view(), Earlier::Unread);
+        worker.earlier("child", false);
+        assert!(worker.inherited.as_ref().unwrap().reading());
+    }
+    #[tokio::test]
+    async fn a_matching_reconnect_chain_keeps_reading_and_a_new_chain_restarts() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        let deadline = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .round
+            .as_ref()
+            .unwrap()
+            .deadline;
+        let pages = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .round
+            .as_ref()
+            .unwrap()
+            .pages_left;
+        let (segments, reaches_root) = worker.ancestor_chain().unwrap();
+        worker
+            .inherited
+            .as_mut()
+            .unwrap()
+            .apply_chain(segments, reaches_root);
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert!(inherited.reading());
+        assert_eq!(inherited.round.as_ref().unwrap().deadline, deadline);
+        assert_eq!(inherited.round.as_ref().unwrap().pages_left, pages);
+        worker.inherited.as_mut().unwrap().apply_chain(
+            vec![dim_client::window::AncestorSegmentSpec {
+                branch_id: "main".into(),
+                cut: 7,
+            }],
+            true,
+        );
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert!(inherited.reading(), "a reconnect keeps the round open");
+        assert_eq!(inherited.segments[0].cut(), 7);
+        assert!(inherited.rows().next().is_none());
+    }
+    #[tokio::test]
+    async fn a_directory_that_arrives_under_another_focus_starts_when_returning() {
+        let mut worker = inherited_worker().await;
+        worker.directory = None;
+        worker.focus = "main".into();
+        worker.accept_directory(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        assert!(!worker.inherited.as_ref().unwrap().reading());
+        worker.focus = "child".into();
+        worker.begin_inherited();
+        assert!(worker.inherited.as_ref().unwrap().reading());
+    }
+    #[tokio::test]
+    async fn copy_keeps_the_base_behavior_for_a_running_main_turn() {
+        for (page, expected) in [
+            (
+                json!({
+                    "events": [
+                        turn_start(1),
+                        model_start(2, "r1"),
+                        text(3, "r1", "written so far"),
+                        output_end(4, "r1"),
+                    ],
+                    "through": 5,
+                    "nextBefore": 1,
+                    "nextAfter": 4,
+                }),
+                "written so far",
+            ),
+            (
+                json!({
+                    "events": [
+                        turn_start(1),
+                        model_start(2, "r1"),
+                        text(3, "r1", "before the interjection"),
+                        message(4, "interjection", "a user aside"),
+                        output_end(5, "r1"),
+                        turn_end(6),
+                    ],
+                    "through": 7,
+                    "nextBefore": 1,
+                    "nextAfter": 6,
+                }),
+                "before the interjection",
+            ),
+        ] {
+            let mut worker = crate::session_host::test_worker_with_history(
+                &crate::session_host::TEST_FEATURES,
+                vec![page],
+            )
+            .await
+            .0;
+            worker.session_id = "s1".into();
+            worker.default_branch = ROOT_BRANCH_ID.into();
+            worker.focus = ROOT_BRANCH_ID.into();
+            assert_eq!(
+                worker.last_assistant_message().await.unwrap(),
+                Some(expected.into())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_reads_a_complete_inherited_reply_across_pages() {
+        let mut worker = crate::session_host::test_worker_with_history(
+            &crate::session_host::TEST_FEATURES,
+            vec![
+                json!({
+                    "events": [],
+                    "through": 2,
+                    "nextBefore": 1,
+                    "nextAfter": 2,
+                }),
+                json!({
+                    "events": [
+                        text(4, "r1", "part two"),
+                        output_end(5, "r1"),
+                        turn_end(6),
+                    ],
+                    "through": 8,
+                    "nextBefore": 4,
+                    "nextAfter": 6,
+                }),
+                json!({
+                    "events": [
+                        turn_start(1),
+                        model_start(2, "r1"),
+                        text(3, "r1", "part one "),
+                    ],
+                    "through": 8,
+                    "nextBefore": 1,
+                    "nextAfter": 3,
+                }),
+            ],
+        )
+        .await
+        .0;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        assert_eq!(
+            worker.last_assistant_message().await.unwrap(),
+            Some("part one part two".into())
+        );
+    }
+    #[tokio::test]
+    async fn a_pending_inherited_tool_does_not_consume_the_next_ancestor_or_block_current_history()
+    {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [
+                    tool_result(6, "r1", "c1", "first"),
+                    tool_result(7, "r1", "c2", "second"),
+                ],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 7,
+            }),
+        )
+        .await;
+        worker.enqueue_inherited_tool("main", "r1", "c1");
+        worker.enqueue_inherited_tool("main", "r1", "c2");
+        assert_eq!(worker.inherited.as_ref().unwrap().tool_queue.len(), 2);
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.window.before = Some(5);
+            history.done = true;
+        }
+        worker.earlier("child", false);
+        worker.poll_task_history().await.unwrap();
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert!(inherited.tool_request.is_some());
+        assert_eq!(inherited.tool_queue.len(), 1);
+        assert!(matches!(
+            worker
+                .task_history_request
+                .as_ref()
+                .map(|request| &request.stage),
+            Some(ReadStage::History)
+        ));
+        assert_eq!(
+            worker
+                .task_history_request
+                .as_ref()
+                .map(|request| request.branch_id.as_str()),
+            Some("child")
+        );
+        assert_eq!(worker.tool_origins.len(), 0);
+        worker.task_history_request = Some(HistoryRequest {
+            id: 90,
+            session_id: "s1".into(),
+            branch_id: "child".into(),
+            current: true,
+            stage: ReadStage::Goal,
+        });
+        worker.poll_task_history().await.unwrap();
+        assert!(
+            worker
+                .inherited
+                .as_ref()
+                .is_some_and(|inherited| inherited.tool_request.is_some())
+        );
+        assert_eq!(
+            worker.task_history_request.as_ref().unwrap().id,
+            90,
+            "an inherited tool does not take the ordinary slot"
+        );
+    }
+    #[tokio::test]
+    async fn a_directory_change_keeps_the_running_round_deadline_and_page_budget() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        let deadline = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .round
+            .as_ref()
+            .unwrap()
+            .deadline;
+        let pages = worker
+            .inherited
+            .as_ref()
+            .unwrap()
+            .round
+            .as_ref()
+            .unwrap()
+            .pages_left;
+        worker.accept_directory(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 7},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 7, "state": "open", "head": 2}
+            ]
+        })));
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert!(inherited.reading());
+        assert_eq!(inherited.round.as_ref().unwrap().deadline, deadline);
+        assert_eq!(inherited.round.as_ref().unwrap().pages_left, pages);
+    }
+
+    #[tokio::test]
+    async fn a_daemon_without_branch_directory_support_stops_instead_of_waiting() {
+        let mut worker = inherited_worker().await;
+        worker.directory = None;
+        worker
+            .inherited
+            .as_mut()
+            .unwrap()
+            .start_round(Vec::new(), false);
+        worker.poll_task_history().await.unwrap();
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert!(!inherited.reading());
+        assert!(worker.directory_request.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_first_frame_holds_for_one_ancestor_round_and_never_reverts() {
+        let features = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.history.detail",
+        ];
+        let (mut worker, mut receiver, _sent) = crate::session_host::test_worker(&features).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.reset_inherited();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window_complete = true;
+            history.window.through = Some(2);
+        }
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        worker.publish();
+        let held = published(&mut receiver);
+        assert!(
+            !held.history_complete,
+            "the first frame waits for the first ancestor round"
+        );
+        assert!(
+            held.rows.iter().all(|row| row.branch_id.is_none()),
+            "no half round is shown"
+        );
+        worker.inherited.as_mut().unwrap().first_frame_deadline = Some(Instant::now());
+        worker.inherited_timed_out();
+        worker.publish();
+        let released = published(&mut receiver);
+        assert!(
+            released.history_complete,
+            "the child is drawn after the wait"
+        );
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [
+                    message(1, "first", "first question"),
+                    consumed(2, "first"),
+                    text(3, "r1", "first answer"),
+                ],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 3,
+            }),
+        )
+        .await;
+        worker.publish();
+        let ended = published(&mut receiver);
+        assert!(ended.history_complete, "a released frame never turns false");
+        assert_eq!(
+            ended
+                .rows
+                .iter()
+                .map(|row| row.branch_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some("main"), Some("main")]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_all_zero_ancestor_chain_finishes_without_reading_the_directory() {
+        let features = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.branches",
+        ];
+        let (mut worker, _receiver, sent) = crate::session_host::test_worker(&features).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "second".into();
+        worker.focus = "second".into();
+        worker.reset_inherited();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "second",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 4},
+                {"branchId": "first", "parentBranchId": "main", "branchPoint": 0, "state": "open", "head": 2},
+                {"branchId": "second", "parentBranchId": "first", "branchPoint": 0, "state": "open", "head": 2}
+            ]
+        })));
+        worker.discover_branch("second");
+        {
+            let history = worker.task_history.get_mut("second").unwrap();
+            history.done = true;
+            history.window_complete = true;
+            history.window.through = Some(2);
+        }
+        worker.task_history_queue.clear();
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert!(
+            !inherited.reading(),
+            "the all-zero chain is complete at once"
+        );
+        assert!(inherited.is_at_start());
+        assert_eq!(worker.earlier_view(), Earlier::AtStart);
+        assert!(
+            !sent
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|request| request["method"] == "session.branches"),
+            "a complete all-zero chain is not looked up again"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ancestor_chain_update_keeps_loaded_segments_before_and_details() {
+        let mut worker = inherited_worker().await;
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "first", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "first", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [tool_result(6, "r1", "c1", "ok")],
+                "through": 8,
+                "nextBefore": 5,
+                "nextAfter": 6,
+            }),
+        )
+        .await;
+        worker.set_inherited_tool_lookup("first", "r1", "c1", Some(tool_origin("read")));
+        let before = worker.inherited.as_ref().unwrap().segments[0].window.before;
+        let events = worker.inherited.as_ref().unwrap().segments[0].events.len();
+        worker.inherited.as_mut().unwrap().apply_chain(
+            vec![dim_client::window::AncestorSegmentSpec {
+                branch_id: "first".into(),
+                cut: 8,
+            }],
+            false,
+        );
+        {
+            let inherited = worker.inherited.as_ref().unwrap();
+            assert_eq!(inherited.segments[0].window.before, before);
+            assert_eq!(inherited.segments[0].events.len(), events);
+            assert!(inherited.reading());
+        }
+        worker.inherited.as_mut().unwrap().apply_chain(
+            vec![
+                dim_client::window::AncestorSegmentSpec {
+                    branch_id: "first".into(),
+                    cut: 8,
+                },
+                dim_client::window::AncestorSegmentSpec {
+                    branch_id: "main".into(),
+                    cut: 4,
+                },
+            ],
+            true,
+        );
+        worker
+            .inherited
+            .as_mut()
+            .unwrap()
+            .refresh_all(&Default::default());
+        let inherited = worker.inherited.as_ref().unwrap();
+        assert_eq!(inherited.segments.len(), 2);
+        assert_eq!(inherited.segments[0].window.before, before);
+        let row = inherited
+            .rows()
+            .find(|row| row.call_id.as_deref() == Some("c1"))
+            .expect("the loaded tool row");
+        assert_eq!(row.tool_name.as_deref(), Some("read"));
+    }
+
+    #[tokio::test]
+    async fn a_water_level_read_in_flight_is_replaced_by_the_body_before_inheriting() {
+        let (mut worker, _receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.discover_branch("b");
+        worker.task_history_request = Some(HistoryRequest {
+            id: 7,
+            session_id: "s1".into(),
+            branch_id: "b".into(),
+            current: true,
+            stage: ReadStage::Cut,
+        });
+        worker.line_projection("b");
+        assert!(
+            !worker.task_history_request.as_ref().unwrap().current,
+            "the in-flight water-level read is dropped"
+        );
+        assert!(worker.task_history_queue.iter().any(|id| id == "b"));
+        worker
+            .message(Message::Response {
+                id: 7,
+                result: Ok(json!({"branchId": "b", "through": 3})),
+            })
+            .await
+            .unwrap();
+        assert!(
+            !worker.task_history["b"].window_complete,
+            "the late water-level reply is ignored"
+        );
+        worker.poll_task_history().await.unwrap();
+        assert!(matches!(
+            worker
+                .task_history_request
+                .as_ref()
+                .map(|request| &request.stage),
+            Some(ReadStage::History)
+        ));
+        assert_eq!(
+            worker
+                .task_history_request
+                .as_ref()
+                .map(|request| request.branch_id.as_str()),
+            Some("b")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inherited_and_a_main_tool_read_keep_separate_slots_across_a_focus_change() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [tool_result(6, "r1", "c1", "ok")],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 6,
+            }),
+        )
+        .await;
+        worker.replay("main", tell(tool_result(6, "r1", "c1", "ok")));
+        assert!(worker.tool_origin_needed("main", "r1", "c1"));
+        worker.task_history_queue.clear();
+        worker
+            .task_history
+            .get_mut("child")
+            .unwrap()
+            .window_complete = true;
+        worker.enqueue_inherited_tool("main", "r1", "c1");
+        worker
+            .tool_origins
+            .push_back(("main".into(), "r1".into(), "c1".into()));
+        worker.task_history_request = None;
+        worker.poll_task_history().await.unwrap();
+        assert!(
+            worker
+                .inherited
+                .as_ref()
+                .is_some_and(|inherited| inherited.tool_request.is_some())
+        );
+        assert!(matches!(
+            worker
+                .task_history_request
+                .as_ref()
+                .map(|request| &request.stage),
+            Some(ReadStage::ToolOrigin { .. })
+        ));
+        let id = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.tool_request.as_ref())
+            .unwrap()
+            .id;
+        worker.focus = "main".into();
+        worker
+            .message(Message::Response {
+                id,
+                result: Ok(json!({
+                    "branchId": "main",
+                    "through": 8,
+                    "call": {
+                        "turn_id": "t2",
+                        "request_id": "r1",
+                        "call": {"id": "c1", "name": "read", "input": {"path": "x"}}
+                    }
+                })),
+            })
+            .await
+            .unwrap();
+        let inherited = worker.inherited.as_ref().unwrap();
+        let row = inherited
+            .rows()
+            .find(|row| row.call_id.as_deref() == Some("c1"))
+            .expect("the inherited row");
+        assert_eq!(row.tool_name.as_deref(), Some("read"));
+        let main = worker
+            .projection
+            .rows()
+            .iter()
+            .find(|row| row.call_id.as_deref() == Some("c1"))
+            .expect("the main row");
+        assert!(!main.tool_lookup_done, "the ordinary copy is untouched");
+    }
+
+    #[tokio::test]
+    async fn a_directory_request_keeps_the_round_until_its_reply_or_deadline() {
+        async fn directory_worker() -> Worker {
+            let features = [
+                "session.create",
+                "session.history",
+                "session.history.latestTurn",
+                "session.input.pending.blockPresence",
+                "session.history.detail",
+                "session.branches",
+            ];
+            let (mut worker, _receiver, _sent) = crate::session_host::test_worker(&features).await;
+            worker.session_id = "s1".into();
+            worker.default_branch = "child".into();
+            worker.focus = "child".into();
+            worker.reset_inherited();
+            worker.discover_branch("child");
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window.through = Some(2);
+            worker
+        }
+        let mut worker = directory_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        let first = worker
+            .directory_request
+            .expect("the directory read is in flight");
+        assert!(worker.inherited.as_ref().unwrap().round.is_some());
+        worker.poll_task_history().await.unwrap();
+        assert_eq!(worker.directory_request, Some(first));
+        assert!(
+            worker.inherited.as_ref().unwrap().round.is_some(),
+            "another poll keeps the directory round"
+        );
+        worker.directory_reply(Ok(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        worker.poll_task_history().await.unwrap();
+        assert_eq!(
+            worker
+                .inherited
+                .as_ref()
+                .and_then(|inherited| inherited.request.as_ref())
+                .map(|request| request.branch_id.as_str()),
+            Some("main"),
+            "the same round reads the parent after the directory"
+        );
+        assert!(worker.inherited.as_ref().unwrap().round.is_some());
+
+        let mut worker = directory_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        let first = worker
+            .directory_request
+            .expect("the directory read is in flight");
+        worker
+            .inherited
+            .as_mut()
+            .unwrap()
+            .round
+            .as_mut()
+            .unwrap()
+            .deadline = Instant::now();
+        worker.inherited_timed_out();
+        assert!(worker.directory_request.is_none());
+        assert!(worker.inherited.as_ref().unwrap().round.is_none());
+        worker.earlier("child", false);
+        worker.poll_task_history().await.unwrap();
+        let second = worker
+            .directory_request
+            .expect("the next scroll asks again");
+        assert_ne!(first, second);
+    }
+
+    #[tokio::test]
+    async fn a_finished_child_window_continues_into_the_parent_without_done() {
+        let mut worker = inherited_worker().await;
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(
+            &mut worker,
+            json!({
+                "events": [message(7, "q7", "older question")],
+                "through": 8,
+                "nextBefore": 5,
+                "nextAfter": 7,
+            }),
+        )
+        .await;
+        worker.end_inherited_round();
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = false;
+            history.window_complete = true;
+            history.window.before = None;
+        }
+        worker.cursors.insert("child".into(), 2);
+        worker.earlier("child", false);
+        worker.poll_task_history().await.unwrap();
+        let request = worker
+            .inherited
+            .as_ref()
+            .and_then(|inherited| inherited.request.as_ref())
+            .expect("the parent read is in flight");
+        assert_eq!(request.branch_id, "main");
+        assert_eq!(
+            worker.inherited.as_ref().unwrap().segments[0].window.before,
+            Some(5),
+            "the parent cursor continues where it stopped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_root_default_keeps_no_inheritance_data() {
+        let pages = vec![
+            json!({
+                "events": [message(4, "q4", "four"), consumed(5, "q4")],
+                "through": 8,
+                "nextBefore": 3,
+                "nextAfter": 5,
+            }),
+            json!({
+                "events": [message(1, "q1", "one"), consumed(2, "q1")],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 2,
+            }),
+        ];
+        let (mut worker, _receiver, _sent) = crate::session_host::test_worker_with_history(
+            &crate::session_host::TEST_FEATURES,
+            pages,
+        )
+        .await;
+        worker.session_id = "s1".into();
+        worker.default_branch = ROOT_BRANCH_ID.into();
+        worker.focus = ROOT_BRANCH_ID.into();
+        worker.discover_branch(ROOT_BRANCH_ID);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            json!({
+                "events": [message(4, "q4", "four"), consumed(5, "q4")],
+                "through": 8,
+                "nextBefore": 3,
+                "nextAfter": 5,
+            }),
+        )
+        .await;
+        worker.task_history.get_mut(ROOT_BRANCH_ID).unwrap().done = true;
+        worker.earlier(ROOT_BRANCH_ID, false);
+        worker.poll_task_history().await.unwrap();
+        answer(
+            &mut worker,
+            json!({
+                "events": [message(1, "q1", "one"), consumed(2, "q1")],
+                "through": 8,
+                "nextBefore": 1,
+                "nextAfter": 2,
+            }),
+        )
+        .await;
+        worker.replay(ROOT_BRANCH_ID, tell(consumed(9, "live")));
+        assert!(
+            worker.task_history[ROOT_BRANCH_ID].consumed.is_empty(),
+            "the root branch does not keep inherited consumed inputs"
+        );
+        assert!(worker.inherited.is_none());
+    }
+
+    #[tokio::test]
+    async fn promoting_the_shown_line_keeps_history_complete() {
+        let (mut worker, mut receiver, _sent) =
+            crate::session_host::test_worker(&crate::session_host::TEST_FEATURES).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "line-a".into();
+        worker.focus = "line-b".into();
+        worker.discover_branch("line-b");
+        {
+            let history = worker.task_history.get_mut("line-b").unwrap();
+            history.window_complete = true;
+            history.done = true;
+        }
+        worker.reset_inherited();
+        worker.publish();
+        let before = published(&mut receiver);
+        assert!(before.history_complete);
+        worker.default_branch = "line-b".into();
+        worker.reset_inherited();
+        worker.begin_inherited();
+        worker.publish();
+        let after = published(&mut receiver);
+        assert!(
+            after.history_complete,
+            "a line already on screen stays complete when it becomes the default"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_frame_clock_settles_once_for_an_early_and_a_late_parent() {
+        fn child(branch: &str) -> serde_json::Value {
+            json!({"branchId": branch, "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2})
+        }
+        let directory = json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                child("child")
+            ]
+        });
+        let parent = json!({
+            "events": [
+                message(5, "root-first", "first question"),
+                applied(6, "root-first"),
+                text(7, "root-answer", "the answer"),
+            ],
+            "through": 8,
+            "nextBefore": 5,
+            "nextAfter": 7,
+        });
+        let parent_end = json!({"events": [], "through": 8, "nextAfter": 5});
+        let features = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.history.detail",
+        ];
+        let (mut worker, mut receiver, _sent) = crate::session_host::test_worker(&features).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.reset_inherited();
+        worker.directory = Some(inherited_directory(directory.clone()));
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window_complete = true;
+            history.window.through = Some(2);
+            history.consumed.insert("root-first".into());
+        }
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        tokio::time::advance(Duration::from_millis(500)).await;
+        inherited_reply(&mut worker, parent.clone()).await;
+        worker.poll_task_history().await.unwrap();
+        inherited_reply(&mut worker, parent_end.clone()).await;
+        worker.publish();
+        let early = published(&mut receiver);
+        assert!(early.history_complete);
+        assert!(
+            early.rows.iter().any(|row| row.text == "first question"),
+            "the first frame shows the parent and the child together"
+        );
+
+        let (mut worker, mut receiver, _sent) = crate::session_host::test_worker(&features).await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.reset_inherited();
+        worker.directory = Some(inherited_directory(directory));
+        worker.discover_branch("child");
+        {
+            let history = worker.task_history.get_mut("child").unwrap();
+            history.done = true;
+            history.window_complete = true;
+            history.window.through = Some(2);
+            history.consumed.insert("root-first".into());
+        }
+        worker.begin_inherited();
+        worker.poll_task_history().await.unwrap();
+        tokio::time::advance(Duration::from_millis(1_100)).await;
+        worker.inherited_timed_out();
+        worker.publish();
+        let held = published(&mut receiver);
+        assert!(held.history_complete);
+        assert!(!held.rows.iter().any(|row| row.text == "first question"));
+        inherited_reply(&mut worker, parent).await;
+        worker.end_inherited_round();
+        worker.publish();
+        let late = published(&mut receiver);
+        assert!(late.history_complete, "a late parent page stays complete");
+        assert!(late.rows.iter().any(|row| row.text == "first question"));
+        worker.earlier("child", false);
+        worker.publish();
+        let next = published(&mut receiver);
+        assert!(
+            next.history_complete,
+            "the next ancestor round does not take the child back"
+        );
+    }
+
+    async fn copied_parent(features: &[&str], pages: Vec<serde_json::Value>) -> Option<String> {
+        let mut worker = crate::session_host::test_worker_with_history(features, pages)
+            .await
+            .0;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        worker.last_assistant_message().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn copy_reads_the_parent_reply_when_the_child_has_none() {
+        let empty = json!({
+            "events": [],
+            "through": 2,
+            "nextBefore": 1,
+            "nextAfter": 2,
+        });
+        let parent = json!({
+            "events": [
+                turn_start(1),
+                model_start(2, "r1"),
+                text(3, "r1", "the parent reply"),
+                output_end(4, "r1"),
+                turn_end(5),
+            ],
+            "through": 8,
+            "nextBefore": 1,
+            "nextAfter": 5,
+        });
+        assert_eq!(
+            copied_parent(
+                &crate::session_host::TEST_FEATURES,
+                vec![empty.clone(), parent.clone()]
+            )
+            .await
+            .as_deref(),
+            Some("the parent reply"),
+            "the parent is read before the inventory finishes"
+        );
+        let own_pages = vec![
+            json!({
+                "events": [
+                    message(6, "q6", "child six"),
+                    message(7, "q7", "child seven"),
+                    message(8, "q8", "child eight"),
+                    message(9, "q9", "child nine"),
+                ],
+                "through": 10,
+                "nextBefore": 5,
+                "nextAfter": 9,
+            }),
+            json!({
+                "events": [
+                    message(1, "q1", "child one"),
+                    message(2, "q2", "child two"),
+                    message(3, "q3", "child three"),
+                    message(4, "q4", "child four"),
+                ],
+                "through": 10,
+                "nextBefore": 1,
+                "nextAfter": 4,
+            }),
+            parent,
+        ];
+        assert_eq!(
+            copied_parent(&crate::session_host::TEST_FEATURES, own_pages)
+                .await
+                .as_deref(),
+            Some("the parent reply"),
+            "the child's own unread pages are crossed first"
+        );
+        let tail_features = [
+            "session.create",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.history.display",
+            "session.history.detail",
+            "session.history.display.tail",
+        ];
+        let whole = json!({
+            "items": [
+                turn_start(1),
+                model_start(2, "r1"),
+                text(3, "r1", "the whole reply"),
+                output_end(4, "r1"),
+                turn_end(5),
+            ],
+            "through": 8,
+            "nextBefore": 1,
+            "nextAfter": 5,
+            "done": true,
+        });
+        assert_eq!(
+            copied_parent(
+                &tail_features,
+                vec![
+                    json!({"items": [], "through": 2, "nextBefore": 1, "nextAfter": 2, "done": true}),
+                    whole
+                ]
+            )
+            .await
+            .as_deref(),
+            Some("the whole reply"),
+            "a Tail negotiation falls back to the whole reply"
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_reports_incomplete_history_when_the_directory_lacks_the_parent() {
+        let mut worker = crate::session_host::test_worker_with_history(
+            &crate::session_host::TEST_FEATURES,
+            vec![json!({
+                "events": [],
+                "through": 2,
+                "nextBefore": 1,
+                "nextAfter": 2,
+            })],
+        )
+        .await
+        .0;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        let error = worker.last_assistant_message().await.unwrap_err();
+        assert!(
+            error.to_string().contains("incomplete"),
+            "a missing parent is not reported as no reply: {error}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copy_times_out_waiting_for_the_parent_and_keeps_the_connection() {
+        let (mut worker, _receiver, sent) = crate::session_host::test_worker_with_history(
+            &crate::session_host::TEST_FEATURES,
+            vec![json!({
+                "events": [],
+                "through": 2,
+                "nextBefore": 1,
+                "nextAfter": 2,
+            })],
+        )
+        .await;
+        worker.session_id = "s1".into();
+        worker.default_branch = "child".into();
+        worker.focus = "child".into();
+        worker.reset_inherited();
+        worker.directory = Some(inherited_directory(json!({
+            "defaultBranchId": "child",
+            "branches": [
+                {"branchId": "main", "state": "open", "head": 8},
+                {"branchId": "child", "parentBranchId": "main", "branchPoint": 8, "state": "open", "head": 2}
+            ]
+        })));
+        let error = worker.last_assistant_message().await.unwrap_err();
+        assert!(
+            error.to_string().contains("timed out"),
+            "the parent read is bounded: {error}"
+        );
+        let late = sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request["params"]["branchId"] == "main")
+            .and_then(|request| request["id"].as_u64())
+            .expect("the parent request");
+        worker
+            .message(Message::Response {
+                id: late,
+                result: Ok(json!({
+                    "events": [
+                        turn_start(1),
+                        model_start(2, "r1"),
+                        text(3, "r1", "a late reply"),
+                        output_end(4, "r1"),
+                        turn_end(5),
+                    ],
+                    "through": 8,
+                    "nextBefore": 1,
+                    "nextAfter": 5,
+                })),
+            })
+            .await
+            .unwrap();
+        assert!(
+            worker.inherited.as_ref().unwrap().rows().next().is_none(),
+            "a late reply after the timeout changes nothing"
+        );
+        worker.discover_branch("other");
+        worker.poll_task_history().await.unwrap();
+        assert!(
+            worker.task_history_request.is_some(),
+            "the worker keeps scheduling reads after the timeout"
+        );
     }
 }
