@@ -414,6 +414,8 @@ pub struct HostPlatform {
     strict_boundary: bool,
     #[cfg(any(test, feature = "testing"))]
     backend_override: Option<SandboxBackend>,
+    #[cfg(any(test, feature = "testing"))]
+    revoked_write_roots: Arc<std::sync::Mutex<Vec<PathBuf>>>,
     #[cfg(windows)]
     windows_backend: Arc<std::sync::OnceLock<windows_sandbox::WindowsBackend>>,
     #[cfg(windows)]
@@ -1081,6 +1083,8 @@ impl HostPlatform {
             strict_boundary: false,
             #[cfg(any(test, feature = "testing"))]
             backend_override: None,
+            #[cfg(any(test, feature = "testing"))]
+            revoked_write_roots: Arc::default(),
             #[cfg(windows)]
             windows_backend: Arc::new(std::sync::OnceLock::new()),
             #[cfg(windows)]
@@ -2697,6 +2701,24 @@ fn overlaps_protected_homes<'a>(homes: impl IntoIterator<Item = &'a Path>, path:
 
 pub fn is_protected_product_home_grant_write(protected_homes: &[String], path: &Path) -> bool {
     overlaps_protected_homes(protected_homes.iter().map(Path::new), path)
+}
+
+pub fn revoke_sandbox_write_root(platform: &HostPlatform, root: &Path) -> io::Result<bool> {
+    #[cfg(any(test, feature = "testing"))]
+    if let Ok(mut recorded) = platform.revoked_write_roots.lock() {
+        recorded.push(root.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let product_home =
+            windows_sandbox::strip_verbatim_prefix(&windows_sandbox::product_home_dir(platform));
+        windows_sandbox::write_restricted::revoke_write_root_ace(&product_home, root)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (platform, root);
+        Ok(false)
+    }
 }
 
 pub(crate) fn protected_product_homes(platform: &HostPlatform) -> Vec<PathBuf> {

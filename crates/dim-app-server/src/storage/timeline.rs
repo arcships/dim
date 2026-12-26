@@ -1508,6 +1508,32 @@ pub(crate) async fn session_protocol_version(
         .await
 }
 
+pub(crate) async fn all_write_grant_paths(store: &SessionStore) -> Result<Vec<PathBuf>> {
+    let sqlite = match &store.backend {
+        SessionBackend::Postgres(t) => return t.db.all_write_grant_paths().await,
+        SessionBackend::Sqlite(t) => &t.db,
+    };
+    sqlite
+        .run_read(move |connection| {
+            let mut query = connection
+                .prepare(
+                    "SELECT path FROM workspace_grants WHERE mode='write' \
+                     UNION \
+                     SELECT path FROM session_grants WHERE mode='write'",
+                )
+                .map_err(error)?;
+            let rows = query
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(error)?;
+            let mut paths = Vec::new();
+            for row in rows {
+                paths.push(PathBuf::from(row.map_err(error)?));
+            }
+            Ok(paths)
+        })
+        .await
+}
+
 pub(crate) async fn session_archived_at(store: &SessionStore, id: &str) -> Result<Option<u64>> {
     let id = id.to_owned();
     let sqlite = match &store.backend {

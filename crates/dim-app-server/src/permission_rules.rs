@@ -341,6 +341,7 @@ impl DynPlugin for PermissionRulesPlugin {
                 let store = ctx.require_at(store_key)?;
                 let platform = ctx.require_at(platform_key)?;
                 let files = ctx.get::<FileStorage>();
+                let root_ctx = ctx.root_ctx().clone();
                 ManagementMethods::register_handler(
                     &methods,
                     ctx,
@@ -362,6 +363,7 @@ impl DynPlugin for PermissionRulesPlugin {
                         let store = store.clone();
                         let platform = platform.clone();
                         let files = files.clone();
+                        let root_ctx = root_ctx.clone();
                         Box::pin(async move {
                             match method.as_str() {
                                 "workspace.grants.list" => {
@@ -418,13 +420,13 @@ impl DynPlugin for PermissionRulesPlugin {
                                         p.path,
                                     )
                                     .await?;
+                                    let existing = store
+                                        .workspace_grants(Some(workspace_root.clone()))
+                                        .await
+                                        .map_err(workspace_grant_error)?;
                                     let target = match targets {
                                         GrantRemovalTargets::Direct(path) => Some(path),
                                         targets @ GrantRemovalTargets::Tilde { .. } => {
-                                            let existing = store
-                                                .workspace_grants(Some(workspace_root.clone()))
-                                                .await
-                                                .map_err(workspace_grant_error)?;
                                             select_grant_removal_target(
                                                 targets,
                                                 existing.iter().map(|grant| grant.path.as_path()),
@@ -433,10 +435,24 @@ impl DynPlugin for PermissionRulesPlugin {
                                         }
                                     };
                                     if let Some(path) = target {
+                                        let removed_write = existing.iter().any(|grant| {
+                                            grant.path == path && grant.mode == GrantMode::Write
+                                        });
                                         store
-                                            .remove_workspace_grant(workspace_root, path)
+                                            .remove_workspace_grant(workspace_root, path.clone())
                                             .await
                                             .map_err(workspace_grant_error)?;
+                                        if removed_write {
+                                            let directory =
+                                                root_ctx.get::<crate::agents::AgentDirectory>();
+                                            crate::session_grants::cleanup_revoked_write_grant(
+                                                &store,
+                                                &platform,
+                                                directory.as_deref(),
+                                                path,
+                                            )
+                                            .await;
+                                        }
                                     }
                                     reply(Empty {})
                                 }

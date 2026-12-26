@@ -789,6 +789,53 @@ impl AgentDirectory {
             .collect()
     }
 
+    pub(crate) fn active_session_workspace_roots(&self) -> Vec<PathBuf> {
+        let (hosts, pending_owners) = {
+            let inner = self.inner.lock().expect("agent index");
+            let hosts: Vec<Arc<AgentHost>> = inner
+                .agents
+                .values()
+                .map(|entry| entry.host.clone())
+                .chain(inner.closing.values().cloned())
+                .collect();
+            let owners: Vec<(String, String)> = inner
+                .owners
+                .iter()
+                .map(|(session_id, owner)| (session_id.clone(), owner.cwd.clone()))
+                .collect();
+            (hosts, owners)
+        };
+        let mut seen_sessions = HashSet::new();
+        let mut roots = Vec::new();
+        for host in hosts {
+            for session in host.agent.sessions() {
+                if session.is_closing() || session.is_unloading() {
+                    continue;
+                }
+                seen_sessions.insert(session.id().to_owned());
+                let cwd = match session
+                    .session_service::<dim_agent_capabilities::environment::SessionEnvironments>()
+                {
+                    Ok(envs) => envs
+                        .get()
+                        .envs
+                        .get(dim_agent_capabilities::environment::LOCAL_TARGET)
+                        .map(|entry| entry.cwd.clone()),
+                    Err(_) => local_project_cwd(session.config()),
+                };
+                if let Some(cwd) = cwd {
+                    roots.push(PathBuf::from(cwd));
+                }
+            }
+        }
+        for (session_id, cwd) in pending_owners {
+            if !seen_sessions.contains(&session_id) {
+                roots.push(PathBuf::from(cwd));
+            }
+        }
+        roots
+    }
+
     pub(crate) fn routed_session(&self, id: &str) -> Option<dim_agent_runtime::RoutedSession> {
         let inner = self.inner.lock().expect("agent index");
         inner
