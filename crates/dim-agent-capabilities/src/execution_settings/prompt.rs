@@ -655,10 +655,6 @@ mod tests {
                 PermissionPreset::FullAccess,
                 if has_full_sandbox {
                     "path grants do not apply to commands"
-                } else if is_windows_write_only {
-                    "are refused"
-                } else if cfg!(windows) {
-                    "run without a sandbox"
                 } else {
                     "are refused"
                 },
@@ -679,6 +675,32 @@ mod tests {
                     "denies every file-tool write, and denies commands unless the user explicitly allowed"
                 ),
             "an explicit allow lifts the command denial only"
+        );
+
+        let unavailable_backend = crate::host_platform::SandboxBackend::Unavailable {
+            reason: "host sandbox backend unavailable",
+        };
+        let ordinary_unavailable = testing::with_sandbox_backend(platform(), unavailable_backend);
+        let rooted_unavailable = testing::with_strict_boundary(testing::with_sandbox_backend(
+            platform(),
+            unavailable_backend,
+        ));
+        let ordinary_unavailable_text = state(
+            &ordinary_unavailable,
+            false,
+            PermissionPreset::WorkspaceWrite,
+        )
+        .await;
+        assert!(
+            ordinary_unavailable_text.contains("run without a sandbox"),
+            "{ordinary_unavailable_text}"
+        );
+        let rooted_unavailable_text =
+            state(&rooted_unavailable, false, PermissionPreset::FullAccess).await;
+        assert!(
+            rooted_unavailable_text
+                .contains("New local commands are refused: host sandbox backend unavailable."),
+            "{rooted_unavailable_text}"
         );
 
         let linux_ws = body(
