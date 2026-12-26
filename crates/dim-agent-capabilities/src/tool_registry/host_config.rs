@@ -751,9 +751,12 @@ impl SessionInstructionInheritance {
     }
 
     fn sync_member_tokens(&self, member: &str) {
-        let registries = {
+        let (registries, order) = {
             let inner = self.lock_inner(member);
-            inner.registries.get(member).cloned().unwrap_or_default()
+            (
+                inner.registries.get(member).cloned().unwrap_or_default(),
+                inner.orders.get(member).cloned(),
+            )
         };
         for registry in registries {
             let Some(registry) = registry.upgrade() else {
@@ -768,6 +771,15 @@ impl SessionInstructionInheritance {
                 }
                 Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             };
+            let _order = order.as_ref().map(|order| match order.try_write() {
+                Ok(guard) => guard,
+                Err(TryLockError::WouldBlock) => {
+                    #[cfg(feature = "testing")]
+                    member_order_blocked(member, Stage::Captured);
+                    order.write().unwrap()
+                }
+                Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            });
             host.sync_inherited(&registry.config, member, "propagate");
         }
     }
@@ -777,14 +789,12 @@ impl SessionInstructionInheritance {
             .iter()
             .any(|source| source.mode(seed.modes) == InstructionMode::Off);
         'member: for member in self.families.members_of(session) {
-            let order = if fence {
+            let order = {
                 let inner = self.lock_inner(&member);
                 if self.families.leader_of(&member).as_deref() != Some(session) {
                     continue;
                 }
                 inner.orders.get(&member).cloned()
-            } else {
-                None
             };
             let held = order.as_ref().map(|order| {
                 #[cfg(feature = "testing")]

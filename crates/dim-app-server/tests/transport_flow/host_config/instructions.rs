@@ -7546,3 +7546,224 @@ async fn enabling_project_and_disabling_user_on_a_shared_path_revokes_once() {
     assert!(rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
     assert_eq!(instruction_revokes(&events, USER_INSTRUCTIONS), 1);
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_reopen_waits_for_a_member_shared_user_write() {
+    use dim_agent_capabilities::prompt::testing::hold_read;
+    use dim_agent_types::ROOT_BRANCH_ID;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: true,
+        marker: "MEMBER_REOPEN_SHARED_OLD",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(rx)),
+    });
+    let home = private_temp_dir("dm-reopen-shared-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    std::fs::remove_file(&project).unwrap();
+    std::os::unix::fs::symlink(&user, &project).unwrap();
+    let lead =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = super::members::delegate(&mut client, &server, &model, &lead, "member").await;
+
+    std::fs::write(&user, gate.marker).unwrap();
+    let refresh = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":member,"branchId":"main"}),
+        )
+        .await;
+    settled(
+        "the member user write reached the timeline",
+        gate.entered.notified(),
+    )
+    .await;
+    std::fs::write(&user, "MEMBER_REOPEN_SHARED_NEW").unwrap();
+
+    let reopen = r3_mode(&mut updates, &lead, "projectInstructions", "auto");
+    tokio::pin!(reopen);
+    let mut waiting = hold_read(&member, ROOT_BRANCH_ID);
+    tokio::select! {
+        value = &mut reopen => panic!("parent reopen returned before the member user write: {value}"),
+        _ = waiting.arrived() => {}
+    }
+    assert!(
+        futures_util::poll!(&mut reopen).is_pending(),
+        "parent reopen returned before the member user write"
+    );
+    tx.send(()).unwrap();
+    let (reopened, refreshed) = settled("the reopen and member refresh complete", async {
+        tokio::join!(&mut reopen, client.response(refresh))
+    })
+    .await;
+    assert_eq!(reopened["projectInstructions"], "auto");
+    assert_ok(&refreshed);
+    let next = turn_messages(&mut client, &model, &member, "main", "after reopen").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("MEMBER_REOPEN_SHARED_NEW"), "{next}");
+    assert!(rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
+    if let Some((_, after)) = next.rsplit_once(gate.marker) {
+        assert!(rule_revoked(after, USER_INSTRUCTIONS), "{next}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_reopen_waits_for_a_member_independent_user_write() {
+    use dim_agent_capabilities::prompt::testing::hold_read;
+    use dim_agent_types::ROOT_BRANCH_ID;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: true,
+        marker: "MEMBER_REOPEN_INDEPENDENT_USER",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(rx)),
+    });
+    let home = private_temp_dir("dm-reopen-independent-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    assert_ne!(project, user);
+    let lead =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = super::members::delegate(&mut client, &server, &model, &lead, "member").await;
+
+    std::fs::write(&user, gate.marker).unwrap();
+    let refresh = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":member,"branchId":"main"}),
+        )
+        .await;
+    settled(
+        "the member user write reached the timeline",
+        gate.entered.notified(),
+    )
+    .await;
+    std::fs::write(&project, "MEMBER_REOPEN_INDEPENDENT_PROJECT").unwrap();
+
+    let reopen = r3_mode(&mut updates, &lead, "projectInstructions", "auto");
+    tokio::pin!(reopen);
+    let mut waiting = hold_read(&member, ROOT_BRANCH_ID);
+    tokio::select! {
+        value = &mut reopen => panic!("parent reopen returned before the member user write: {value}"),
+        _ = waiting.arrived() => {}
+    }
+    assert!(
+        futures_util::poll!(&mut reopen).is_pending(),
+        "parent reopen returned before the member user write"
+    );
+    tx.send(()).unwrap();
+    let (reopened, refreshed) = settled("the reopen and member refresh complete", async {
+        tokio::join!(&mut reopen, client.response(refresh))
+    })
+    .await;
+    assert_eq!(reopened["projectInstructions"], "auto");
+    assert_ok(&refreshed);
+    let next = turn_messages(&mut client, &model, &member, "main", "after reopen").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("MEMBER_REOPEN_INDEPENDENT_PROJECT"), "{next}");
+    assert!(next.contains(gate.marker), "{next}");
+    assert!(!rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_reopen_waits_for_a_member_read_between_seed_and_token() {
+    use dim_agent_capabilities::prompt::testing::{hold_inheritance_read, hold_read};
+    use dim_agent_types::ROOT_BRANCH_ID;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: true,
+        marker: "MEMBER_GAP_USER",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(rx)),
+    });
+    let home = private_temp_dir("dm-reopen-gap-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (project, user) = files(&root);
+    let lead =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = super::members::delegate(&mut client, &server, &model, &lead, "member").await;
+
+    let mut paused = hold_inheritance_read(&member, "parent-seed-before-token-refresh");
+    let reopen = r3_mode(&mut updates, &lead, "projectInstructions", "auto");
+    tokio::pin!(reopen);
+    tokio::select! {
+        _ = paused.arrived() => {}
+        value = &mut reopen => panic!("parent reopen completed before the member seed hook: {value}"),
+    }
+    std::fs::write(&project, "MEMBER_GAP_PROJECT").unwrap();
+    std::fs::write(&user, gate.marker).unwrap();
+    let refresh = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":member,"branchId":"main"}),
+        )
+        .await;
+    settled(
+        "the member user write reached the timeline",
+        gate.entered.notified(),
+    )
+    .await;
+    let mut waiting = hold_read(&member, ROOT_BRANCH_ID);
+    paused.release();
+    tokio::select! {
+        value = &mut reopen => panic!("parent reopen returned before the member user write: {value}"),
+        _ = waiting.arrived() => {}
+    }
+    assert!(
+        futures_util::poll!(&mut reopen).is_pending(),
+        "parent reopen returned before the member user write"
+    );
+    tx.send(()).unwrap();
+    let (reopened, refreshed) = settled("the reopen and member refresh complete", async {
+        tokio::join!(&mut reopen, client.response(refresh))
+    })
+    .await;
+    assert_eq!(reopened["projectInstructions"], "auto");
+    assert_ok(&refreshed);
+    let next = turn_messages(&mut client, &model, &member, "main", "after gap").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("MEMBER_GAP_PROJECT"), "{next}");
+    assert!(next.contains(gate.marker), "{next}");
+    assert!(!rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_parent_and_member_switch_without_deadlock() {
+    let home = private_temp_dir("dm-switch-deadlock-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let mut member_updates = instruction_updates(&server, 4).await;
+    files(&root);
+    let lead =
+        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
+    turn_messages(&mut client, &model, &lead, "main", "warm").await;
+    let (_, member) = super::members::delegate(&mut client, &server, &model, &lead, "member").await;
+
+    let parent = r3_mode(&mut updates, &lead, "projectInstructions", "auto");
+    let member_switch = r3_mode(&mut member_updates, &member, "userInstructions", "off");
+    let (parent, member_switch) = settled("parent and member switches complete", async {
+        tokio::join!(parent, member_switch)
+    })
+    .await;
+    assert_eq!(parent["projectInstructions"], "auto");
+    assert_eq!(member_switch["userInstructions"], "off");
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
