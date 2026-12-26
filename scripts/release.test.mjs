@@ -1634,3 +1634,31 @@ test('draft release step recovers older alpha checkouts without release-notes.mj
   assert.notEqual(betaMissingNotes.result.status, 0);
   assert.match(betaMissingNotes.result.stderr, /Beta draft release notes must include the install and migration preamble/);
 });
+
+test('release and npm-publish workflows avoid cross-region transfers and keep build caches wired', () => {
+  const releaseWorkflow = readFileSync(path.join(root, '.github/workflows/release.yml'), 'utf8');
+  const npmWorkflow = readFileSync(path.join(root, '.github/workflows/npm-publish.yml'), 'utf8');
+
+  const jobRunners = (workflow) => {
+    const routes = new Map();
+    for (const [, job, body] of workflow.matchAll(/^  ([\w-]+):\n((?:    .*\n)+)/gm)) {
+      routes.set(job, /^    runs-on: (.+)$/m.exec(body)?.[1]);
+    }
+    return routes;
+  };
+
+  const releaseRoutes = jobRunners(releaseWorkflow);
+  assert.equal(releaseRoutes.get('preflight'), 'ubuntu-latest');
+  assert.equal(releaseRoutes.get('assemble'), 'ubuntu-latest');
+  assert.equal(releaseRoutes.get('draft'), 'ubuntu-latest');
+  assert.match(releaseWorkflow, /CARGO_BUILD_JOBS: '4'/);
+  assert.match(releaseWorkflow, /Swatinem\/rust-cache@[a-f0-9]{40}/);
+  assert.match(releaseWorkflow, /--mount "type=bind,src=\$cargo_home,dst=\/cargo"/);
+  assert.match(releaseWorkflow, /scripts\/ci-windows-target\.ps1/);
+  assert.match(releaseWorkflow, /runner\.environment == 'self-hosted'[\s\S]*?cache: false/);
+
+  const npmRoutes = jobRunners(npmWorkflow);
+  assert.equal(npmRoutes.get('verify'), 'ubuntu-latest');
+  assert.equal(npmRoutes.get('publish'), 'ubuntu-latest');
+  assert.equal(npmRoutes.get('acceptance'), '[self-hosted, Linux, X64]');
+});
