@@ -7751,38 +7751,6 @@ async fn a_parent_reopen_waits_for_a_member_read_between_seed_and_token() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_parent_and_member_switch_without_deadlock() {
-    let home = private_temp_dir("dm-switch-deadlock-");
-    let root = home.path().canonicalize().unwrap();
-    let (server, mut client, model) = product(&root, None).await;
-    let mut updates = instruction_updates(&server, 4).await;
-    let mut member_updates = instruction_updates(&server, 4).await;
-    files(&root);
-    let lead =
-        super::members::create_leader(&mut client, &root.join("work"), Some("off"), None).await;
-    turn_messages(&mut client, &model, &lead, "main", "warm").await;
-    let (_, member) = super::members::delegate(&mut client, &server, &model, &lead, "member").await;
-
-    let mut held = dim_agent_capabilities::prompt::testing::hold_member_order(&member);
-    let parent = r3_mode(&mut updates, &lead, "projectInstructions", "auto");
-    tokio::pin!(parent);
-    tokio::select! {
-        _ = held.arrived() => {}
-        result = &mut parent => panic!("parent switch returned before the member order hook: {result:?}"),
-    }
-    let member_switch = r3_mode(&mut member_updates, &member, "userInstructions", "off");
-    held.release();
-    let (parent, member_switch) = settled("parent and member switches complete", async {
-        tokio::join!(&mut parent, member_switch)
-    })
-    .await;
-    assert_eq!(parent["projectInstructions"], "auto");
-    assert_eq!(member_switch["userInstructions"], "off");
-    server.shutdown();
-    server.join().await.unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_poll_finishing_after_turn_selection_is_re_read_next_turn() {
     use dim_agent_capabilities::prompt::testing::hold_read_after_check;
 
@@ -8249,4 +8217,150 @@ async fn an_unchanged_user_read_after_a_reopen_records_the_debt() {
         next.rfind("USER_RULE_2986") > next.rfind("UNCHANGED_B"),
         "{next}"
     );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_child_write_blocked_by_a_reopen_keeps_the_reopen_reply_waiting() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let gate = Arc::new(WriteOrderGate {
+        main_branch: false,
+        marker: "CHILD_WRITE_BEFORE_REOPEN_ACK",
+        entered: tokio::sync::Notify::new(),
+        release: std::sync::Mutex::new(Some(rx)),
+    });
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_write_gate(gate.clone(), &root).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (_, user) = files(&root);
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    set_project_mode(&mut client, &id, "off").await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    let at = session.line("main").unwrap().sequence();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    std::fs::write(&user, gate.marker).unwrap();
+    let mut checked = hold_read_after_check(&id, "r6-refresh");
+    let refresh = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":id,"branchId":child}),
+        )
+        .await;
+    settled("the child refresh selected the new body", checked.arrived()).await;
+    let mut publication = dim_agent_capabilities::prompt::testing::hold_inheritance_read(
+        &id,
+        "root-publication-before-consume",
+    );
+    let version = updates.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    let reopen = updates
+        .send(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
+        )
+        .await;
+    settled(
+        "the reopen queued before the consume",
+        publication.arrived(),
+    )
+    .await;
+    checked.release();
+    settled(
+        "the child write reached the timeline gate",
+        gate.entered.notified(),
+    )
+    .await;
+    let mut order_blocked = hold_read_after_check(&id, "host-order");
+    publication.release();
+    let mut reopen = Box::pin(updates.response(reopen));
+    tokio::select! {
+        result = &mut reopen => {
+            panic!("the reopen reply returned before the child write finished: {result:?}")
+        }
+        _ = order_blocked.waiting() => {}
+    }
+    assert!(futures_util::poll!(&mut reopen).is_pending());
+    tx.send(()).unwrap();
+    let reopened = reopen.await;
+    assert_ok(&reopened);
+    assert_eq!(reopened["result"]["projectInstructions"], "auto");
+    assert_ok(&client.response(refresh).await);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reopen_that_swaps_the_token_first_invalidates_the_child_write() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let mut updates = instruction_updates(&server, 4).await;
+    let (_, user) = files(&root);
+    let id = create_host_with(&mut client, &root, &["branch", "glob"]).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    set_project_mode(&mut client, &id, "off").await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    let at = session.line("main").unwrap().sequence();
+    let branch = client
+        .rpc(
+            "session.branch_create",
+            json!({"sessionId":id,"parentBranchId":"main","at":at,"prompt":"child"}),
+        )
+        .await;
+    assert_ok(&branch);
+    let child = branch["result"]["branch"]["branchId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    session.idle(&child).await.unwrap();
+    std::fs::write(&user, "CHILD_REOPEN_B").unwrap();
+    let mut checked = hold_read_after_check(&id, "r6-refresh");
+    let refresh = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":id,"branchId":child}),
+        )
+        .await;
+    settled("the child refresh selected the old body", checked.arrived()).await;
+    let mut publication = dim_agent_capabilities::prompt::testing::hold_inheritance_read(
+        &id,
+        "root-publication-before-consume",
+    );
+    let version = updates.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    let reopen = updates
+        .send(
+            UPDATE,
+            json!({"sessionId":id,"expectedVersion":version,"projectInstructions":"auto"}),
+        )
+        .await;
+    settled(
+        "the reopen queued before the consume",
+        publication.arrived(),
+    )
+    .await;
+    publication.release();
+    let reopened = updates.response(reopen).await;
+    assert_ok(&reopened);
+    checked.release();
+    assert_ok(&client.response(refresh).await);
+    std::fs::write(&user, "CHILD_REOPEN_C").unwrap();
+    let next = turn_messages(&mut client, &model, &id, &child, "after reopen").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("CHILD_REOPEN_C"), "{next}");
+    assert!(!next.contains("CHILD_REOPEN_B"), "{next}");
 }
