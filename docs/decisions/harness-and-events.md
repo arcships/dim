@@ -105,7 +105,7 @@ Status: **Accepted** (see [decision ledger](README.md) — consolidates Decision
 
 ## 10. In-Place Instruction Source Reopening and Store Format Markers (`SQLite v73` / `PostgreSQL v13`)
 
-- **Status:** Proposed (`#3147`, awaiting maintainer acceptance).
+- **Status:** Accepted (`#3147` / PR `#3220`, confirmed by `@eric8810`).
 - **Question:** An existing Session can turn a project or user `AGENTS.md` source from `off` back to automatic loading. That changes saved host configuration, inherited member state, and previously revoked prompt history, so how should store admission admit builds that do not understand the new update while preserving the safety boundary of a source a host deliberately disabled?
 - **Decision:**
   - **Reopening an existing source:** A host-configuration update may change a source from `off` to `auto` in place. The reopen is recorded with the same generation and origin rules as a disable, takes effect at the next turn start, leaves the active turn, its retries, and tool continuations unchanged, and can be settled by an idle refresh without duplicating a shared-file user copy. A read that a reopen discards, for either source and including one from a periodic check, a turn stopped before adoption, or a user read that started before the reopen but writes while the turn still shows the old switch, is owed and re-read at the next turn start even when the host configuration is already settled, unless a successful read of that source already covers the change in between. A member may record its own `off` while the parent is off, stays off when the parent later reopens, and cannot reopen a source the parent keeps off.
