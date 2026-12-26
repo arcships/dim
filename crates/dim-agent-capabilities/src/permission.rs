@@ -116,6 +116,22 @@ pub type AdviceFn = Arc<
         + Sync,
 >;
 
+pub(crate) struct AdvisorOutcome {
+    pub reply: AdviceReply,
+    pub run: AdvisorRun,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdvisorRun {
+    HooksRan,
+    HooksIdle,
+    NotHooks,
+}
+
+type AdvisorFuture = BoxFuture<'static, std::result::Result<AdvisorOutcome, Error>>;
+
+type AdvisorFn = Arc<dyn Fn(AdviceRequest) -> AdvisorFuture + Send + Sync>;
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PermissionState {
     pub version: u64,
@@ -223,7 +239,7 @@ pub struct Permission {
     interactive: bool,
     collaboration_role: CollaborationRole,
     inner: Mutex<Inner>,
-    advisors: Arc<Registrations<AdviceFn>>,
+    advisors: Arc<Registrations<AdvisorFn>>,
 }
 
 fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
@@ -281,8 +297,21 @@ impl Permission {
         + Sync
         + 'static,
     ) -> Result<(), Error> {
+        let advise = Arc::new(advise);
         self.advisors
-            .register(ctx, name, Arc::new(advise))
+            .register(
+                ctx,
+                name,
+                Arc::new(move |request| {
+                    let advise = advise.clone();
+                    Box::pin(async move {
+                        Ok(AdvisorOutcome {
+                            reply: advise(request).await?,
+                            run: AdvisorRun::NotHooks,
+                        })
+                    })
+                }),
+            )
             .map(|_| ())
     }
 
@@ -359,7 +388,8 @@ impl Permission {
                 });
             }
             let (mut allow, mut ask, mut deny) = (false, None, None);
-            for registration in self.advisors.all() {
+            let mut waited = false;
+            for advisor in self.advisors.all() {
                 if effective.is_cancelled() {
                     return Err(DecisionError::Cancelled {
                         reason: CANCELLED.into(),
@@ -371,10 +401,11 @@ impl Permission {
                     risk: request.risk.clone(),
                     decision: decision.clone(),
                 };
+                let mut pending = false;
                 let advised = tokio::select! {
                     biased;
-                    advised = (registration.value)(request) => Some(advised),
-                    _ = withdrawn(&self.advisors, &registration) => None,
+                    advised = (advisor.value)(request) => Some(advised),
+                    _ = async { pending = true; withdrawn(&self.advisors, &advisor).await } => None,
                     _ = effective.cancelled() => {
                         return Err(DecisionError::Cancelled {
                             reason: CANCELLED.into(),
@@ -387,14 +418,26 @@ impl Permission {
                     });
                 }
                 match advised {
-                    None | Some(Err(_)) | Some(Ok(AdviceReply::None)) => {}
-                    Some(Ok(AdviceReply::Deny { reason })) => {
-                        deny.get_or_insert(reason);
+                    None => waited = true,
+                    Some(Err(_)) => waited |= pending,
+                    Some(Ok(outcome)) => {
+                        match outcome.run {
+                            AdvisorRun::HooksRan => waited = true,
+                            AdvisorRun::HooksIdle => {}
+                            AdvisorRun::NotHooks if pending => waited = true,
+                            AdvisorRun::NotHooks => {}
+                        }
+                        match outcome.reply {
+                            AdviceReply::None => {}
+                            AdviceReply::Deny { reason } => {
+                                deny.get_or_insert(reason);
+                            }
+                            AdviceReply::Ask { reason } => {
+                                ask.get_or_insert(reason);
+                            }
+                            AdviceReply::Allow => allow = true,
+                        }
                     }
-                    Some(Ok(AdviceReply::Ask { reason })) => {
-                        ask.get_or_insert(reason);
-                    }
-                    Some(Ok(AdviceReply::Allow)) => allow = true,
                 }
             }
             let human_required = is_human_required_tool(&request.call.name);
@@ -416,6 +459,18 @@ impl Permission {
                         Decision::Deny { reason } => Decision::Deny { reason },
                         _ => Decision::Allow,
                     }
+                }
+                (None, None) if waited && !allow && decision == Decision::Allow => {
+                    let (decision, rejudged) = self
+                        .judge_call_with_grant(
+                            &request.call,
+                            request.risk.as_deref(),
+                            &effective,
+                            pinned,
+                        )
+                        .await?;
+                    grant = rejudged;
+                    decision
                 }
                 (None, None) => decision,
             };
@@ -1529,7 +1584,22 @@ impl Permission {
     }
 }
 
-async fn withdrawn(advisors: &Registrations<AdviceFn>, registration: &Arc<Registration<AdviceFn>>) {
+pub(crate) fn advise_hooks(
+    permission: &Permission,
+    ctx: &Ctx,
+    name: String,
+    advise: impl Fn(AdviceRequest) -> AdvisorFuture + Send + Sync + 'static,
+) -> Result<(), Error> {
+    permission
+        .advisors
+        .register(ctx, name, Arc::new(advise))
+        .map(|_| ())
+}
+
+async fn withdrawn(
+    advisors: &Registrations<AdvisorFn>,
+    registration: &Arc<Registration<AdvisorFn>>,
+) {
     let mut changes = advisors.changes();
     loop {
         if !advisors
