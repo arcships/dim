@@ -114,7 +114,7 @@ test('Windows-native flows follow their storage, host and named pipe paths',()=>
     'crates/dim-agent-capabilities/src/workspace_tools/resource_request.rs',
     'crates/dim-app-server/src/lib.rs',
     'crates/dim-app-server/src/transport.rs',
-    'crates/dim-app-server/src/pipe_client.rs',
+    'crates/dim-app-server/src/cli/pipe_client.rs',
     'crates/dim-app-server/src/cli.rs',
     'crates/dim-app-server/src/worktrees.rs',
     'crates/dim-app-server/src/permission_rules.rs',
