@@ -5189,7 +5189,7 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
         terminal.until("No queued messages.");
         terminal.until("\x1b[?2026l");
         let applied_start = terminal.transcript.len();
-        terminal.write(b"\x1b");
+        terminal.write(b"\x1b[27u");
         terminal.until("steer this");
         terminal.until("\x1b[?2026l");
         let applied = strip_ansi(&terminal.transcript[applied_start..]);
@@ -5197,8 +5197,12 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
             !applied.contains("Queue (") && !applied.contains("Incorporating"),
             "{applied}"
         );
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
         let stopped_start = terminal.transcript.len();
-        terminal.write(b"\x1b");
+        terminal.write(b"\x1b[27u");
         terminal.until("\x1b[?2026l");
         let stopped = strip_ansi(&terminal.transcript[stopped_start..]);
         assert!(
@@ -5214,7 +5218,12 @@ fn tui_queue_panel_deletes_steers_and_moves_applied_inputs_to_the_transcript() {
             !panel.contains("Enter steer") && !panel.contains("delete held"),
             "{panel}"
         );
-        terminal.write(b"x\r\x1b");
+        terminal.write(b"x\r");
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b[27u");
+        terminal.until("\x1b[?2026l");
+        terminal.write(b"\x1b[27u");
         terminal.until("\x1b[?2026l");
         terminal.write(b"next input\r/queue\r");
         terminal.until("No queued messages.");
