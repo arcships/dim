@@ -935,6 +935,10 @@ pub(crate) fn branch_adopted(
             ))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the turn start needs the registry, mount, prompt readers, settled state, pin callback, and write callback"
+)]
 pub(crate) fn at_turn_start<T>(
     registry: &ToolRegistry,
     root: bool,

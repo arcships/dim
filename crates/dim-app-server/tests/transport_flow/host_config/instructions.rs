@@ -578,7 +578,6 @@ async fn instruction_recovery(postgres: Option<PathBuf>) {
     for branch in [child, fresh] {
         use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
         use dim_agent_runtime::PromptSourceTarget;
-        use dim_agent_runtime::testing::chain_events;
         use dim_agent_types::PromptScope;
         let line = json!({"sessionId":id,"branchId":branch});
         assert_ok(&client.rpc("session.idle", line.clone()).await);

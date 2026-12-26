@@ -1138,11 +1138,6 @@ impl Prompt {
                 && pin.mode(source) == InstructionMode::Auto)
     }
 
-    pub(crate) fn instruction_read_owed(&self) -> [bool; 2] {
-        let state = self.state.lock().unwrap();
-        std::array::from_fn(|index| state.user_owed[index] > state.user_paid[index])
-    }
-
     async fn consume_result(&self, id: &str) -> Result<()> {
         let (update, loaded, valid) = {
             let mut state = self.state.lock().unwrap();
@@ -2336,6 +2331,11 @@ pub(crate) fn adopt_instructions<'a>(
 
 pub async fn initial_completion(prompt: &Prompt) -> Result<()> {
     prompt.initial_completion_inner().await
+}
+
+pub(crate) fn instruction_read_owed(prompt: &Prompt) -> [bool; 2] {
+    let state = prompt.state.lock().unwrap();
+    std::array::from_fn(|index| state.user_owed[index] > state.user_paid[index])
 }
 
 pub fn snapshot(prompt: &Prompt) -> crate::prompt_state::PromptSnapshot {

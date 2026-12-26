@@ -156,7 +156,7 @@ impl ToolBinding {
             self.branch_id == dim_agent_types::ROOT_BRANCH_ID,
             &self.mount(),
             || crate::prompt::snapshot(prompt),
-            || prompt.instruction_read_owed(),
+            || crate::prompt::instruction_read_owed(prompt),
             settled,
             on_pin,
             write,
