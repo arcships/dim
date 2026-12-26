@@ -33,9 +33,12 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
 use std::{
     collections::HashMap,
+    future::Future,
     num::NonZeroU64,
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
 };
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -115,6 +118,22 @@ pub type AdviceFn = Arc<
         + Send
         + Sync,
 >;
+
+pub(crate) struct AdvisorOutcome {
+    pub reply: AdviceReply,
+    pub run: AdvisorRun,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdvisorRun {
+    HooksRan,
+    HooksIdle,
+    NotHooks,
+}
+
+type AdvisorFuture = BoxFuture<'static, std::result::Result<AdvisorOutcome, Error>>;
+
+type AdvisorFn = Arc<dyn Fn(AdviceRequest) -> AdvisorFuture + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct PermissionState {
@@ -223,7 +242,7 @@ pub struct Permission {
     interactive: bool,
     collaboration_role: CollaborationRole,
     inner: Mutex<Inner>,
-    advisors: Arc<Registrations<AdviceFn>>,
+    advisors: Arc<Registrations<AdvisorFn>>,
 }
 
 fn legacy_alias(binding: Option<&Arc<ToolBinding>>, name: &str) -> LegacyAlias {
@@ -281,8 +300,21 @@ impl Permission {
         + Sync
         + 'static,
     ) -> Result<(), Error> {
+        let advise = Arc::new(advise);
         self.advisors
-            .register(ctx, name, Arc::new(advise))
+            .register(
+                ctx,
+                name,
+                Arc::new(move |request| {
+                    let advise = advise.clone();
+                    Box::pin(async move {
+                        Ok(AdvisorOutcome {
+                            reply: advise(request).await?,
+                            run: AdvisorRun::NotHooks,
+                        })
+                    })
+                }),
+            )
             .map(|_| ())
     }
 
@@ -359,9 +391,8 @@ impl Permission {
                 });
             }
             let (mut allow, mut ask, mut deny) = (false, None, None);
-            let advisors = self.advisors.all();
-            let consulted = !advisors.is_empty();
-            for registration in advisors {
+            let mut waited = false;
+            for registration in self.advisors.all() {
                 if effective.is_cancelled() {
                     return Err(DecisionError::Cancelled {
                         reason: CANCELLED.into(),
@@ -373,9 +404,14 @@ impl Permission {
                     risk: request.risk.clone(),
                     decision: decision.clone(),
                 };
+                let mut probed = FirstPoll {
+                    future: (registration.value)(request),
+                    polled: false,
+                    immediate: false,
+                };
                 let advised = tokio::select! {
                     biased;
-                    advised = (registration.value)(request) => Some(advised),
+                    advised = &mut probed => Some(advised),
                     _ = withdrawn(&self.advisors, &registration) => None,
                     _ = effective.cancelled() => {
                         return Err(DecisionError::Cancelled {
@@ -389,14 +425,27 @@ impl Permission {
                     });
                 }
                 match advised {
-                    None | Some(Err(_)) | Some(Ok(AdviceReply::None)) => {}
-                    Some(Ok(AdviceReply::Deny { reason })) => {
-                        deny.get_or_insert(reason);
+                    None => {}
+                    Some((Err(_), false)) => waited = true,
+                    Some((Err(_), true)) => {}
+                    Some((Ok(outcome), immediate)) => {
+                        match outcome.run {
+                            AdvisorRun::HooksRan => waited = true,
+                            AdvisorRun::HooksIdle => {}
+                            AdvisorRun::NotHooks if !immediate => waited = true,
+                            AdvisorRun::NotHooks => {}
+                        }
+                        match outcome.reply {
+                            AdviceReply::None => {}
+                            AdviceReply::Deny { reason } => {
+                                deny.get_or_insert(reason);
+                            }
+                            AdviceReply::Ask { reason } => {
+                                ask.get_or_insert(reason);
+                            }
+                            AdviceReply::Allow => allow = true,
+                        }
                     }
-                    Some(Ok(AdviceReply::Ask { reason })) => {
-                        ask.get_or_insert(reason);
-                    }
-                    Some(Ok(AdviceReply::Allow)) => allow = true,
                 }
             }
             let human_required = is_human_required_tool(&request.call.name);
@@ -419,7 +468,7 @@ impl Permission {
                         _ => Decision::Allow,
                     }
                 }
-                (None, None) if consulted && decision == Decision::Allow => {
+                (None, None) if waited && !allow && decision == Decision::Allow => {
                     let (decision, rejudged) = self
                         .judge_call_with_grant(
                             &request.call,
@@ -1543,7 +1592,50 @@ impl Permission {
     }
 }
 
-async fn withdrawn(advisors: &Registrations<AdviceFn>, registration: &Arc<Registration<AdviceFn>>) {
+impl Permission {
+    pub(crate) fn advise_hooks(
+        &self,
+        ctx: &Ctx,
+        name: String,
+        advise: impl Fn(AdviceRequest) -> AdvisorFuture + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        self.advisors
+            .register(ctx, name, Arc::new(advise))
+            .map(|_| ())
+    }
+}
+
+struct FirstPoll<F> {
+    future: F,
+    polled: bool,
+    immediate: bool,
+}
+
+impl<F: Future + Unpin> Future for FirstPoll<F> {
+    type Output = (F::Output, bool);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.polled {
+            return Pin::new(&mut this.future)
+                .poll(cx)
+                .map(|output| (output, this.immediate));
+        }
+        this.polled = true;
+        match Pin::new(&mut this.future).poll(cx) {
+            Poll::Ready(output) => {
+                this.immediate = true;
+                Poll::Ready((output, true))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+async fn withdrawn(
+    advisors: &Registrations<AdvisorFn>,
+    registration: &Arc<Registration<AdvisorFn>>,
+) {
     let mut changes = advisors.changes();
     loop {
         if !advisors

@@ -12,7 +12,7 @@ use crate::{
         SpawnWithStdinRequest, SpawnWithStdinStatus,
     },
     input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
-    permission::{AdviceReply, AdviceRequest, Decision, Permission},
+    permission::{AdviceReply, AdviceRequest, AdvisorOutcome, AdvisorRun, Decision, Permission},
     tool_binding::ToolBinding,
     tool_registry::ToolRegistry,
 };
@@ -2191,13 +2191,22 @@ impl Branch {
         Ok(())
     }
 
-    async fn advise(self: &Arc<Self>, request: &AdviceRequest) -> Result<AdviceReply, HostError> {
+    async fn advise(
+        self: &Arc<Self>,
+        request: &AdviceRequest,
+    ) -> Result<AdvisorOutcome, HostError> {
         let trigger = self.view.lock().unwrap().last;
         let Some(snapshot) = self.runtime.snapshot().await else {
-            return Ok(AdviceReply::None);
+            return Ok(AdvisorOutcome {
+                reply: AdviceReply::None,
+                run: AdvisorRun::HooksIdle,
+            });
         };
         if handlers(&snapshot, HookEvent::PreToolUse, None, &[]).is_empty() {
-            return Ok(AdviceReply::None);
+            return Ok(AdvisorOutcome {
+                reply: AdviceReply::None,
+                run: AdvisorRun::HooksIdle,
+            });
         }
         let request_id = match &request.source {
             BranchSource::Tool { request_id, .. } => Some(request_id.as_str()),
@@ -2218,7 +2227,10 @@ impl Branch {
             &alias,
         );
         if matching.is_empty() {
-            return Ok(AdviceReply::None);
+            return Ok(AdvisorOutcome {
+                reply: AdviceReply::None,
+                run: AdvisorRun::HooksIdle,
+            });
         }
         let mut payload = self.runtime.payload(HookEvent::PreToolUse, &self.branch_id);
         payload.insert("tool_name".into(), Value::String(request.call.name.clone()));
@@ -2271,12 +2283,20 @@ impl Branch {
         let Some(replies) = replies else {
             token.cancel();
             let _ = run.await;
-            return Ok(AdviceReply::None);
+            return Ok(AdvisorOutcome {
+                reply: AdviceReply::None,
+                run: AdvisorRun::HooksRan,
+            });
         };
         let (mut ask, mut allow) = (None, false);
         for reply in replies {
             match reply {
-                AdviceReply::Deny { reason } => return Ok(AdviceReply::Deny { reason }),
+                AdviceReply::Deny { reason } => {
+                    return Ok(AdvisorOutcome {
+                        reply: AdviceReply::Deny { reason },
+                        run: AdvisorRun::HooksRan,
+                    });
+                }
                 AdviceReply::Ask { reason } => {
                     ask.get_or_insert(reason);
                 }
@@ -2284,10 +2304,13 @@ impl Branch {
                 AdviceReply::None => {}
             }
         }
-        Ok(match ask {
-            Some(reason) => AdviceReply::Ask { reason },
-            None if allow => AdviceReply::Allow,
-            None => AdviceReply::None,
+        Ok(AdvisorOutcome {
+            reply: match ask {
+                Some(reason) => AdviceReply::Ask { reason },
+                None if allow => AdviceReply::Allow,
+                None => AdviceReply::None,
+            },
+            run: AdvisorRun::HooksRan,
         })
     }
 
@@ -2510,7 +2533,7 @@ impl DynPlugin for HooksBranchPlugin {
                 Ok(())
             })?;
             let advised = branch.clone();
-            permission.advise(ctx, "hooks".into(), move |request| {
+            permission.advise_hooks(ctx, "hooks".into(), move |request| {
                 let branch = advised.clone();
                 Box::pin(async move {
                     branch

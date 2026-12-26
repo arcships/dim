@@ -30,7 +30,10 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, FiberView, Key, TypeKey
 use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -286,10 +289,19 @@ fn tool_batch(text: String) -> Option<Vec<ToolCall>> {
 }
 
 #[derive(Default)]
-struct TestRules(Mutex<Vec<CommandRule>>);
+struct TestRules {
+    rules: Mutex<Vec<CommandRule>>,
+    reads: AtomicUsize,
+}
+impl TestRules {
+    fn reads(&self) -> usize {
+        self.reads.load(Ordering::SeqCst)
+    }
+}
 impl ReadCommandRules for TestRules {
     fn rules(&self, _: CancellationToken) -> HostFuture<'_, Vec<CommandRule>> {
-        let rules = self.0.lock().unwrap().clone();
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let rules = self.rules.lock().unwrap().clone();
         Box::pin(async move { Ok(rules) })
     }
 }
@@ -735,6 +747,7 @@ struct Env {
     mounted: Vec<String>,
     probe: Arc<ToolsProbe>,
     codemode: Arc<CodeModeControl>,
+    rules: Arc<TestRules>,
 }
 impl Env {
     async fn new() -> Self {
@@ -993,6 +1006,7 @@ impl Env {
             mounted: vec!["read".into(), "exec".into()],
             probe,
             codemode,
+            rules,
         }
     }
 
@@ -6241,6 +6255,83 @@ async fn a_tightened_preset_denies_a_call_whose_pre_tool_use_hook_stayed_silent(
     assert_eq!(
         result_text(&result),
         "Tool `exec` is not allowed by the read-only preset (starting processes)"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_without_a_hook_that_runs_is_judged_once() {
+    let env = Env::new().await;
+    let session = env.session().await;
+
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        env.rules.reads() - baseline,
+        1,
+        "an allowed call without hooks was judged again"
+    );
+
+    let unmatched = env.path("unmatched-hook");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "matcher": "Read",
+            "hooks": [{
+                "type": "command",
+                "command": format!("printf ran > {}", unmatched.display()),
+            }],
+        }))],
+    })));
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        env.rules.reads() - baseline,
+        1,
+        "a hook that does not match the tool was treated as a wait"
+    );
+    assert!(
+        !unmatched.exists(),
+        "a hook that does not match the tool ran"
+    );
+
+    let silent = env.path("silent-hook");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!("printf ran > {}; exit 0", silent.display()),
+        }))],
+    })));
+    let baseline = env.rules.reads();
+    session
+        .submit(
+            "tool:exec {\"command\":\"true\"}".into(),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    session.idle("main").await.unwrap();
+    assert!(silent.exists(), "the matching hook did not run");
+    assert_eq!(
+        env.rules.reads() - baseline,
+        2,
+        "a hook that ran without an opinion did not judge the call again"
     );
     env.close().await;
 }
