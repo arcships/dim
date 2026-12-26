@@ -8338,3 +8338,118 @@ async fn web_uploads_use_the_one_submission_budget() {
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn modality_declared_settings_parity_conflict_and_schema_rejection() {
+    use dim_agent_capabilities::host::cancelled_on;
+    use dim_agent_capabilities::settings::{
+        ReadUser, ReplaceUser, Settings, SettingsFaceError, SettingsScope,
+    };
+
+    let fixture = Arc::new(FixtureAdapter::default());
+    let (server, home) = start(Some(fixture), "dp").await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    create_provider(&mut client).await;
+
+    let initial = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&initial);
+    let rev0 = initial["result"]["revision"].as_str().unwrap().to_owned();
+
+    let settings = server.root().get::<Settings>().unwrap();
+    let cancel = CancellationToken::new();
+
+    for invalid_doc in [
+        json!({"defaults": {}, "unknownField": true}),
+        json!({"defaults": {"bad.key": {"providerId": PROVIDER, "modelId": "alpha"}}}),
+        json!({"defaults": {"modality.image.generate": {"providerId": "", "modelId": "alpha"}}}),
+    ] {
+        let error = settings
+            .replace_user(
+                ReplaceUser {
+                    source: dim_modality::MODALITY_SOURCE.into(),
+                    scope: SettingsScope::User,
+                    expected_revision: rev0.clone(),
+                    document: invalid_doc,
+                },
+                cancelled_on(&cancel),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SettingsFaceError::InvalidDocument { .. }),
+            "expected InvalidDocument, got {error:?}"
+        );
+    }
+
+    let unchanged = settings
+        .read_user(
+            ReadUser {
+                source: dim_modality::MODALITY_SOURCE.into(),
+                scope: SettingsScope::User,
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged.revision, rev0);
+
+    let updated = settings
+        .replace_user(
+            ReplaceUser {
+                source: dim_modality::MODALITY_SOURCE.into(),
+                scope: SettingsScope::User,
+                expected_revision: rev0.clone(),
+                document: json!({
+                    "defaults": {
+                        "modality.image.generate": {"providerId": PROVIDER, "modelId": "alpha"}
+                    }
+                }),
+            },
+            cancelled_on(&cancel),
+        )
+        .await
+        .unwrap();
+    assert_ne!(updated.revision, rev0);
+
+    let conflict = client
+        .rpc(
+            "modality.configure",
+            json!({
+                "expectedRevision": rev0,
+                "category": "image",
+                "operation": "generate",
+                "model": model("beta")
+            }),
+        )
+        .await;
+    assert_eq!(conflict["error"]["data"]["appError"], "modality_conflict");
+
+    let after_conflict = client.rpc("modality.capabilities", json!({})).await;
+    assert_ok(&after_conflict);
+    assert_eq!(
+        operation(&after_conflict, "generate")["default"]["modelId"],
+        "alpha"
+    );
+    assert_eq!(
+        after_conflict["result"]["revision"].as_str().unwrap(),
+        updated.revision
+    );
+
+    let fresh = client
+        .rpc(
+            "modality.configure",
+            json!({
+                "expectedRevision": updated.revision,
+                "category": "image",
+                "operation": "generate",
+                "model": model("beta")
+            }),
+        )
+        .await;
+    assert_ok(&fresh);
+    assert_eq!(operation(&fresh, "generate")["default"]["modelId"], "beta");
+
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

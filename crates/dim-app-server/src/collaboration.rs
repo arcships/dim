@@ -511,14 +511,18 @@ impl Collaboration {
         let policy = match &self.settings {
             _ if startup => ModelPolicy::Inherit {},
             Some(settings) => {
-                crate::settings::read_typed::<ModelPolicy>(
-                    settings,
-                    SettingsScope::User,
-                    &self.stop,
-                )
-                .await
-                .map_err(|error| member_create_failed(error.to_string()))?
-                .document
+                let snapshot = settings
+                    .read_user(
+                        crate::settings::ReadUser {
+                            source: "collaboration".into(),
+                            scope: SettingsScope::User,
+                        },
+                        dim_agent_capabilities::host::cancelled_on(&self.stop),
+                    )
+                    .await
+                    .map_err(|error| member_create_failed(error.to_string()))?;
+                serde_json::from_value::<ModelPolicy>(snapshot.document)
+                    .map_err(|error| member_create_failed(error.to_string()))?
             }
             None => ModelPolicy::Agent {},
         };
