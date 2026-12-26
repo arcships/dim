@@ -1,7 +1,9 @@
 use crate::*;
 use rutis::Ctx;
-use rutis::host::{CtxHost, InstanceId, Key};
+use rutis::host::{CtxHost, FiberState, FiberView, InstanceId, Key, Snapshot};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// ```compile_fail
 /// use dim_agent_runtime::{Session, Timeline};
@@ -62,6 +64,8 @@ pub struct SessionLoader {
     parent_group: Option<&'static str>,
     extension_groups: std::sync::Arc<[String]>,
     instances: std::sync::Mutex<std::collections::HashMap<u64, rutis::host::FiberView>>,
+    startup_timeout: Duration,
+    closing: CancellationToken,
 }
 #[rutis::service]
 impl SessionLoader {
@@ -70,6 +74,8 @@ impl SessionLoader {
         anchor: Ctx,
         parent_group: Option<&'static str>,
         extension_groups: std::sync::Arc<[String]>,
+        startup_timeout: Duration,
+        closing: CancellationToken,
     ) -> Self {
         Self {
             loader,
@@ -77,6 +83,8 @@ impl SessionLoader {
             parent_group,
             extension_groups,
             instances: Default::default(),
+            startup_timeout,
+            closing,
         }
     }
 
@@ -108,14 +116,31 @@ impl SessionLoader {
             .lock()
             .unwrap()
             .insert(instance.instance_id, created.view);
-        if self.extension_groups.contains(&group)
-            && let Some((row, state)) = created
-                .report
-                .iter()
-                .find(|(_, state)| !matches!(state, rutis_loader::edit::InstanceResult::Active))
-        {
-            self.remove(instance).await?;
-            return Err(SessionInstanceError::NotReady(format!("{row}: {state:?}")));
+        if self.extension_groups.contains(&group) {
+            let deadline = tokio::time::Instant::now() + self.startup_timeout;
+            for (row, state) in &created.report {
+                if matches!(state, rutis_loader::edit::InstanceResult::Active) {
+                    continue;
+                }
+                let view = if matches!(state, rutis_loader::edit::InstanceResult::Waiting) {
+                    created
+                        .rows
+                        .iter()
+                        .find(|(id, _)| id == row)
+                        .map(|(_, view)| view)
+                } else {
+                    None
+                };
+                let Some(view) = view else {
+                    self.remove(instance).await?;
+                    return Err(SessionInstanceError::NotReady(format!("{row}: {state:?}")));
+                };
+                if let Err(error) = settled(row, view, &self.closing, &self.anchor, deadline).await
+                {
+                    self.remove(instance).await?;
+                    return Err(error);
+                }
+            }
         }
         Ok(instance)
     }
@@ -139,6 +164,43 @@ impl SessionLoader {
             }
         }
         Ok(())
+    }
+}
+
+async fn settled(
+    row: &str,
+    view: &FiberView,
+    closing: &CancellationToken,
+    anchor: &Ctx,
+    deadline: tokio::time::Instant,
+) -> std::result::Result<(), SessionInstanceError> {
+    let anchor_stopped = anchor.cancellation_token();
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let running = view.running(remaining);
+    tokio::pin!(running);
+    let mut states = view.watch();
+    let reason = tokio::select! {
+        biased;
+        _ = closing.cancelled() => "session closing".to_owned(),
+        _ = anchor_stopped.cancelled() => "session closing".to_owned(),
+        state = stopped(&mut states) => state.to_owned(),
+        result = &mut running => match result {
+            Ok(()) => return Ok(()),
+            Err(error) => error.to_string(),
+        },
+    };
+    Err(SessionInstanceError::NotReady(format!("{row}: {reason}")))
+}
+
+async fn stopped(states: &mut tokio::sync::watch::Receiver<Snapshot>) -> &'static str {
+    loop {
+        let state = states.borrow_and_update().state;
+        if state == FiberState::Disposed {
+            return "disposed before it settled";
+        }
+        if states.changed().await.is_err() {
+            return "disposed before it settled";
+        }
     }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -196,3 +258,52 @@ impl BranchScope {
     }
 }
 impl PublicService for SessionConfig {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rutis::Plugin;
+
+    struct Ready;
+    impl Plugin for Ready {
+        type Deps = ();
+        fn name(&self) -> &str {
+            "test.ready"
+        }
+        async fn apply(&self, _: &Ctx, (): Self::Deps) -> rutis::Result {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disposed_row_is_refused_at_once() {
+        let root = Ctx::root().unwrap();
+        let view = root.plugin(Ready);
+        crate::wait_active(
+            &root,
+            std::slice::from_ref(&view),
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        view.shutdown().await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            settled(
+                "test.ready",
+                &view,
+                &CancellationToken::new(),
+                &root,
+                tokio::time::Instant::now() + Duration::from_secs(3600),
+            ),
+        )
+        .await
+        .expect("a disposed row is refused without waiting")
+        .expect_err("a disposed row is not ready");
+        assert!(
+            matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("disposed")),
+            "{error:?}"
+        );
+    }
+}
