@@ -355,6 +355,7 @@ jobs:
           : "${stamp:?Failed to generate a build ID}"
           printf 'DIM_BUILD_ID=%s\n' "$stamp" >> "$GITHUB_ENV"
       - name: Build native payload for target architecture
+        id: build-native
         env:
           BUILD_ENVIRONMENT: ${{ needs.preflight.outputs.preview == 'true' && 'preview' || 'release' }}
           RELEASE_CHANNEL: ${{ needs.preflight.outputs.channel }}
@@ -404,7 +405,12 @@ jobs:
               container_bin_dir="target/release-layout"
             fi
           fi
+          endpoint_bin=""
           if [[ "$RUNNER_OS" == Linux ]]; then
+            has_endpoint=0
+            if [[ -f crates/dim-endpoint/Cargo.toml ]]; then
+              has_endpoint=1
+            fi
             cargo_home="${CARGO_HOME:-$HOME/.cargo}"
             mkdir -p "$cargo_home"
             docker run --rm --user "$(id -u):$(id -g)" --workdir /src --entrypoint /bin/bash \
@@ -413,28 +419,32 @@ jobs:
               --mount "type=bind,src=$(rustc --print sysroot),dst=/opt/rust,readonly" \
               ${docker_target_args[@]+"${docker_target_args[@]}"} \
               --env HOME=/tmp --env CARGO_HOME=/cargo --env CARGO_INCREMENTAL --env CARGO_BUILD_JOBS --env CARGO_PROFILE_RELEASE_LTO --env CARGO_PROFILE_RELEASE_CODEGEN_UNITS \
-              --env DIM_RELEASE_BUILD=1 --env DIM_BUILD_TARGET --env DIM_BUILD_ID --env BIN_DIR="$container_bin_dir" --env NATIVE_DIR="$container_native_dir" \
+              --env DIM_RELEASE_BUILD=1 --env DIM_BUILD_TARGET --env DIM_BUILD_ID --env BIN_DIR="$container_bin_dir" --env NATIVE_DIR="$container_native_dir" --env HAS_ENDPOINT="$has_endpoint" \
               --env DIM_OAUTH_CLIENT_ID_CN --env DIM_OAUTH_CLIENT_ID_GLOBAL --env DIM_REMOTE_ACCESS_PROFILES "$LINUX_IMAGE" -ec '
                 export PATH="/opt/rust/bin:$PATH"
                 if [[ "$BIN_DIR" == target/release-layout ]]; then
                   /opt/python/cp311-cp311/bin/python scripts/code-layout/build.py --target "$DIM_BUILD_TARGET" --output "$BIN_DIR" --jobs "$CARGO_BUILD_JOBS"
                   extra_pkgs=()
                   if [[ -f runtime/native-sharing/go.mod ]]; then extra_pkgs+=(-p dim-terminal-transport); fi
-                  if [[ -f crates/dim-endpoint/Cargo.toml ]]; then extra_pkgs+=(-p dim-endpoint); fi
+                  if [[ "$HAS_ENDPOINT" == 1 ]]; then extra_pkgs+=(-p dim-endpoint); fi
                   if [[ ${#extra_pkgs[@]} -gt 0 ]]; then
                     cargo build --release --locked --target "$DIM_BUILD_TARGET" "${extra_pkgs[@]}"
                   fi
                 else
                   pkg_args=(-p dimcode)
                   if [[ -f runtime/native-sharing/go.mod ]]; then pkg_args+=(-p dim-terminal-transport); fi
-                  if [[ -f crates/dim-endpoint/Cargo.toml ]]; then pkg_args+=(-p dim-endpoint); fi
+                  if [[ "$HAS_ENDPOINT" == 1 ]]; then pkg_args+=(-p dim-endpoint); fi
                   cargo build --release --locked --target "$DIM_BUILD_TARGET" "${pkg_args[@]}"
                 fi
-                if [[ -f crates/dim-endpoint/Cargo.toml ]]; then
+                if [[ "$HAS_ENDPOINT" == 1 ]]; then
                   "$NATIVE_DIR/dim-endpoint" --version
                 fi
                 "$BIN_DIR/dimcode" --version
               '
+            if [[ "$has_endpoint" == 1 ]]; then
+              endpoint_bin="$native_dir/dim-endpoint"
+              [[ -f "$endpoint_bin" ]] || { echo "Missing built dim-endpoint binary: $endpoint_bin" >&2; exit 1; }
+            fi
           else
             pkg_args=(-p dimcode)
             if [[ -f runtime/native-sharing/go.mod ]]; then pkg_args+=(-p dim-terminal-transport); fi
@@ -442,6 +452,7 @@ jobs:
           fi
           echo "DIM_BIN_DIR=$bin_dir" >> "$GITHUB_ENV"
           echo "DIM_NATIVE_DIR=$native_dir" >> "$GITHUB_ENV"
+          echo "endpoint_bin=$endpoint_bin" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: rust-notices
@@ -451,6 +462,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
           SOURCE_SHA: ${{ needs.preflight.outputs.sha }}
+          DIM_ENDPOINT_BIN: ${{ steps.build-native.outputs.endpoint_bin }}
         shell: bash
         run: |
           set -euo pipefail
@@ -461,10 +473,14 @@ jobs:
             node scripts/build-sharing.mjs "$DIM_NATIVE_DIR"
             sharing=(--sharing "$DIM_NATIVE_DIR")
           fi
-          node scripts/stage-release.mjs "$DIM_BIN_DIR" "staging/$DIM_BUILD_PLATFORM" "$RELEASE_VERSION" "$SOURCE_SHA" --account --plugins "staging/plugins-$DIM_BUILD_PLATFORM" --rust-notices staging/rust-notices.txt "${sharing[@]}"
+          node scripts/stage-release.mjs "$DIM_BIN_DIR" "staging/$DIM_BUILD_PLATFORM" "$RELEASE_VERSION" "$SOURCE_SHA" --account --plugins "staging/plugins-$DIM_BUILD_PLATFORM" --rust-notices staging/rust-notices.txt ${sharing[@]+"${sharing[@]}"}
           pack_args=("staging/$DIM_BUILD_PLATFORM" "release/$DIM_BUILD_PLATFORM")
-          if [[ "$RUNNER_OS" == Linux && -f "$DIM_NATIVE_DIR/dim-endpoint" ]]; then
-            pack_args+=(--endpoint "$DIM_NATIVE_DIR/dim-endpoint")
+          if [[ "$RUNNER_OS" == Linux && -f crates/dim-endpoint/Cargo.toml ]]; then
+            if [[ -z "${DIM_ENDPOINT_BIN:-}" || ! -f "$DIM_ENDPOINT_BIN" ]]; then
+              echo "Missing built dim-endpoint binary: ${DIM_ENDPOINT_BIN:-<unset>}" >&2
+              exit 1
+            fi
+            pack_args+=(--endpoint "$DIM_ENDPOINT_BIN")
           fi
           node scripts/pack-release.mjs "${pack_args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
