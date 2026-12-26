@@ -341,8 +341,11 @@ fn assert_request(request: &ModelRequest, id: &str, tools: &[&str], append: &str
     assert_eq!(names, tools);
     let system = serde_json::to_string(&request.system).unwrap();
     assert!(system.contains("BASE_HOST") && system.contains("# How to read your input"));
-    assert!(system.contains(append));
-    assert!(!system.contains(absent));
+    assert!(system.contains(append), "append={append}");
+    assert!(
+        !system.contains(absent),
+        "append={append} absent={absent}: {system}"
+    );
 }
 
 async fn create_host(client: &mut Client, home: &Path) -> String {

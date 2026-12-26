@@ -13351,9 +13351,9 @@ async fn sqlite_upgrades_v70_to_v71_and_refuses_future_format() {
 }
 
 #[tokio::test]
-async fn sqlite_upgrades_v71_to_v72_and_refuses_future_format() {
+async fn sqlite_upgrades_v72_to_v73_and_refuses_future_format() {
     let dir = tempfile::Builder::new()
-        .prefix("dim-v71-v72-")
+        .prefix("dim-v72-v73-")
         .tempdir()
         .unwrap();
     let db_path = dir.path().join("native.sqlite");
@@ -13370,8 +13370,8 @@ async fn sqlite_upgrades_v71_to_v72_and_refuses_future_format() {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "DROP TABLE agent_store_format;
-             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 71));
-             INSERT INTO agent_store_format VALUES (71);",
+             CREATE TABLE agent_store_format (version INTEGER NOT NULL PRIMARY KEY CHECK (version = 72));
+             INSERT INTO agent_store_format VALUES (72);",
         )
         .unwrap();
     }
@@ -13384,8 +13384,8 @@ async fn sqlite_upgrades_v71_to_v72_and_refuses_future_format() {
         })
         .unwrap();
     assert!(
-        version >= 72,
-        "the v71 upgrade must write at least v72: {version}"
+        version >= 73,
+        "the v72 upgrade must write at least v73: {version}"
     );
     assert_eq!(version, STORE_FORMAT);
     let session_exists: i64 = Connection::open(&db_path)

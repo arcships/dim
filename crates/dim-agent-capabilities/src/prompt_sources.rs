@@ -531,6 +531,11 @@ pub(crate) struct InstructionStamp {
     pub source: InstructionSource,
     pub gate: InstructionGate,
     pub start_seq: u64,
+    pub turn_adoption: bool,
+    pub dedupes_user: bool,
+    pub project_open_at_read: bool,
+    pub project_token_open_at_read: bool,
+    pub owed: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -541,7 +546,22 @@ pub(crate) struct InstructionLoad {
 
 enum InstructionRead {
     Stale,
-    Loaded(Option<String>),
+    Loaded(Option<String>, bool),
+}
+
+impl InstructionRead {
+    fn skipped() -> Self {
+        Self::Loaded(None, false)
+    }
+}
+
+pub(crate) struct InstructionAdmission {
+    pub gate: InstructionGate,
+    pub start_seq: u64,
+    pub project_open_at_read: bool,
+    pub project_token_open_at_read: bool,
+    pub turn_adoption: bool,
+    pub owed: u64,
 }
 
 fn load_cancelled() -> PromptLoadError {
@@ -612,47 +632,50 @@ fn local_project_path(cwd: &Path) -> Option<PathBuf> {
         .find(|candidate| candidate.exists())
 }
 
+fn same_local_file(left: &Path, right: &Path) -> bool {
+    matches!(
+        (left.canonicalize(), right.canonicalize()),
+        (Ok(a), Ok(b)) if a == b
+    )
+}
+
 fn read_instructions_checked(
     cwd: &Path,
     home: &Path,
     source: InstructionSource,
-    dedupe_with_project: bool,
+    project_open_at_read: bool,
     off_token: &CancellationToken,
 ) -> InstructionRead {
     if off_token.is_cancelled() {
         return InstructionRead::Stale;
     }
+    let user_path = home.join("AGENTS.md");
     match source {
         InstructionSource::Project => {
             let Some(path) = local_project_path(cwd) else {
-                return InstructionRead::Loaded(None);
+                return InstructionRead::skipped();
             };
+            let dedupes_user = same_local_file(&path, &user_path);
             if off_token.is_cancelled() {
                 return InstructionRead::Stale;
             }
             let body = read_local_instructions(PROJECT_INSTRUCTIONS, &path).and_then(|content| {
                 format_instruction_body(source, &path.display().to_string(), &content)
             });
-            InstructionRead::Loaded(body)
+            InstructionRead::Loaded(body, dedupes_user)
         }
         InstructionSource::User => {
-            let user_path = home.join("AGENTS.md");
-            if dedupe_with_project
-                && local_project_path(cwd).is_some_and(|project_path| {
-                    matches!(
-                        (project_path.canonicalize(), user_path.canonicalize()),
-                        (Ok(a), Ok(b)) if a == b
-                    )
-                })
+            if project_open_at_read
+                && local_project_path(cwd).is_some_and(|path| same_local_file(&path, &user_path))
             {
-                return InstructionRead::Loaded(None);
+                return InstructionRead::skipped();
             }
             if off_token.is_cancelled() {
                 return InstructionRead::Stale;
             }
             let body = read_local_instructions(USER_INSTRUCTIONS, &user_path)
                 .and_then(|content| format_instruction_body(source, "", &content));
-            InstructionRead::Loaded(body)
+            InstructionRead::Loaded(body, false)
         }
     }
 }
@@ -1058,9 +1081,7 @@ pub(crate) async fn load_instruction(
     sources: &PromptSources,
     target: PromptSourceTarget,
     source: InstructionSource,
-    gate: InstructionGate,
-    start_seq: u64,
-    dedupe_with_project: bool,
+    admission: InstructionAdmission,
     cancel: CancellationToken,
 ) -> std::result::Result<Option<InstructionLoad>, PromptLoadError> {
     if sources.closed.is_cancelled() {
@@ -1074,7 +1095,7 @@ pub(crate) async fn load_instruction(
         });
     };
     builtin
-        .load_instruction(target, source, gate, start_seq, dedupe_with_project, cancel)
+        .load_instruction(target, source, admission, cancel)
         .await
 }
 
@@ -1335,7 +1356,7 @@ impl Sources {
         target: &MountTarget,
         cwd: &str,
         stamp: &InstructionStamp,
-        dedupe_with_project: bool,
+        project_open_at_read: bool,
         cancel: &CancellationToken,
     ) -> std::result::Result<InstructionRead, PromptLoadError> {
         let off_token = &stamp.gate.off_token;
@@ -1346,7 +1367,7 @@ impl Sources {
             return Ok(InstructionRead::Stale);
         }
         let Ok(fs) = RemoteFsClient::resolve(&self.ctx, target) else {
-            return Ok(InstructionRead::Loaded(None));
+            return Ok(InstructionRead::skipped());
         };
         let manifest = tokio::select! {
             biased;
@@ -1355,31 +1376,35 @@ impl Sources {
             manifest = describe_env(&self.ctx, target) => manifest,
         };
         let Some(manifest) = manifest else {
-            return Ok(InstructionRead::Loaded(None));
+            return Ok(InstructionRead::skipped());
         };
         if off_token.is_cancelled() {
             return Ok(InstructionRead::Stale);
         }
-        let path = match stamp.source {
+        let (path, dedupes_user) = match stamp.source {
             InstructionSource::Project => {
-                match resolve_remote_path(cwd, &manifest.home, "AGENTS.md") {
-                    Ok(path) => path,
-                    Err(_) => return Ok(InstructionRead::Loaded(None)),
-                }
+                let Ok(path) = resolve_remote_path(cwd, &manifest.home, "AGENTS.md") else {
+                    return Ok(InstructionRead::skipped());
+                };
+                let dedupes_user = resolve_remote_path(cwd, &manifest.home, "~/AGENTS.md")
+                    .ok()
+                    .as_deref()
+                    == Some(path.as_str());
+                (path, dedupes_user)
             }
             InstructionSource::User => {
                 let Ok(user) = resolve_remote_path(cwd, &manifest.home, "~/AGENTS.md") else {
-                    return Ok(InstructionRead::Loaded(None));
+                    return Ok(InstructionRead::skipped());
                 };
-                if dedupe_with_project
+                if project_open_at_read
                     && resolve_remote_path(cwd, &manifest.home, "AGENTS.md")
                         .ok()
                         .as_deref()
                         == Some(user.as_str())
                 {
-                    return Ok(InstructionRead::Loaded(None));
+                    return Ok(InstructionRead::skipped());
                 }
-                user
+                (user, false)
             }
         };
         if off_token.is_cancelled() {
@@ -1413,7 +1438,7 @@ impl Sources {
                         timeout_secs = REMOTE_DESCRIBE_TIMEOUT.as_secs(),
                         "timed out reading remote AGENTS.md"
                     );
-                    return Ok(InstructionRead::Loaded(None));
+                    return Ok(InstructionRead::skipped());
                 }
             },
         };
@@ -1426,16 +1451,14 @@ impl Sources {
             .and_then(|data| data.decode().ok())
             .and_then(|bytes| String::from_utf8(bytes).ok())
             .and_then(|content| format_instruction_body(stamp.source, &path, &content));
-        Ok(InstructionRead::Loaded(body))
+        Ok(InstructionRead::Loaded(body, dedupes_user))
     }
 
     async fn load_instruction(
         &self,
         target: PromptSourceTarget,
         source: InstructionSource,
-        gate: InstructionGate,
-        start_seq: u64,
-        dedupe_with_project: bool,
+        admission: InstructionAdmission,
         cancel: CancellationToken,
     ) -> std::result::Result<Option<InstructionLoad>, PromptLoadError> {
         if cancel.is_cancelled() {
@@ -1444,11 +1467,25 @@ impl Sources {
         if self.stopped.is_cancelled() {
             return Err(load_failed("prompt sources reloading"));
         }
+        let InstructionAdmission {
+            gate,
+            start_seq,
+            project_open_at_read,
+            project_token_open_at_read,
+            turn_adoption,
+            owed,
+        } = admission;
         let env_state = self.environments.get();
-        let stamp = InstructionStamp {
+        let mut stamp = InstructionStamp {
             source,
             gate,
             start_seq,
+            turn_adoption,
+            dedupes_user: false,
+            project_open_at_read: source == InstructionSource::User && project_open_at_read,
+            project_token_open_at_read: source == InstructionSource::User
+                && project_token_open_at_read,
+            owed,
         };
         if stamp.gate.mode == InstructionMode::Off {
             return Ok(Some(InstructionLoad { entry: None, stamp }));
@@ -1457,8 +1494,8 @@ impl Sources {
         if off_token.is_cancelled() {
             return Ok(None);
         }
-        let body = if env_state.invalid.is_some() {
-            None
+        let (body, dedupes_user) = if env_state.invalid.is_some() {
+            (None, false)
         } else {
             let snapshot = env_state.snapshot();
             match (
@@ -1493,7 +1530,7 @@ impl Sources {
                             &cwd,
                             &home,
                             source,
-                            dedupe_with_project,
+                            project_open_at_read,
                             &token,
                         );
                         #[cfg(feature = "testing")]
@@ -1506,20 +1543,20 @@ impl Sources {
                         return Ok(None);
                     }
                     match outcome {
-                        InstructionRead::Loaded(body) => body,
+                        InstructionRead::Loaded(body, dedupes_user) => (body, dedupes_user),
                         InstructionRead::Stale => return Ok(None),
                     }
                 }
                 (remote, Some(entry)) => {
                     match self
-                        .load_remote(remote, &entry.cwd, &stamp, dedupe_with_project, &cancel)
+                        .load_remote(remote, &entry.cwd, &stamp, project_open_at_read, &cancel)
                         .await?
                     {
-                        InstructionRead::Loaded(body) => body,
+                        InstructionRead::Loaded(body, dedupes_user) => (body, dedupes_user),
                         InstructionRead::Stale => return Ok(None),
                     }
                 }
-                (_, None) => None,
+                (_, None) => (None, false),
             }
         };
         if off_token.is_cancelled() {
@@ -1530,6 +1567,7 @@ impl Sources {
         } else {
             110
         };
+        stamp.dedupes_user = dedupes_user;
         let entry = body.map(|body| PromptEntry {
             source: target.source,
             version: sha256_version(&body),
@@ -1577,9 +1615,23 @@ impl LoadPrompt for Sources {
                                 other => HostError::failed(other.to_string()),
                             }
                         })?;
-                    let dedupe_with_project = !gate.project_off;
+                    let project_open_at_read = !gate.tokens.lock().unwrap()
+                        [InstructionSource::Project.index()]
+                    .is_cancelled();
                     return match self
-                        .load_instruction(target, source, gate, 0, dedupe_with_project, cancel)
+                        .load_instruction(
+                            target,
+                            source,
+                            InstructionAdmission {
+                                gate,
+                                start_seq: 0,
+                                project_open_at_read,
+                                project_token_open_at_read: project_open_at_read,
+                                turn_adoption: false,
+                                owed: 0,
+                            },
+                            cancel,
+                        )
                         .await
                     {
                         Ok(loaded) => Ok(loaded.and_then(|value| value.entry)),
@@ -1840,7 +1892,7 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                         if has_builtin_instructions(&host)
                             && let Some(source) = InstructionSource::from_name(&target.source)
                         {
-                            let Some((gate, start_seq, dedupe_with_project)) =
+                            let Some(admission) =
                                 crate::prompt::prepare_instruction_read(&configure, source)
                             else {
                                 continue;
@@ -1852,9 +1904,7 @@ impl DynPlugin for PromptSourcesBranchPlugin {
                                     &host,
                                     target.clone(),
                                     source,
-                                    gate,
-                                    start_seq,
-                                    dedupe_with_project,
+                                    admission,
                                     lifecycle.clone(),
                                 ) => loaded,
                             };

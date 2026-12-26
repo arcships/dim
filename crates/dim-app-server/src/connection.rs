@@ -1023,6 +1023,7 @@ impl Connection {
                                             features.extend(LOCAL_EXECUTION_METHODS);
                                             features.push(HOST_INSTRUCTIONS_FEATURE);
                                             features.push(HOST_INSTRUCTIONS_UPDATE_FEATURE);
+                                            features.push(HOST_INSTRUCTIONS_REENABLE_FEATURE);
                                             features.push(HOST_SKILLS_FEATURE);
                                         }
                                         if local {
@@ -2217,7 +2218,8 @@ impl Connection {
                     &rpc.index,
                     session,
                     self.offers(HOST_INSTRUCTIONS_FEATURE)
-                        || self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE),
+                        || self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE)
+                        || self.offers(HOST_INSTRUCTIONS_REENABLE_FEATURE),
                     self.offers(HOST_SKILLS_FEATURE),
                 )
                 .await?,
@@ -2227,7 +2229,8 @@ impl Connection {
                     &rpc.index,
                     session,
                     p,
-                    self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE),
+                    self.offers(HOST_INSTRUCTIONS_UPDATE_FEATURE)
+                        || self.offers(HOST_INSTRUCTIONS_REENABLE_FEATURE),
                 )
                 .await?,
             ),

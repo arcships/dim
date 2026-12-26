@@ -1,7 +1,7 @@
 use crate::{
     context_preparation::ToolSetAdoption,
     host::{ModelSettings, ToolExecutionContext},
-    host_config::{HostAdoption, Mount},
+    host_config::{HostAdoption, Mount, SettledInstructions},
     prompt::{Prompt, ToolAdoptOutcome},
     tool_registry::{
         AdoptionId, ClaimCalls, ReleaseClaims, ToolCallPublication, ToolRegistry, ToolSourcesView,
@@ -9,9 +9,9 @@ use crate::{
     },
 };
 use dim_agent_runtime::{
-    AgentError, BRANCH_GROUP, BranchLifecycle, BranchOpening, Dispatcher, InstructionMode, Names,
-    QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec,
-    QueryValue, Timeline, TimelineQuery, TimelineQueryScope,
+    AgentError, BRANCH_GROUP, BranchLifecycle, BranchOpening, Dispatcher, Names, QueryFilter,
+    QueryOperand, QueryOutput, QueryPage, QueryPick, QuerySelect, QuerySpec, QueryValue, Timeline,
+    TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -39,7 +39,7 @@ struct State {
     pins: Vec<(u64, AdoptionId)>,
     adopted: Option<ToolSetAdoption>,
     declares_tools: bool,
-    instructions: Option<[InstructionMode; 2]>,
+    instructions: Option<SettledInstructions>,
     snapshots: HashMap<String, Snapshot>,
 }
 
@@ -156,6 +156,7 @@ impl ToolBinding {
             self.branch_id == dim_agent_types::ROOT_BRANCH_ID,
             &self.mount(),
             || crate::prompt::snapshot(prompt),
+            || crate::prompt::instruction_read_owed(prompt),
             settled,
             |pin| crate::prompt::pin_turn(prompt, turn_id.to_owned(), pin),
             write,
@@ -771,14 +772,17 @@ impl ToolBinding {
         delivery: crate::prompt::TurnDelivery,
         cancel: &CancellationToken,
     ) -> dim_agent_runtime::Result<()> {
-        let instructions_settled = snapshot.instructions.is_none()
-            || self.state.lock().unwrap().instructions == snapshot.instructions;
+        let instructions_settled = snapshot
+            .instructions
+            .as_ref()
+            .is_none_or(|target| self.state.lock().unwrap().instructions.as_ref() == Some(target));
         if crate::host_config::branch_adopted(
             &self.registry,
             &self.mount(),
             snapshot.snapshot.as_ref(),
             || crate::prompt::snapshot(prompt),
         ) && instructions_settled
+            && !snapshot.pin.reenable.iter().any(|&reenable| reenable)
         {
             return Ok(());
         }
@@ -802,7 +806,7 @@ impl ToolBinding {
         }
         let host = match host {
             Some(host) if !host.apply => {
-                let instructions = host.pin.modes;
+                let instructions = host.instructions;
                 let outcome =
                     crate::prompt::adopt_instructions(prompt, host, delivery, cancel.clone())
                         .await?;
@@ -814,14 +818,14 @@ impl ToolBinding {
                     }
                     ToolAdoptOutcome::Superseded => {}
                     _ => {
-                        self.state.lock().unwrap().instructions = Some(instructions);
+                        self.state.lock().unwrap().instructions = instructions;
                     }
                 }
                 return Ok(());
             }
             host => host,
         };
-        let instructions = host.as_ref().map(|host| host.pin.modes);
+        let instructions = host.as_ref().and_then(|host| host.instructions);
         let mount = match &host {
             Some(host) => host.mount.clone(),
             None => self.mount(),
@@ -971,6 +975,7 @@ impl DynPlugin for ToolBindingPlugin {
             let dispatcher = ctx.require_at(&self.dispatcher)?;
             let opening = ctx.require_at(&self.opening)?;
             let mount = crate::host_config::restore(ctx, &registry, &timeline, &dispatcher).await?;
+            let settled = crate::host_config::settled_instructions(&registry);
             let binding = Arc::new(ToolBinding {
                 registry: registry.clone(),
                 ctx: ctx.clone(),
@@ -980,6 +985,7 @@ impl DynPlugin for ToolBindingPlugin {
                 origins: Arc::new(crate::mcp_names::LegacyOrigins::default()),
                 state: Mutex::new(State {
                     mount: Arc::new(mount),
+                    instructions: None,
                     ..Default::default()
                 }),
                 adoption: tokio::sync::Mutex::default(),
@@ -1023,11 +1029,12 @@ impl DynPlugin for ToolBindingPlugin {
                 "ToolBinding".to_owned(),
                 vec!["branch/start".to_owned(), "branch/resume".to_owned()],
                 Arc::new(move |_| {
-                    let (owner, prompt, timeline, cancel) = (
+                    let (owner, prompt, timeline, cancel, settled) = (
                         owner.clone(),
                         opening_prompt.clone(),
                         opening_timeline.clone(),
                         opening_cancel.clone(),
+                        settled,
                     );
                     let (reply, receipt) = tokio::sync::oneshot::channel();
                     let registered = opening.admit(Box::pin(async move {
@@ -1039,6 +1046,7 @@ impl DynPlugin for ToolBindingPlugin {
                         opening_tasks.spawn(async move {
                             let result = AssertUnwindSafe(async {
                                 crate::prompt::initial_completion(&prompt).await?;
+                                owner.state.lock().unwrap().instructions = settled;
                                 owner.reconcile(&prompt, &timeline, &cancel).await
                             })
                             .catch_unwind()

@@ -460,6 +460,8 @@ pub const WEB_SETTINGS_SOURCES: &[&str] = &["model-log", "execution", "sandbox"]
 
 pub const HOST_INSTRUCTIONS_FEATURE: &str = "session.host_config.instructions";
 pub const HOST_INSTRUCTIONS_UPDATE_FEATURE: &str = "session.host_config.update.instructions";
+pub const HOST_INSTRUCTIONS_REENABLE_FEATURE: &str =
+    "session.host_config.update.instructions.reenable";
 pub const HOST_SKILLS_FEATURE: &str = "session.host_config.skills";
 
 pub const LOCAL_EXECUTION_METHODS: [&str; 14] = [

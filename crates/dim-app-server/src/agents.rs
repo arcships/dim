@@ -11,17 +11,17 @@ use crate::{
 };
 use dim_agent_capabilities::{
     approval::Approval,
-    host_config::SessionInstructionInheritance,
+    host_config::{InheritanceSeed, SessionInstructionInheritance},
     methods::RpcError,
     prompt_sources::{self, PromptSources},
     provider_service::ProviderService,
 };
 use dim_agent_runtime::{
     AGENT_GROUP, Agent, AgentBuilder, AgentError, CollaborationRole, CreateSessionOptions, InUse,
-    InstructionSources, Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput,
-    QueryPage, QueryPick, QueryRow, QuerySelect, QuerySpec, QueryValue, RestoreSessionOptions,
-    RouteError, Session, SessionConfig, TimelineKey, TimelineQuery, TimelineQueryScope,
-    TimelineReadScope, TimelineReadSegment,
+    Modules, Names, NoConfig, QueryFilter, QueryOperand, QueryOutput, QueryPage, QueryPick,
+    QueryRow, QuerySelect, QuerySpec, QueryValue, RestoreSessionOptions, RouteError, Session,
+    SessionConfig, TimelineKey, TimelineQuery, TimelineQueryScope, TimelineReadScope,
+    TimelineReadSegment,
 };
 pub use dim_agent_types::AgentProfile;
 use dim_agent_types::{ROOT_BRANCH_ID, TimelinePosition};
@@ -1998,10 +1998,10 @@ impl AgentIndex {
         id: &str,
         parent: &str,
     ) -> dim_agent_runtime::Result<()> {
-        let modes = match self.session(parent) {
+        let seed = match self.session(parent) {
             Some((_, session)) => {
-                match dim_agent_capabilities::host_config::effective_instructions(&session) {
-                    Ok(modes) => modes,
+                match dim_agent_capabilities::host_config::instruction_seed(&session) {
+                    Ok(seed) => seed,
                     Err(AgentError::Reloading(_) | AgentError::Closed(_)) => {
                         self.stored_instructions(parent).await?
                     }
@@ -2010,7 +2010,7 @@ impl AgentIndex {
             }
             None => self.stored_instructions(parent).await?,
         };
-        self.directory.session_instructions.seed(id, modes);
+        self.directory.session_instructions.seed(id, seed);
         #[cfg(feature = "testing")]
         dim_agent_capabilities::prompt::testing::member_seeded(id).await;
         Ok(())
@@ -2019,7 +2019,7 @@ impl AgentIndex {
     async fn stored_instructions(
         &self,
         parent: &str,
-    ) -> dim_agent_runtime::Result<InstructionSources> {
+    ) -> dim_agent_runtime::Result<InheritanceSeed> {
         let store = self.session_store.as_ref().ok_or_else(|| {
             AgentError::Storage(format!("the parent Session {parent} is not readable"))
         })?;
@@ -2045,7 +2045,7 @@ impl AgentIndex {
                     values: vec!["host-config/updated".into()],
                 }),
                 select: QuerySelect::Fields {
-                    fields: vec!["data".into()],
+                    fields: vec!["position.sequence".into(), "data".into()],
                 },
                 group_by: vec![],
                 pick: Some(QueryPick::Last),
@@ -2060,23 +2060,40 @@ impl AgentIndex {
             .branch_query(parent, ROOT_BRANCH_ID, through, query)
             .await?;
         let QueryOutput::Rows { rows } = output else {
-            return Ok(config.instructions);
+            return Ok(InheritanceSeed {
+                modes: config.instructions,
+                ..Default::default()
+            });
         };
         let Some(row) = rows.into_iter().next() else {
-            return Ok(config.instructions);
+            return Ok(InheritanceSeed {
+                modes: config.instructions,
+                ..Default::default()
+            });
         };
-        let [QueryValue::Value { value }] = row.values.as_slice() else {
+        let [
+            QueryValue::Value { value: sequence },
+            QueryValue::Value { value },
+        ] = row.values.as_slice()
+        else {
             return Err(AgentError::Storage(
                 "the parent Session's instruction switches are unreadable".into(),
             ));
         };
+        let sequence = sequence.as_u64().ok_or_else(|| {
+            AgentError::Storage("the parent Session's instruction switches are unreadable".into())
+        })?;
         let snapshot: dim_agent_capabilities::host_config::Snapshot =
             serde_json::from_value(value.clone()).map_err(|error| {
                 AgentError::Storage(format!(
                     "the parent Session's instruction switches are unreadable: {error}"
                 ))
             })?;
-        Ok(snapshot.effective_instructions(&config))
+        Ok(InheritanceSeed {
+            version: sequence,
+            modes: snapshot.effective_instructions(&config),
+            generations: snapshot.instruction_generations(),
+        })
     }
 
     pub(crate) async fn acquire(&self, id: &str) -> dim_agent_runtime::Result<SessionUse> {
