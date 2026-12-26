@@ -6183,3 +6183,64 @@ async fn a_new_consumed_operator_input_discards_a_running_hooks_output() {
     );
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tightened_preset_denies_a_call_whose_pre_tool_use_hook_stayed_silent() {
+    let env = Env::new().await;
+    let started = env.path("pre-tool-started");
+    let release = env.path("pre-tool-release");
+    env.sources.set(document(serde_json::json!({
+        "PreToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf started > {}; while [ ! -f {} ]; do sleep 0.02; done; exit 0",
+                started.display(),
+                release.display(),
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    let ran = env.path("pre-tool-ran");
+    session
+        .submit(
+            format!(
+                "tool:exec {{\"command\":\"printf ran > {}\"}}",
+                ran.display()
+            ),
+            InputMode::Queue,
+            "main",
+        )
+        .await
+        .unwrap();
+    wait_file(&started, "the PreToolUse hook did not start").await;
+    session
+        .line("main")
+        .and_then(|owner| owner.service::<dim_agent_capabilities::permission::Permission>())
+        .unwrap()
+        .update(
+            0,
+            PermissionPolicy {
+                preset: PermissionPreset::ReadOnly,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    std::fs::write(&release, "").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), session.idle("main"))
+        .await
+        .expect("the turn settled")
+        .unwrap();
+    let result = last_result(&session).await;
+    assert!(
+        !ran.exists(),
+        "the tightened preset did not reach the call: {}",
+        result_text(&result)
+    );
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        result_text(&result),
+        "Tool `exec` is not allowed by the read-only preset (starting processes)"
+    );
+    env.close().await;
+}

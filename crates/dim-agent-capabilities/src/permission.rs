@@ -359,7 +359,9 @@ impl Permission {
                 });
             }
             let (mut allow, mut ask, mut deny) = (false, None, None);
-            for registration in self.advisors.all() {
+            let advisors = self.advisors.all();
+            let consulted = !advisors.is_empty();
+            for registration in advisors {
                 if effective.is_cancelled() {
                     return Err(DecisionError::Cancelled {
                         reason: CANCELLED.into(),
@@ -416,6 +418,18 @@ impl Permission {
                         Decision::Deny { reason } => Decision::Deny { reason },
                         _ => Decision::Allow,
                     }
+                }
+                (None, None) if consulted && decision == Decision::Allow => {
+                    let (decision, rejudged) = self
+                        .judge_call_with_grant(
+                            &request.call,
+                            request.risk.as_deref(),
+                            &effective,
+                            pinned,
+                        )
+                        .await?;
+                    grant = rejudged;
+                    decision
                 }
                 (None, None) => decision,
             };
