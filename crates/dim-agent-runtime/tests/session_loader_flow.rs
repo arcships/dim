@@ -47,27 +47,6 @@ impl Plugin for Support {
     }
 }
 
-struct RowA {
-    runs: Arc<AtomicUsize>,
-    started: mpsc::UnboundedSender<usize>,
-    gate: Arc<Notify>,
-}
-impl Plugin for RowA {
-    type Deps = Arc<Gate>;
-    fn name(&self) -> &str {
-        "RowA"
-    }
-    async fn apply(&self, ctx: &Ctx, _: Self::Deps) -> rutis::Result {
-        let run = self.runs.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.started.send(run);
-        tokio::select! {
-            _ = self.gate.notified() => {}
-            _ = ctx.cancelled() => {}
-        }
-        Ok(())
-    }
-}
-
 struct HeldRow {
     runs: Arc<AtomicUsize>,
     started: mpsc::UnboundedSender<usize>,
@@ -96,33 +75,15 @@ impl Plugin for HeldRow {
     }
 }
 
-struct RowB {
+struct Peer {
+    name: &'static str,
     started: mpsc::UnboundedSender<()>,
     gate: Arc<Notify>,
 }
-impl Plugin for RowB {
+impl Plugin for Peer {
     type Deps = ();
     fn name(&self) -> &str {
-        "RowB"
-    }
-    async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
-        let _ = self.started.send(());
-        tokio::select! {
-            _ = self.gate.notified() => {}
-            _ = ctx.cancelled() => {}
-        }
-        Ok(())
-    }
-}
-
-struct RowH {
-    started: mpsc::UnboundedSender<()>,
-    gate: Arc<Notify>,
-}
-impl Plugin for RowH {
-    type Deps = ();
-    fn name(&self) -> &str {
-        "RowH"
+        self.name
     }
     async fn apply(&self, ctx: &Ctx, (): Self::Deps) -> rutis::Result {
         let _ = self.started.send(());
@@ -202,7 +163,6 @@ fn session_loader(
     root: &Ctx,
     groups: &[&str],
     startup_timeout: Duration,
-    closing: CancellationToken,
 ) -> Arc<SessionLoader> {
     Arc::new(SessionLoader::new(
         loader,
@@ -214,7 +174,7 @@ fn session_loader(
             .collect::<Vec<_>>()
             .into(),
         startup_timeout,
-        closing,
+        CancellationToken::new(),
     ))
 }
 
@@ -301,11 +261,10 @@ struct Stage {
     a_gate: Arc<Notify>,
     b_gate: Arc<Notify>,
     group: &'static str,
-    a_name: &'static str,
 }
 
 impl Stage {
-    async fn new(target: &'static str, held: Option<bool>) -> Self {
+    async fn new(target: &'static str, fail: bool) -> Self {
         let root = Ctx::root().unwrap();
         let (support_tx, support_rx) = mpsc::unbounded_channel::<usize>();
         let first = Arc::new(Notify::new());
@@ -324,75 +283,50 @@ impl Stage {
         let h_gate = Arc::new(Notify::new());
         let runs = Arc::new(AtomicUsize::new(0));
         let mut builtins = Modules::new();
-        let a_name = match held {
-            Some(fail) => {
-                let gate = a_gate.clone();
-                let runs = runs.clone();
-                let started = a_tx.clone();
-                builtins
-                    .builtins
-                    .register_with::<Value, _, _>("HeldRow", move |_, _| {
-                        Ok(HeldRow {
-                            runs: runs.clone(),
-                            started: started.clone(),
-                            gate: gate.clone(),
-                            fail,
-                        })
-                    });
-                "HeldRow"
-            }
-            None => {
-                let gate = a_gate.clone();
-                let runs = runs.clone();
-                let started = a_tx.clone();
-                builtins
-                    .builtins
-                    .register_with::<Value, _, _>("RowA", move |_, _| {
-                        Ok(RowA {
-                            runs: runs.clone(),
-                            started: started.clone(),
-                            gate: gate.clone(),
-                        })
-                    });
-                "RowA"
-            }
-        };
-        let b_started = b_tx.clone();
-        let b_row_gate = b_gate.clone();
+        let a_started = a_tx.clone();
+        let a_row_gate = a_gate.clone();
+        let runs = runs.clone();
         builtins
             .builtins
-            .register_with::<Value, _, _>("RowB", move |_, _| {
-                Ok(RowB {
-                    started: b_started.clone(),
-                    gate: b_row_gate.clone(),
+            .register_with::<Value, _, _>("HeldRow", move |_, _| {
+                Ok(HeldRow {
+                    runs: runs.clone(),
+                    started: a_started.clone(),
+                    gate: a_row_gate.clone(),
+                    fail,
                 })
             });
-        let h_started = h_tx.clone();
-        let h_row_gate = h_gate.clone();
-        builtins
-            .builtins
-            .register_with::<Value, _, _>("RowH", move |_, _| {
-                Ok(RowH {
-                    started: h_started.clone(),
-                    gate: h_row_gate.clone(),
-                })
-            });
+        for (module, name) in [("RowB", "RowB"), ("RowH", "RowH")] {
+            let started = if module == "RowB" {
+                b_tx.clone()
+            } else {
+                h_tx.clone()
+            };
+            let gate = if module == "RowB" {
+                b_gate.clone()
+            } else {
+                h_gate.clone()
+            };
+            builtins
+                .builtins
+                .register_with::<Value, _, _>(module, move |_, _| {
+                    Ok(Peer {
+                        name,
+                        started: started.clone(),
+                        gate: gate.clone(),
+                    })
+                });
+        }
         let loader = install(
             &root,
             builtins,
             vec![
-                group(target, &[a_name, "RowB"]),
+                group(target, &["HeldRow", "RowB"]),
                 group("AbandonRows", &["RowH"]),
             ],
         )
         .await;
-        let session = session_loader(
-            loader,
-            &root,
-            &[target, "AbandonRows"],
-            LONG,
-            CancellationToken::new(),
-        );
+        let session = session_loader(loader, &root, &[target, "AbandonRows"], LONG);
         Self {
             root,
             session,
@@ -406,7 +340,6 @@ impl Stage {
             a_gate,
             b_gate,
             group: target,
-            a_name,
         }
     }
 
@@ -426,7 +359,7 @@ impl Stage {
             tokio::time::timeout(SETTLED, self.b_rx.recv()).await,
             Ok(Some(()))
         );
-        wait_state(&self.root, self.a_name, FiberState::Active).await;
+        wait_state(&self.root, "HeldRow", FiberState::Active).await;
 
         let restarting = tokio::spawn({
             let support = self.support.clone();
@@ -450,8 +383,8 @@ impl Stage {
         abort_on_next_round(&self.session, &mut self.h_rx).await;
         self.b_gate.notify_one();
         // The loader walks its rows in HashMap order, so the create may be
-        // waiting on either row when RowA is released; a few turns let it
-        // observe RowB before RowA is released.
+        // waiting on either row when HeldRow is released; a few turns let it
+        // observe RowB before HeldRow is released.
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -464,46 +397,50 @@ async fn a_starting_row_is_waited_for_when_nothing_is_missing() {
     // Each turn gets a new loader; ten turns make the hash order practically
     // certain to hit the order that exposes a snapshot-based refusal.
     for _ in 0..SCENARIOS {
-        let mut stage = Stage::new("WaitRows", None).await;
+        let mut stage = Stage::new("WaitRows", false).await;
         let creating = stage.reach_wait().await;
         stage.a_gate.notify_one();
         let instance = tokio::time::timeout(SETTLED, creating)
             .await
-            .expect("create returns once RowA starts")
+            .expect("create returns once HeldRow starts")
             .expect("create did not panic")
             .expect("the instance is kept");
-        assert_eq!(state(&stage.root, "RowA"), Some(FiberState::Active));
+        assert_eq!(state(&stage.root, "HeldRow"), Some(FiberState::Active));
         assert_eq!(state(&stage.root, "RowB"), Some(FiberState::Active));
         stage
             .session
             .remove(instance)
             .await
             .expect("the instance is removed");
+        wait_plugin_gone(&stage.root, "HeldRow").await;
+        wait_plugin_gone(&stage.root, "RowB").await;
         stage.root.shutdown().await.unwrap();
     }
 }
 
 #[tokio::test]
 async fn a_row_that_fails_while_the_group_is_starting_is_refused() {
-    let mut stage = Stage::new("FailingRow", Some(true)).await;
-    let creating = stage.reach_wait().await;
-    stage.a_gate.notify_one();
-    let error = match tokio::time::timeout(SETTLED, creating)
-        .await
-        .expect("the failed row ends the wait")
-        .expect("create did not panic")
-    {
-        Ok(instance) => panic!("the row did not fail: {}", instance.instance_id),
-        Err(error) => error,
-    };
-    assert!(
-        matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("Failed"))
-            || matches!(&error, SessionInstanceError::Cleanup(reason) if reason.contains("failed on purpose")),
-        "{error:?}"
-    );
-    wait_service_gone(&stage.root, &Key::<HeldService>::of()).await;
-    wait_plugin_gone(&stage.root, "HeldRow").await;
-    stage.root.shutdown().await.unwrap();
+    for _ in 0..SCENARIOS {
+        let mut stage = Stage::new("FailingRow", true).await;
+        let creating = stage.reach_wait().await;
+        stage.a_gate.notify_one();
+        let error = match tokio::time::timeout(SETTLED, creating)
+            .await
+            .expect("the failed row ends the wait")
+            .expect("create did not panic")
+        {
+            Ok(instance) => panic!("the row did not fail: {}", instance.instance_id),
+            Err(error) => error,
+        };
+        assert!(
+            matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("Failed"))
+                || matches!(&error, SessionInstanceError::Cleanup(reason) if reason.contains("failed on purpose")),
+            "{error:?}"
+        );
+        wait_service_gone(&stage.root, &Key::<HeldService>::of()).await;
+        wait_plugin_gone(&stage.root, "HeldRow").await;
+        stage.root.shutdown().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -525,13 +462,7 @@ async fn a_row_whose_provider_is_starting_is_refused_at_once() {
         .builtins
         .register_with::<Value, _, _>("Waits", |_, _| Ok(Waits));
     let loader = install(&root, builtins, vec![group("ProviderStarting", &["Waits"])]).await;
-    let session = session_loader(
-        loader,
-        &root,
-        &["ProviderStarting"],
-        LONG,
-        CancellationToken::new(),
-    );
+    let session = session_loader(loader, &root, &["ProviderStarting"], LONG);
     let error = match tokio::time::timeout(SETTLED, session.create(definition("ProviderStarting")))
         .await
         .expect("a starting provider is refused without waiting")
@@ -565,7 +496,7 @@ async fn a_row_with_a_missing_and_a_starting_dependency_is_refused_at_once() {
         .builtins
         .register_with::<Value, _, _>("WaitsTwo", |_, _| Ok(WaitsTwo));
     let loader = install(&root, builtins, vec![group("TwoDeps", &["WaitsTwo"])]).await;
-    let session = session_loader(loader, &root, &["TwoDeps"], LONG, CancellationToken::new());
+    let session = session_loader(loader, &root, &["TwoDeps"], LONG);
     let error = match tokio::time::timeout(SETTLED, session.create(definition("TwoDeps")))
         .await
         .expect("an unmet dependency is refused without waiting")
@@ -588,13 +519,7 @@ async fn a_failed_row_is_refused_at_once() {
         .builtins
         .register_with::<Value, _, _>("Failed", |_, _| Ok(Failed));
     let loader = install(&root, builtins, vec![group("FailedRow", &["Failed"])]).await;
-    let session = session_loader(
-        loader,
-        &root,
-        &["FailedRow"],
-        LONG,
-        CancellationToken::new(),
-    );
+    let session = session_loader(loader, &root, &["FailedRow"], LONG);
     let error = match tokio::time::timeout(SETTLED, session.create(definition("FailedRow")))
         .await
         .expect("a failed row is refused without waiting")

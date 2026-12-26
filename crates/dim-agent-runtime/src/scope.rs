@@ -172,10 +172,10 @@ async fn deliver(
     let session = anchor.cancellation_token();
     tokio::select! {
         biased;
+        outcome = settle(created, anchor) => outcome,
         _ = closing.cancelled() => Err(NotReady("session closing".into())),
         _ = session.cancelled() => Err(NotReady("session closing".into())),
         _ = tokio::time::sleep(startup_timeout) => Err(NotReady("startup timeout".into())),
-        outcome = settle(created, anchor) => outcome,
     }
 }
 
@@ -226,9 +226,9 @@ struct Undelivered<'a> {
 }
 impl Drop for Undelivered<'_> {
     fn drop(&mut self) {
-        if let Some(instance) = self.instance.take()
-            && let Some(view) = self.instances.lock().unwrap().remove(&instance)
-        {
+        let id = self.instance.take();
+        let view = id.and_then(|id| self.instances.lock().unwrap().remove(&id));
+        if let Some(view) = view {
             drop(view.shutdown());
         }
     }
@@ -385,6 +385,18 @@ mod tests {
             matches!(&error, SessionInstanceError::NotReady(reason) if reason.contains("session closing")),
             "{error:?}"
         );
+        let active = root.plugin(Ready);
+        wait_active(
+            &root,
+            std::slice::from_ref(&active),
+            SETTLED,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        deliver(LONG, &closing, &root, &instance(&group, &active))
+            .await
+            .expect("an active group is delivered even while closing");
         gate.notify_one();
         row.shutdown().await.unwrap();
     }
@@ -401,6 +413,14 @@ mod tests {
         tokio::time::timeout(SETTLED, started.notified())
             .await
             .expect("the child starts");
+        let key = rutis::host::TypeKey::from(Key::<HeldService>::of());
+        let bound = |root: &Ctx| {
+            root.diagnostics()
+                .bindings
+                .iter()
+                .any(|binding| binding.key == key)
+        };
+        assert!(bound(&root), "the child's service is registered");
         let instances = Mutex::new(std::collections::HashMap::from([(1, group.clone())]));
         let guard = Undelivered {
             instances: &instances,
@@ -412,10 +432,7 @@ mod tests {
             "the instance is forgotten"
         );
         tokio::time::timeout(SETTLED, async {
-            while group.state().state != FiberState::Disposed {
-                tokio::task::yield_now().await;
-            }
-            while root.get_at(&Key::<HeldService>::of()).is_some() {
+            while group.state().state != FiberState::Disposed || bound(&root) {
                 tokio::task::yield_now().await;
             }
         })
