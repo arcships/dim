@@ -414,7 +414,7 @@ fn validate_platform_roots(roots: &PlatformRootsPolicy) -> Result<(), String> {
     Ok(())
 }
 
-fn combine_unique<T: Eq + Clone>(slices: &[&[T]]) -> Vec<T> {
+pub(crate) fn combine_unique<T: Eq + Clone>(slices: &[&[T]]) -> Vec<T> {
     let mut combined = Vec::new();
     for slice in slices {
         for item in *slice {
