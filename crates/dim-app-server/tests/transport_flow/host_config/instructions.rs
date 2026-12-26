@@ -578,6 +578,7 @@ async fn instruction_recovery(postgres: Option<PathBuf>) {
     for branch in [child, fresh] {
         use dim_agent_capabilities::prompt::{Prompt, PromptConfigure};
         use dim_agent_runtime::PromptSourceTarget;
+        use dim_agent_runtime::testing::chain_events;
         use dim_agent_types::PromptScope;
         let line = json!({"sessionId":id,"branchId":branch});
         assert_ok(&client.rpc("session.idle", line.clone()).await);
@@ -6921,7 +6922,7 @@ async fn a_project_reopen_while_busy_keeps_the_shared_user_copy_for_the_turn() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_user_poll_started_while_the_project_was_off_cannot_land_after_reopen() {
+async fn a_user_poll_started_while_the_project_was_off_is_re_read_at_the_next_turn() {
     use dim_agent_capabilities::prompt::testing::hold_read_after_check;
 
     let home = private_temp_dir("di-");
@@ -6943,6 +6944,7 @@ async fn a_user_poll_started_while_the_project_was_off_cannot_land_after_reopen(
     settled("the user poll reached its write", done.arrived()).await;
     let stale = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
     let next = turn_messages(&mut client, &model, &id, "main", "after reopen").await;
+    let reread = active_instruction_body(&server, &id, USER_INSTRUCTIONS);
     done.release();
     server.shutdown();
     server.join().await.unwrap();
@@ -6952,7 +6954,13 @@ async fn a_user_poll_started_while_the_project_was_off_cannot_land_after_reopen(
             .is_none_or(|body| !body.contains("POLL_WHILE_OFF")),
         "{stale:?}"
     );
-    assert!(!next.contains("POLL_WHILE_OFF"), "{next}");
+    assert!(next.contains("POLL_WHILE_OFF"), "{next}");
+    assert!(
+        reread
+            .as_deref()
+            .is_some_and(|body| body.contains("POLL_WHILE_OFF")),
+        "{reread:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7546,6 +7554,7 @@ async fn enabling_project_and_disabling_user_on_a_shared_path_revokes_once() {
     assert!(rule_revoked(&next, USER_INSTRUCTIONS), "{next}");
     assert_eq!(instruction_revokes(&events, USER_INSTRUCTIONS), 1);
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_parent_reopen_waits_for_a_member_shared_user_write() {
     use dim_agent_capabilities::prompt::testing::hold_read;
@@ -7767,3 +7776,230 @@ async fn a_parent_and_member_switch_without_deadlock() {
     server.join().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_poll_finishing_after_turn_selection_is_re_read_next_turn() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (project, user) = files(&root);
+    assert_ne!(project, user);
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    set_project_mode(&mut client, &id, "off").await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    let mut selected = hold_read_after_check(&id, "turn-adopt-checked:main");
+    set_project_mode(&mut client, &id, "auto").await;
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"after reopen"}),
+        )
+        .await;
+    settled("the turn selected its targets", selected.arrived()).await;
+    let mut done = hold_read_after_check(&id, "periodic-done:main");
+    let reads = instruction_reads(&user);
+    std::fs::write(&user, "POLL_AFTER_SELECTION").unwrap();
+    settled("the poll processed the user edit", done.arrived()).await;
+    assert!(instruction_reads(&user) > reads);
+    selected.release();
+    assert_ok(&client.response(submit).await);
+    session.idle("main").await.unwrap();
+    let next = turn_messages(&mut client, &model, &id, "main", "next").await;
+    done.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("POLL_AFTER_SELECTION"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rejected_refresh_after_turn_selection_is_re_read_next_turn() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (project, user) = files(&root);
+    assert_ne!(project, user);
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    set_project_mode(&mut client, &id, "off").await;
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    let mut loaded = hold_read_after_check(&id, "load-user:main");
+    let refresh = client
+        .send(
+            "session.prompt.refresh",
+            json!({"sessionId":id,"branchId":"main"}),
+        )
+        .await;
+    settled("the refresh reached its user load", loaded.arrived()).await;
+    let mut selected = hold_read_after_check(&id, "turn-adopt-checked:main");
+    set_project_mode(&mut client, &id, "auto").await;
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"after reopen"}),
+        )
+        .await;
+    settled("the turn selected its targets", selected.arrived()).await;
+    std::fs::write(&user, "REFRESH_REJECTED_USER").unwrap();
+    loaded.release();
+    selected.release();
+    assert_ok(&client.response(submit).await);
+    assert_ok(&client.response(refresh).await);
+    session.idle("main").await.unwrap();
+    let next = turn_messages(&mut client, &model, &id, "main", "next").await;
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("REFRESH_REJECTED_USER"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_newer_poll_after_a_reopened_batch_is_re_read_next_turn() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (_, user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":version,
+                       "projectInstructions":"off","userInstructions":"off"}),
+            )
+            .await,
+    );
+    turn_messages(&mut client, &model, &id, "main", "warm off").await;
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":version,
+                       "projectInstructions":"auto","userInstructions":"auto"}),
+            )
+            .await,
+    );
+    let mut selected = hold_read_after_check(&id, "turn-adopt-checked:main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"after reopen"}),
+        )
+        .await;
+    settled(
+        "the turn selected both reopened sources",
+        selected.arrived(),
+    )
+    .await;
+    std::fs::write(&user, "NEWER_POLL_AFTER_BATCH").unwrap();
+    let mut reconciled = hold_read_after_check(&id, "periodic-reconciled:main");
+    settled(
+        "the poll reconciled after the reopened batch",
+        reconciled.arrived(),
+    )
+    .await;
+    selected.release();
+    assert_ok(&client.response(submit).await);
+    session.idle("main").await.unwrap();
+    let next = turn_messages(&mut client, &model, &id, "main", "next").await;
+    reconciled.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("NEWER_POLL_AFTER_BATCH"), "{next}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settled_turn_does_not_reread_the_user_file() {
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product(&root, None).await;
+    let (_, user) = files(&root);
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    turn_messages(&mut client, &model, &id, "main", "warm").await;
+    let reads = instruction_reads(&user);
+    let before = chain_events(&session, "main", ..).await.unwrap();
+    let writes_before = before
+        .iter()
+        .filter(|event| matches!(event.kind, dim_agent_types::EventKind::PromptChanged(_)))
+        .count();
+    turn_messages(&mut client, &model, &id, "main", "second").await;
+    let after = chain_events(&session, "main", ..).await.unwrap();
+    let writes_after = after
+        .iter()
+        .filter(|event| matches!(event.kind, dim_agent_types::EventKind::PromptChanged(_)))
+        .count();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert_eq!(instruction_reads(&user), reads);
+    assert_eq!(writes_after, writes_before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_project_poll_after_a_reopened_batch_is_re_read_next_turn() {
+    use dim_agent_capabilities::prompt::testing::hold_read_after_check;
+
+    let home = private_temp_dir("di-");
+    let root = home.path().canonicalize().unwrap();
+    let (server, mut client, model) = product_with_poll(&root, Duration::from_secs(2)).await;
+    let (project, user) = files(&root);
+    assert_ne!(project, user);
+    let id = create_host(&mut client, &root).await;
+    let session = server.agent().unwrap().get_session(&id).unwrap();
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":version,
+                       "projectInstructions":"off","userInstructions":"off"}),
+            )
+            .await,
+    );
+    turn_messages(&mut client, &model, &id, "main", "warm off").await;
+    let version = client.rpc(GET, json!({"sessionId":id})).await["result"]["version"].clone();
+    assert_ok(
+        &client
+            .rpc(
+                UPDATE,
+                json!({"sessionId":id,"expectedVersion":version,
+                       "projectInstructions":"auto","userInstructions":"auto"}),
+            )
+            .await,
+    );
+    let mut selected = hold_read_after_check(&id, "turn-adopt-checked:main");
+    let submit = client
+        .send(
+            "session.submit",
+            json!({"sessionId":id,"branchId":"main","text":"after reopen"}),
+        )
+        .await;
+    settled(
+        "the turn selected both reopened sources",
+        selected.arrived(),
+    )
+    .await;
+    std::fs::write(&project, "NEWER_PROJECT_AFTER_BATCH").unwrap();
+    let mut reconciled = hold_read_after_check(&id, "periodic-reconciled:main");
+    settled(
+        "the poll reconciled after the reopened batch",
+        reconciled.arrived(),
+    )
+    .await;
+    selected.release();
+    assert_ok(&client.response(submit).await);
+    session.idle("main").await.unwrap();
+    let next = turn_messages(&mut client, &model, &id, "main", "next").await;
+    reconciled.release();
+    server.shutdown();
+    server.join().await.unwrap();
+    assert!(next.contains("NEWER_PROJECT_AFTER_BATCH"), "{next}");
+    let _ = user;
+}

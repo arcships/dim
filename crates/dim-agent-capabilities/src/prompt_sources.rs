@@ -534,6 +534,7 @@ pub(crate) struct InstructionStamp {
     pub turn_adoption: bool,
     pub dedupes_user: bool,
     pub project_open_at_read: bool,
+    pub owed: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -558,6 +559,7 @@ pub(crate) struct InstructionAdmission {
     pub start_seq: u64,
     pub project_open_at_read: bool,
     pub turn_adoption: bool,
+    pub owed: u64,
 }
 
 fn load_cancelled() -> PromptLoadError {
@@ -1468,6 +1470,7 @@ impl Sources {
             start_seq,
             project_open_at_read,
             turn_adoption,
+            owed,
         } = admission;
         let env_state = self.environments.get();
         let mut stamp = InstructionStamp {
@@ -1477,6 +1480,7 @@ impl Sources {
             turn_adoption,
             dedupes_user: false,
             project_open_at_read: source == InstructionSource::User && project_open_at_read,
+            owed,
         };
         if stamp.gate.mode == InstructionMode::Off {
             return Ok(Some(InstructionLoad { entry: None, stamp }));
@@ -1618,6 +1622,7 @@ impl LoadPrompt for Sources {
                                 start_seq: 0,
                                 project_open_at_read,
                                 turn_adoption: false,
+                                owed: 0,
                             },
                             cancel,
                         )

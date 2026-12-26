@@ -940,6 +940,7 @@ pub(crate) fn at_turn_start<T>(
     root: bool,
     previous: &Mount,
     prompts: impl FnOnce() -> PromptSnapshot,
+    user_owed: impl FnOnce() -> [bool; 2],
     settled: Option<SettledInstructions>,
     on_pin: impl FnOnce(TurnPin),
     write: impl FnOnce() -> Result<T>,
@@ -973,6 +974,12 @@ pub(crate) fn at_turn_start<T>(
                 }
                 None => own_generations[index] > 0 || inherited.generations[index] > 0,
             };
+    }
+    let owed = user_owed();
+    for source in InstructionSource::ALL {
+        if owed[source.index()] && source.mode(modes) == InstructionMode::Auto {
+            reenable[source.index()] = true;
+        }
     }
     let turn_pin = TurnPin {
         modes: [modes.project_instructions, modes.user_instructions],

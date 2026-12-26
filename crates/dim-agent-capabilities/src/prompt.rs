@@ -214,7 +214,8 @@ struct PromptState {
     pending: BTreeMap<String, Pending>,
     instructions: [SourceMeta; 2],
     turn_pin: Option<(String, TurnPin)>,
-    user_reenable: bool,
+    user_owed: [u64; 2],
+    user_paid: [u64; 2],
 }
 
 pub struct Prompt {
@@ -314,6 +315,24 @@ impl Prompt {
             && (turn_adoption || !pin.reenabled(source))
     }
 
+    fn admission_blocked_by_reenable(
+        state: &PromptState,
+        source: InstructionSource,
+        gate: &InstructionGate,
+        turn_adoption: bool,
+    ) -> bool {
+        let index = source.index();
+        let Some((_, pin)) = state.turn_pin.as_ref() else {
+            return false;
+        };
+        gate.mode == InstructionMode::Auto
+            && !gate.off_token.is_cancelled()
+            && pin.mode(source) == InstructionMode::Auto
+            && pin.generation(source) == gate.generations[index]
+            && !turn_adoption
+            && pin.reenabled(source)
+    }
+
     fn admit_instruction_read(
         &self,
         source: InstructionSource,
@@ -326,10 +345,17 @@ impl Prompt {
             return Ok(None);
         }
         let mut state = self.state.lock().unwrap();
-        if state.closed || !Self::instruction_admitted_locked(&state, source, &gate, turn_adoption)
-        {
+        if state.closed {
             return Ok(None);
         }
+        if !Self::instruction_admitted_locked(&state, source, &gate, turn_adoption) {
+            if Self::admission_blocked_by_reenable(&state, source, &gate, turn_adoption) {
+                let index = source.index();
+                state.user_owed[index] = state.user_owed[index].wrapping_add(1);
+            }
+            return Ok(None);
+        }
+        let owed = state.user_owed[source.index()];
         let project_open_at_read = project_open(&state, &gate.tokens);
         let start_seq = if root_branch_scope {
             let meta = &mut state.instructions[source.index()];
@@ -343,6 +369,7 @@ impl Prompt {
             start_seq,
             project_open_at_read,
             turn_adoption,
+            owed,
         }))
     }
 
@@ -390,9 +417,18 @@ impl Prompt {
         let _order = accepted_stamps
             .first()
             .map(|(stamp, _)| stamp.gate.order.read().unwrap());
-        if !accepted_stamps.iter().all(|(stamp, root_scope)| {
-            Self::validate_instruction_stamp_locked(&state, stamp, *root_scope)
-        }) {
+        let mut current = true;
+        for (stamp, root_scope) in accepted_stamps {
+            if Self::validate_instruction_stamp_locked(&state, stamp, *root_scope) {
+                continue;
+            }
+            if Self::instruction_read_dropped(&state, stamp) {
+                let index = stamp.source.index();
+                state.user_owed[index] = state.user_owed[index].wrapping_add(1);
+            }
+            current = false;
+        }
+        if !current {
             *retry_stale = true;
             return Err(AgentError::Cancelled("instruction stamp expired".into()));
         }
@@ -405,7 +441,7 @@ impl Prompt {
 
     fn collect_loaded_changes(
         current: &PromptSnapshot,
-        state: &PromptState,
+        state: &mut PromptState,
         loaded: &[(PromptSourceTarget, LoadedValue)],
         skip_system: bool,
     ) -> (Vec<PromptChange>, Vec<(InstructionStamp, bool)>) {
@@ -435,6 +471,10 @@ impl Prompt {
                 LoadedValue::Instruction(Some(InstructionLoad { entry, stamp })) => {
                     let root_scope = is_root_branch_scope(&target.scope);
                     if !Self::validate_instruction_stamp_locked(state, stamp, root_scope) {
+                        if Self::instruction_read_dropped(state, stamp) {
+                            let index = stamp.source.index();
+                            state.user_owed[index] = state.user_owed[index].wrapping_add(1);
+                        }
                         continue;
                     }
                     if stamp.gate.mode == InstructionMode::Off && root_scope {
@@ -485,6 +525,8 @@ impl Prompt {
             if !*root_scope || !Self::validate_instruction_stamp_locked(state, stamp, true) {
                 continue;
             }
+            let index = stamp.source.index();
+            state.user_paid[index] = state.user_paid[index].max(stamp.owed);
             let settled = &mut state.instructions[stamp.source.index()].settled_seq;
             *settled = (*settled).max(stamp.start_seq);
             if advance_user && stamp.gate.mode == InstructionMode::Auto && stamp.dedupes_user {
@@ -834,20 +876,10 @@ impl Prompt {
             .filter(|_| crate::prompt_sources::has_builtin_instructions(&self.sources))
             .map(|host| {
                 let state = self.state.lock().unwrap();
-                let reenable = state
-                    .turn_pin
-                    .as_ref()
-                    .map_or(host.pin.reenable, |(_, pin)| pin.reenable);
-                let user_reenable = state.user_reenable
-                    && state.turn_pin.as_ref().is_some_and(|(_, pin)| {
-                        pin.mode(InstructionSource::User) == InstructionMode::Auto
-                    });
+                let pin = state.turn_pin.as_ref().map_or(&host.pin, |(_, pin)| pin);
                 InstructionSource::ALL
                     .iter()
-                    .filter(|source| {
-                        reenable[source.index()]
-                            || (**source == InstructionSource::User && user_reenable)
-                    })
+                    .filter(|source| Self::instruction_read_due(&state, pin, **source))
                     .map(|source| PromptSourceTarget {
                         source: source.name().into(),
                         scope: PromptScope::Branch {
@@ -857,9 +889,6 @@ impl Prompt {
                     .collect()
             })
             .unwrap_or_default();
-        let includes_user = targets
-            .iter()
-            .any(|target| target.source == crate::prompt_sources::USER_INSTRUCTIONS);
         let clear_reenable = !targets.is_empty()
             || host
                 .as_ref()
@@ -917,9 +946,9 @@ impl Prompt {
                         }
                     }
                 }
-                let state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap();
                 let (instruction_changes, stamps) =
-                    Self::collect_loaded_changes(&current.snapshot, &state, &loaded, false);
+                    Self::collect_loaded_changes(&current.snapshot, &mut state, &loaded, false);
                 for change in instruction_changes {
                     if matches!(change, PromptChange::Revoke { .. }) {
                         changes.retain(|existing| existing != &change);
@@ -963,9 +992,6 @@ impl Prompt {
                             |state, _| {
                                 if clear_reenable && let Some((_, pin)) = state.turn_pin.as_mut() {
                                     pin.reenable = [false; 2];
-                                }
-                                if includes_user {
-                                    state.user_reenable = false;
                                 }
                             },
                         )
@@ -1075,22 +1101,46 @@ impl Prompt {
         }
     }
 
-    fn user_reenable_due(state: &PromptState) -> bool {
-        state.turn_pin.as_ref().is_some_and(|(_, pin)| {
-            pin.reenabled(InstructionSource::Project)
-                && pin.mode(InstructionSource::User) == InstructionMode::Auto
-        })
+    fn instruction_read_dropped_by_reenable(state: &PromptState, stamp: &InstructionStamp) -> bool {
+        let index = stamp.source.index();
+        let Some((_, pin)) = state.turn_pin.as_ref() else {
+            return false;
+        };
+        if stamp.gate.mode != InstructionMode::Auto
+            || stamp.gate.off_token.is_cancelled()
+            || stamp.turn_adoption
+        {
+            return false;
+        }
+        if stamp.source == InstructionSource::User && pin.reenabled(InstructionSource::Project) {
+            return true;
+        }
+        pin.mode(stamp.source) == InstructionMode::Auto
+            && pin.generation(stamp.source) == stamp.gate.generations[index]
+            && pin.reenabled(stamp.source)
     }
 
-    fn blocked_user_read(
-        state: &PromptState,
-        loaded: &[(PromptSourceTarget, LoadedValue)],
-    ) -> bool {
-        Self::user_reenable_due(state)
-            && loaded.iter().any(|(target, value)| {
-                target.source == crate::prompt_sources::USER_INSTRUCTIONS
-                    && matches!(value, LoadedValue::Instruction(Some(_)))
-            })
+    fn user_read_dropped_by_rule3(state: &PromptState, stamp: &InstructionStamp) -> bool {
+        stamp.source == InstructionSource::User
+            && !stamp.project_open_at_read
+            && project_open(state, &stamp.gate.tokens)
+    }
+
+    fn instruction_read_dropped(state: &PromptState, stamp: &InstructionStamp) -> bool {
+        Self::instruction_read_dropped_by_reenable(state, stamp)
+            || Self::user_read_dropped_by_rule3(state, stamp)
+    }
+
+    fn instruction_read_due(state: &PromptState, pin: &TurnPin, source: InstructionSource) -> bool {
+        let index = source.index();
+        pin.reenable[index]
+            || (state.user_owed[index] > state.user_paid[index]
+                && pin.mode(source) == InstructionMode::Auto)
+    }
+
+    pub(crate) fn instruction_read_owed(&self) -> [bool; 2] {
+        let state = self.state.lock().unwrap();
+        std::array::from_fn(|index| state.user_owed[index] > state.user_paid[index])
     }
 
     async fn consume_result(&self, id: &str) -> Result<()> {
@@ -1152,7 +1202,7 @@ impl Prompt {
         loop {
             let (changes, accepted_stamps) = {
                 let projection = self.projection.lock().unwrap();
-                let state = self.state.lock().unwrap();
+                let mut state = self.state.lock().unwrap();
                 if update
                     .sources
                     .iter()
@@ -1163,7 +1213,7 @@ impl Prompt {
                     self.finish(id, Ok(ConfigureOutcome::Superseded));
                     return Ok(());
                 }
-                Self::collect_loaded_changes(&projection.snapshot, &state, &loaded, false)
+                Self::collect_loaded_changes(&projection.snapshot, &mut state, &loaded, false)
             };
             #[cfg(feature = "testing")]
             if !retried {
@@ -1216,12 +1266,6 @@ impl Prompt {
                 .await
             {
                 Ok(sequence) => {
-                    {
-                        let mut state = self.state.lock().unwrap();
-                        if Self::blocked_user_read(&state, &loaded) {
-                            state.user_reenable = true;
-                        }
-                    }
                     let outcome = match sequence {
                         Some(_) => ConfigureOutcome::Adopted,
                         None => ConfigureOutcome::Unchanged,
@@ -1977,8 +2021,13 @@ impl Prompt {
         loop {
             let (changes, accepted_stamps) = {
                 let projection = self.projection.lock().unwrap();
-                let state = self.state.lock().unwrap();
-                Self::collect_loaded_changes(&projection.snapshot, &state, &loaded, !adopt_initial)
+                let mut state = self.state.lock().unwrap();
+                Self::collect_loaded_changes(
+                    &projection.snapshot,
+                    &mut state,
+                    &loaded,
+                    !adopt_initial,
+                )
             };
             #[cfg(feature = "testing")]
             if !retried {
@@ -2201,10 +2250,9 @@ pub(crate) async fn configure_periodic(
                 LoadedValue::Plain(entry) => entry.as_ref(),
                 LoadedValue::Instruction(Some(loaded)) => {
                     if !Prompt::validate_instruction_stamp_locked(&state, &loaded.stamp, true) {
-                        if loaded.stamp.source == InstructionSource::User
-                            && Prompt::user_reenable_due(&state)
-                        {
-                            state.user_reenable = true;
+                        if Prompt::instruction_read_dropped(&state, &loaded.stamp) {
+                            let index = loaded.stamp.source.index();
+                            state.user_owed[index] = state.user_owed[index].wrapping_add(1);
                         }
                         continue;
                     }

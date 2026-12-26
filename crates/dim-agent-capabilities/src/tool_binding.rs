@@ -156,6 +156,7 @@ impl ToolBinding {
             self.branch_id == dim_agent_types::ROOT_BRANCH_ID,
             &self.mount(),
             || crate::prompt::snapshot(prompt),
+            || prompt.instruction_read_owed(),
             settled,
             on_pin,
             write,
@@ -777,6 +778,7 @@ impl ToolBinding {
             snapshot.snapshot.as_ref(),
             || crate::prompt::snapshot(prompt),
         ) && instructions_settled
+            && !snapshot.pin.reenable.iter().any(|&reenable| reenable)
         {
             return Ok(());
         }
