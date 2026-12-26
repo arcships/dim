@@ -252,7 +252,7 @@ fn validate_relative_segments(
     if !allow_empty && segments.is_empty() {
         return Err(format!("empty relative path in {section}"));
     }
-    for (index, segment) in segments.iter().enumerate() {
+    for segment in segments {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(format!("invalid path segment {segment:?} in {section}"));
         }
@@ -265,7 +265,7 @@ fn validate_relative_segments(
             ));
         }
         let bytes = segment.as_bytes();
-        if index == 0 && bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
             return Err(format!(
                 "path segment {segment:?} in {section} must be relative, not drive-prefixed"
             ));
