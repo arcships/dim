@@ -490,11 +490,6 @@ impl Shared {
             },
         );
         let effective = union_off(own, inherited);
-        #[cfg(feature = "testing")]
-        eprintln!(
-            "SYNC_TOKENS pending={} own={own:?} effective={effective:?}",
-            self.pending.is_some()
-        );
         let mut tokens = self.off_tokens.lock().unwrap();
         for source in InstructionSource::ALL {
             let token = &mut tokens[source.index()];

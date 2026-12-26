@@ -413,15 +413,6 @@ impl Prompt {
             let pin_open_now = state.turn_pin.as_ref().map_or(token_open_now, |(_, pin)| {
                 pin.mode(InstructionSource::Project) == InstructionMode::Auto
             });
-            #[cfg(feature = "testing")]
-            eprintln!(
-                "CHECK_USER read_pin={} now_pin={} read_token={} now_token={} adoption={}",
-                stamp.project_open_at_read,
-                pin_open_now,
-                stamp.project_token_open_at_read,
-                token_open_now,
-                stamp.turn_adoption
-            );
             if (!stamp.project_open_at_read && pin_open_now)
                 || (!stamp.project_token_open_at_read && token_open_now)
             {
