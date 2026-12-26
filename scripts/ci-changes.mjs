@@ -27,9 +27,9 @@ const windowsNative=[
   /^crates\/dim-agent-capabilities\/src\/(?:permission|session_grants)\.rs$/,
   /^crates\/dim-agent-capabilities\/src\/workspace_tools\/(?:mod|resource_request)\.rs$/,
   /^crates\/dim-agent-capabilities\/tests\/(?:capabilities_flow|file_storage_flow|host_platform_windows_flow|workspace_files)\.rs$/,
-  /^crates\/dim-app-server\/src\/(?:lib|transport|pipe_client|cli|worktrees)\.rs$/,
+  /^crates\/dim-app-server\/src\/(?:lib|transport|pipe_client|cli|worktrees|permission_rules|session_grants)\.rs$/,
   /^crates\/dim-app-server\/src\/storage\/(?:migrate|timeline)\.rs$/,
-  /^crates\/dim-app-server\/tests\/(?:app_server_flow|named_pipe_flow|storage_flow|worktree_removal_flow|windows_output_isolation_flow)\.rs$/,
+  /^crates\/dim-app-server\/tests\/(?:app_server_flow|named_pipe_flow|storage_flow|worktree_removal_flow|windows_output_isolation_flow|windows_write_grant_revocation_flow)\.rs$/,
   /^scripts\/test-windows-native\.mjs$/,
 ];
 
