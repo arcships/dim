@@ -28,6 +28,7 @@ mod exec_shell_settings;
 #[cfg(unix)]
 mod isolation;
 pub(crate) mod output;
+mod sandbox_policy;
 mod task;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -6986,6 +6987,10 @@ mod tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(windows)))]
+#[path = "host_platform/windows_sandbox/command_line.rs"]
+mod windows_command_line_tests;
+
+#[cfg(all(test, not(windows)))]
 #[path = "host_platform/windows_sandbox/mxc/policy.rs"]
 mod windows_mxc_policy_tests;
