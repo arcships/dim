@@ -614,8 +614,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compact_sensitive_denylist_includes_shared_credentials_and_exempts_exact_non_product_workspace()
-     {
+    async fn compact_sensitive_denylist_keeps_credentials_and_exempts_workspace() {
         let root = temp_test_dir("denylist");
         let home = root.0.join("home");
         let product_home = root.0.join("product-home");
