@@ -145,9 +145,16 @@ impl MobileAdmission {
 }
 
 pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
-    use rutis_host::{config::HostConfig, host::Host};
-    let config = HostConfig::read(path)?;
+    use rutis_host::{
+        config::{HostConfig, Restart},
+        host::Host,
+    };
+    let mut config = HostConfig::read(path)?;
+    if let Some(go) = &mut config.runtimes.go {
+        go.restart = Restart::Exit;
+    }
     let host = Host::start(&config).await?;
+    let mut exits = host.supervise();
     let root = host.root();
     let (output, mut outgoing) = mpsc::channel(MAX_CALLS);
     let checking = Checks::default();
@@ -222,6 +229,7 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Error> {
         tokio::select! {
             result = read => result,
             result = write => result,
+            (runtime, reason) = exits.next() => Err(format!("{runtime} exited: {reason}").into()),
         }
     }
     .await;

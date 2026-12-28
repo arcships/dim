@@ -1419,6 +1419,39 @@ test('account device lifecycle isolates two active computers', {
   }
 });
 
+test('the standalone Rutis mobile transport exits when its worker dies with host input open', {
+  skip: windows,
+  timeout: 15_000,
+}, async t => {
+  const { temp, start } = await environment(t);
+  const bin = path.dirname(helper);
+  const worker = path.join(temp, 'dim-mobile-remote');
+  const pidFile = path.join(temp, 'worker.pid');
+  await writeFile(worker, [
+    '#!/bin/sh', 'echo $$ > "$DIM_TEST_WORKER_PID"', 'exec "$DIM_TEST_MOBILE_WORKER" "$@"', '',
+  ].join('\n'), { mode: 0o700 });
+  const manifest = path.join(temp, 'rutis.json');
+  await writeFile(manifest, JSON.stringify({
+    id: 'dim-mobile-recovery',
+    runtimes: { go: { binaries: [worker] } },
+    rows: [{ id: 'mobile-remote', name: 'go:dim-mobile-remote',
+      config: { directory: temp, endpoint: path.join(temp, 'app.sock') } }],
+  }));
+  const child = start(['mobile-remote', manifest], path.join(bin, 'dim-terminal-transport'), {
+    DIM_TEST_WORKER_PID: pidFile,
+    DIM_TEST_MOBILE_WORKER: path.join(bin, 'dim-mobile-remote'),
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const closed = once(child, 'close');
+  assert.deepEqual(JSON.parse((await lines.next()).value), { type: 'ready' });
+  const pid = Number(await readFile(pidFile, 'utf8'));
+  assert.ok(Number.isInteger(pid) && pid > 1);
+  process.kill(pid, 'SIGKILL');
+  const [code, signal] = await closed;
+  assert.equal(signal, null);
+  assert.notEqual(code, 0);
+});
+
 async function exerciseStandaloneMobilePlugin(t, product, history = false) {
   const { temp, start } = await environment(t);
   const bin = path.dirname(helper);
