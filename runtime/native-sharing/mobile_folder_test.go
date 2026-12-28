@@ -164,13 +164,15 @@ func TestMobileFolderFirstInputRecoversOneSubmission(t *testing.T) {
 					return `{"worktrees":[]}`
 				case "session.attach":
 					return fmt.Sprintf(`{"sessionId":"created","cwd":%q,"defaultBranch":{"branchId":"main","sequence":0}}`, nativeMobileFolderPath(dir))
+				case "session.branches":
+					return `{"branches":[{"branchId":"main"}],"defaultBranchId":"main"}`
 				case "session.history":
 					return `{"events":[],"through":0,"nextAfter":0,"done":true}`
 				case "session.methods":
 					return attachmentMethods(t, r, "created")
 				case "session.submit":
 					var input v4MobileSubmit
-					if json.Unmarshal(r.Params, &input) != nil || input.SessionID != "created" || input.BranchID != "main" || (scenario == "attachment") != (input.User != nil) || sends.Add(1) != 1 {
+					if json.Unmarshal(r.Params, &input) != nil || input.SessionID != "created" || input.BranchID != "main" || !input.RequireDefault || (scenario == "attachment") != (input.User != nil) || sends.Add(1) != 1 {
 						t.Errorf("unexpected submission: %s", r.Params)
 					}
 					submission.Store(input.UUID)
@@ -189,6 +191,7 @@ func TestMobileFolderFirstInputRecoversOneSubmission(t *testing.T) {
 			connect := func() *mobileBusiness {
 				b := inputTestBusiness(t, newMobileInputStore(ledger, ticket), handle)
 				b.localEndpoint, b.controls, b.active, b.modelQuery = "private-endpoint", folderControls, nil, true
+				b.requireDefault = true
 				b.directory.groupWorktrees = true
 				b.attachments = &mobileAttachmentStore{ledger}
 				b.fileImport = func(_ context.Context, header mobileNativeUploadHeader, _ io.Reader, _ func(context.Context) error) (mobileNativeFile, bool, error) {
