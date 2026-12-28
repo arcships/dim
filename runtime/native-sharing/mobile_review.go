@@ -20,10 +20,11 @@ const (
 )
 
 var (
-	errMobileReviewChanged = errors.New("The workspace has changed. Reload this view.")
-	errMobileReviewOffline = errors.New("The session's workspace is unavailable.")
-	errMobileReviewPending = errors.New("Wait for this session to finish loading.")
-	errMobileReviewDenied  = errors.New("This file is unavailable for review.")
+	errMobileCheckoutChanged = errors.New("The working directory or comparison base changed. Refresh this view.")
+	errMobileReviewChanged   = errors.New("The workspace has changed. Reload this view.")
+	errMobileReviewOffline   = errors.New("The session's workspace is unavailable.")
+	errMobileReviewPending   = errors.New("Wait for this session to finish loading.")
+	errMobileReviewDenied    = errors.New("This file is unavailable for review.")
 )
 
 type mobileReviewRequest struct {
@@ -165,7 +166,7 @@ func (b *mobileBusiness) workspaceReview(ctx context.Context, request mobileRequ
 	r.mobileReviewState = a.review
 	if version != r.envVersion || !os.SameFile(dir, r.directory) {
 		clear(r.pages)
-		return nil, errMobileReviewChanged
+		return nil, errMobileCheckoutChanged
 	}
 	if err := r.prepareGit(ctx); err != nil {
 		return nil, err
@@ -181,7 +182,7 @@ func (b *mobileBusiness) workspaceReview(ctx context.Context, request mobileRequ
 		r.base = reviewBranch{}
 		clear(r.pages)
 		if changed && request.Method != "session.git.status" {
-			return nil, errMobileReviewChanged
+			return nil, errMobileCheckoutChanged
 		}
 	}
 	var result any
@@ -224,12 +225,12 @@ func (b *mobileBusiness) workspaceReview(ctx context.Context, request mobileRequ
 	}
 	if current != version || !r.sameDirectory(dir) {
 		clear(r.pages)
-		return nil, errMobileReviewChanged
+		return nil, errMobileCheckoutChanged
 	}
 	after, err := r.readHead(ctx)
 	if err != nil || after != head || !r.sameBase(ctx) {
 		clear(r.pages)
-		return nil, errMobileReviewChanged
+		return nil, errMobileCheckoutChanged
 	}
 	return result, nil
 }

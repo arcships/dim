@@ -62,10 +62,10 @@ func (r *mobileReview) comparison(ctx context.Context, p mobileReviewRequest) (s
 			return "", errMobileDirectoryParams
 		}
 		if choice.Version != r.version() {
-			return "", errMobileReviewChanged
+			return "", errMobileCheckoutChanged
 		}
 	} else if r.head.Ref != "refs/heads/"+r.managed.branch {
-		return "", errMobileReviewChanged
+		return "", errMobileCheckoutChanged
 	}
 	var base reviewBranch
 	comparison := r.head.Commit
@@ -78,7 +78,7 @@ func (r *mobileReview) comparison(ctx context.Context, p mobileReviewRequest) (s
 				return "", err
 			}
 			if !slices.Contains(branches, *choice.Base) {
-				return "", errMobileReviewChanged
+				return "", errMobileCheckoutChanged
 			}
 			base = *choice.Base
 		} else {
@@ -97,7 +97,7 @@ func (r *mobileReview) comparison(ctx context.Context, p mobileReviewRequest) (s
 		return "", errMobileDirectoryParams
 	}
 	if choice.Expected != "" && choice.Expected != comparison {
-		return "", errMobileReviewChanged
+		return "", errMobileCheckoutChanged
 	}
 	if r.base != base {
 		clear(r.pages)

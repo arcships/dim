@@ -107,7 +107,8 @@ type mobileError struct {
 }
 
 type mobileOperationErrorData struct {
-	Kind       string `json:"kind"`
+	Kind       string `json:"kind,omitempty"`
+	Reason     string `json:"reason,omitempty"`
 	NextOffset *int64 `json:"nextOffset,omitempty"`
 	SessionID  string `json:"sessionId,omitempty"`
 }

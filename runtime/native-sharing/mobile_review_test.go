@@ -138,8 +138,8 @@ func TestMobileReviewCheckout(t *testing.T) {
 		t.Fatal("deletion unavailable")
 	}
 	reviewTestGit(t, cwd, "checkout", "-b", "side")
-	if reviewCall(t, b, "session.git.diff", patch).Error == nil {
-		t.Fatal("stale checkout")
+	for _, request := range []string{list, patch} {
+		reviewVersionChanged(t, b, request)
 	}
 	next := reviewTestStatus(t, b)
 	branch := fmt.Sprintf(`,"mode":"branch","checkout":{"version":%q,"base":{"ref":"refs/heads/main","tip":%q}}`, next.Version, before)
@@ -148,8 +148,18 @@ func TestMobileReviewCheckout(t *testing.T) {
 	}
 	reviewTestGit(t, cwd, "commit", "-am", "new")
 	reviewTestGit(t, cwd, "branch", "-f", "main", "HEAD")
-	if reviewCall(t, b, "session.git.diff", branch).Error == nil {
-		t.Fatal("moved base accepted")
+	reviewVersionChanged(t, b, branch)
+}
+
+func reviewVersionChanged(t *testing.T, b *mobileBusiness, params string) {
+	t.Helper()
+	reply := reviewCall(t, b, "session.git.diff", params)
+	if reply.Error == nil {
+		t.Fatal("stale comparison accepted")
+	}
+	data, err := json.Marshal(reply.Error.Data)
+	if err != nil || string(data) != `{"reason":"version_changed"}` {
+		t.Fatalf("stale checkout error data: %s (%v)", data, err)
 	}
 }
 

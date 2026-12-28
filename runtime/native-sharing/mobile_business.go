@@ -311,7 +311,9 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		} else {
 			reply.Error = &mobileError{Code: -32000, Message: err.Error()}
 			var expired mobileAttachmentExpired
-			if errors.Is(err, errMobileReviewChanged) {
+			if errors.Is(err, errMobileCheckoutChanged) {
+				reply.Error.Data = &mobileOperationErrorData{Reason: "version_changed"}
+			} else if errors.Is(err, errMobileReviewChanged) {
 				reply.Error.Data = &mobileOperationErrorData{Kind: "revision_changed"}
 			} else if errors.As(err, &expired) {
 				reply.Error.Data = &mobileOperationErrorData{Kind: "attachment_staging_expired", NextOffset: &expired.NextOffset}
