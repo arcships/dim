@@ -26,6 +26,8 @@ func reviewTestLink(t *testing.T, cwd, env string, files bool) *mobileBusiness {
 				return `{"methods":[]}`
 			}
 			return `{"methods":[{"name":"session.files.search","mutating":false}]}`
+		case "session.workspace.summaries":
+			return fmt.Sprintf(`{"workspaces":[{"cwd":%q,"nonAcpSessionCount":1}]}`, cwd)
 		case "session.files.search":
 			return `{"candidates":[{"relativePath":"one.txt"},{"relativePath":".env"},{"relativePath":"../outside"}]}`
 		default:

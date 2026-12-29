@@ -70,6 +70,9 @@ type sourceDetail struct {
 	Source      string        `json:"sourceBranch"`
 	Target      string        `json:"targetBranch"`
 	Description string        `json:"description,omitempty"`
+	Checks      string        `json:"checks,omitempty"`
+	Review      string        `json:"reviewStatus,omitempty"`
+	Merge       string        `json:"mergeStatus,omitempty"`
 	Version     sourceVersion `json:"version"`
 }
 type sourcePage struct {
@@ -82,20 +85,34 @@ type sourceItem struct {
 	Detail     sourceDetail `json:"detail"`
 }
 
+func sourceVerificationError(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, errMobileBackendRead) || errors.Is(err, errMobileDirectoryIncomplete) || errors.Is(err, sourceUnavailable) {
+		return sourceUnavailable
+	}
+	return sourceDenied
+}
+
 func (b *mobileBusiness) sourceWorkspace(ctx context.Context, hash string) (string, error) {
-	if !b.mobileRead || b.eligibility != nil || b.historyAuthorize == nil || b.historyAuthorize(ctx) != nil {
+	if !b.mobileRead || b.eligibility != nil || b.historyAuthorize == nil {
 		return "", sourceDenied
+	}
+	if err := b.historyAuthorize(ctx); err != nil {
+		return "", sourceVerificationError(err)
 	}
 	index := &mobileWorktreeIndex{}
 	if b.directory.groupWorktrees {
 		var err error
 		index, err = b.directory.readWorktrees(ctx)
 		if err != nil {
-			return "", sourceDenied
+			return "", sourceVerificationError(err)
 		}
 	}
 	_, routes, err := b.directory.groupedWorkspaceSnapshot(ctx, mobileWorkspaceListParams{}, index)
-	if err != nil || routes[hash] == "" {
+	if err != nil {
+		return "", sourceVerificationError(err)
+	}
+	if routes[hash] == "" {
 		return "", sourceDenied
 	}
 	return routes[hash], nil
@@ -142,15 +159,21 @@ func (b *mobileBusiness) sourceReview(ctx context.Context, req mobileRequest) (a
 	}
 	root, err := os.OpenRoot(cwd)
 	if err != nil {
-		return nil, sourceNoRepo
+		return nil, sourceUnavailable
 	}
 	defer root.Close()
 	info, err := root.Stat(".")
 	if err != nil {
-		return nil, sourceNoRepo
+		return nil, sourceUnavailable
 	}
 	checkout := mobileReview{root: root, cwd: cwd, mobileReviewState: &mobileReviewState{directory: info}}
-	if !checkout.sameDirectory(info) || checkout.prepareGit(ctx) != nil || !checkout.available {
+	if !checkout.sameDirectory(info) {
+		return nil, sourceDenied
+	}
+	if checkout.prepareGit(ctx) != nil {
+		return nil, sourceUnavailable
+	}
+	if !checkout.available {
 		return nil, sourceNoRepo
 	}
 	repo, err := checkout.sourceRemote(ctx)
@@ -195,26 +218,40 @@ func (b *mobileBusiness) sourceReview(ctx context.Context, req mobileRequest) (a
 	}
 	if err == errSourceNotFound && q.Number > 0 {
 		id := repo.ID
-		if repo.resolve(ctx) == nil && repo.ID == id {
-			return nil, sourceChanged
+		if err := repo.resolve(ctx); err != nil {
+			return nil, err
 		}
+		if repo.ID != id {
+			return nil, sourceDenied
+		}
+		return nil, sourceChanged
 	}
 	if err != nil {
 		return nil, err
 	}
-	if current, err := repo.account(ctx); err != nil || account != current {
+	currentAccount, err := repo.account(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if account != currentAccount {
 		return nil, sourceDenied
 	}
 	current, err := b.sourceWorkspace(ctx, q.Root)
-	if err != nil || current != cwd || !checkout.sameDirectory(info) {
+	if err != nil {
+		return nil, err
+	}
+	if current != cwd || !checkout.sameDirectory(info) {
 		return nil, sourceDenied
 	}
 	after, err := checkout.sourceRemote(ctx)
-	if err != nil || after.Host != repo.Host || after.Name != repo.Name {
+	if err != nil {
+		return nil, err
+	}
+	if after.Host != repo.Host || after.Name != repo.Name {
 		return nil, sourceChanged
 	}
-	if b.historyAuthorize(ctx) != nil {
-		return nil, sourceDenied
+	if err := b.historyAuthorize(ctx); err != nil {
+		return nil, sourceVerificationError(err)
 	}
 	wire, err := json.Marshal(out)
 	if err != nil || len(wire) > mobileFrameLimit-16384 {
@@ -228,7 +265,10 @@ var sourceHost = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*(:[0-9]+)?$`)
 
 func (r *mobileReview) sourceRemote(ctx context.Context) (sourceRepo, error) {
 	names, err := r.git(ctx, "remote")
-	if err != nil || names == "" {
+	if err != nil {
+		return sourceRepo{}, sourceUnavailable
+	}
+	if names == "" {
 		return sourceRepo{}, sourceNoRepo
 	}
 	name := names
@@ -244,8 +284,22 @@ func (r *mobileReview) sourceRemote(ctx context.Context) (sourceRepo, error) {
 		return sourceRepo{}, sourceNoRepo
 	}
 	raw, err := r.git(ctx, "remote", "get-url", "--all", name)
-	if err != nil || strings.ContainsAny(raw, "\r\n?#%") {
+	if err != nil {
+		return sourceRepo{}, sourceUnavailable
+	}
+	if strings.ContainsAny(raw, "\r\n?#%") {
 		return sourceRepo{}, sourceNoRepo
+	}
+	if r.managed != nil {
+		push, err := r.git(ctx, "remote", "get-url", "--push", "--all", name)
+		if err != nil || raw != push {
+			return sourceRepo{}, sourceNoRepo
+		}
+		track, err := r.git(ctx, "for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(push:remotename)%00%(push:remoteref)", r.head.Ref)
+		expected := name + "\x00" + r.head.Ref + "\x00" + name + "\x00"
+		if err != nil || track != expected && track != expected+r.head.Ref {
+			return sourceRepo{}, sourceNoRepo
+		}
 	}
 	if !strings.Contains(raw, "://") {
 		host, path, ok := strings.Cut(raw, ":")

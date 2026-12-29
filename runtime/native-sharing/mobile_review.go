@@ -188,7 +188,7 @@ func (b *mobileBusiness) workspaceReview(ctx context.Context, request mobileRequ
 	var result any
 	switch request.Method {
 	case "session.git.status":
-		result, err = r.status(ctx, ordinary)
+		result, err = r.status(ctx, ordinary, b)
 	case "session.git.diff":
 		result, err = r.diff(ctx, p)
 	case "session.workspace.files.list", "session.workspace.files.read":

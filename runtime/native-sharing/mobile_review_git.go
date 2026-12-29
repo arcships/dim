@@ -5,10 +5,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -202,7 +205,7 @@ func (r *mobileReview) branches(ctx context.Context) ([]reviewBranch, string, bo
 	return branches, suggested, false, nil
 }
 
-func (r *mobileReview) status(ctx context.Context, ordinary bool) (any, error) {
+func (r *mobileReview) status(ctx context.Context, ordinary bool, b *mobileBusiness) (any, error) {
 	var count *int
 	if r.head.Commit != "" {
 		changes, more, err := r.changes(ctx, r.head.Commit)
@@ -215,13 +218,15 @@ func (r *mobileReview) status(ctx context.Context, ordinary bool) (any, error) {
 		}
 	}
 	if !ordinary {
-		state := "ready"
+		status := reviewWorktree{r.managed.branch, r.head.Commit, count, "ready", "unavailable", "unknown"}
 		if !r.available {
-			state = "missing"
+			status.State = "missing"
 		} else if r.head.Ref != "refs/heads/"+r.managed.branch {
-			state = "diverged"
+			status.State = "diverged"
+		} else if b.control(sourceReviewCapability) && r.head.Commit != "" {
+			status.Push = r.pushStatus(ctx, b)
 		}
-		return reviewWorktree{r.managed.branch, r.head.Commit, count, state, "unknown", "unknown"}, nil
+		return status, nil
 	}
 	result := reviewCheckout{Kind: "unavailable", Reason: "not_git", Files: r.files}
 	if r.available {
@@ -237,4 +242,68 @@ func (r *mobileReview) status(ctx context.Context, ordinary bool) (any, error) {
 	return struct {
 		Checkout reviewCheckout `json:"checkout"`
 	}{result}, nil
+}
+
+func (r *mobileReview) pushStatus(parent context.Context, b *mobileBusiness) string {
+	ctx, cancel := context.WithTimeout(parent, 1500*time.Millisecond)
+	defer cancel()
+	repo, err := r.sourceRemote(ctx)
+	if err != nil {
+		return "unknown"
+	}
+	hash, _ := mobileWorkspaceIdentity(r.cwd)
+	if cwd, err := b.sourceWorkspace(parent, hash); err != nil || cwd != r.cwd {
+		return "unknown"
+	}
+	if err := repo.resolve(ctx); err != nil {
+		return "unknown"
+	}
+	account, err := repo.account(ctx)
+	if err != nil {
+		return "unknown"
+	}
+	branch := url.PathEscape(r.managed.branch)
+	var remote string
+	if repo.Platform == "github" {
+		var ref struct {
+			Name   string `json:"ref"`
+			Object struct {
+				Type string `json:"type"`
+				SHA  string `json:"sha"`
+			} `json:"object"`
+		}
+		if repo.get(ctx, "repos/"+repo.Name+"/git/ref/heads/"+branch, &ref) != nil || ref.Name != r.head.Ref || ref.Object.Type != "commit" {
+			return "unknown"
+		}
+		remote = ref.Object.SHA
+	} else {
+		var ref struct {
+			Name   string `json:"name"`
+			Commit struct {
+				ID string `json:"id"`
+			} `json:"commit"`
+		}
+		if repo.get(ctx, "projects/"+strconv.FormatInt(repo.ID, 10)+"/repository/branches/"+branch, &ref) != nil || ref.Name != r.managed.branch {
+			return "unknown"
+		}
+		remote = ref.Commit.ID
+	}
+	if !sourceCommit.MatchString(remote) {
+		return "unknown"
+	}
+	current, err := repo.account(ctx)
+	if err != nil || current != account {
+		return "unknown"
+	}
+	after, err := r.sourceRemote(ctx)
+	if err != nil || after.Host != repo.Host || after.Name != repo.Name {
+		return "unknown"
+	}
+	if cwd, err := b.sourceWorkspace(parent, hash); err != nil || cwd != r.cwd {
+		return "unknown"
+	}
+	if remote == r.head.Commit {
+		return "pushed"
+	}
+	return "different"
 }

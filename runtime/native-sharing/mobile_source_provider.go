@@ -7,6 +7,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 type sourceSHA struct {
@@ -93,7 +95,10 @@ func (repo sourceRepo) list(ctx context.Context, q sourceQuery, page int, next f
 		if err := repo.get(ctx, repo.prefix()+"/"+strconv.Itoa(n), &one); err != nil {
 			if err == errSourceNotFound {
 				id := repo.ID
-				if err := repo.resolve(ctx); err != nil || id != repo.ID {
+				if err := repo.resolve(ctx); err != nil {
+					return out, err
+				}
+				if id != repo.ID {
 					return out, sourceDenied
 				}
 				return out, nil
@@ -162,11 +167,19 @@ type sourceLabVersion struct {
 func (repo sourceRepo) readReview(ctx context.Context, n int, expected *sourceVersion) (sourceDetail, []sourceChange, bool, error) {
 	var d sourceDetail
 	path := repo.prefix() + "/" + strconv.Itoa(n)
-	var record sourceRecord
+	var record struct {
+		sourceRecord
+		MergeableState string `json:"mergeable_state"`
+		DetailedStatus string `json:"detailed_merge_status"`
+		Pipeline       struct {
+			SHA    string `json:"sha"`
+			Status string `json:"status"`
+		} `json:"head_pipeline"`
+	}
 	if err := repo.get(ctx, path, &record); err != nil {
 		return d, nil, false, err
 	}
-	entry, err := repo.entry(record)
+	entry, err := repo.entry(record.sourceRecord)
 	if err != nil || entry.Number != n {
 		return d, nil, false, sourceDenied
 	}
@@ -194,10 +207,21 @@ func (repo sourceRepo) readReview(ctx context.Context, n int, expected *sourceVe
 			return d, nil, false, sourceChanged
 		}
 		d.Version = sourceVersion{Platform: repo.Platform, Base: result.MergeBase.SHA, Head: record.Head.SHA, Target: d.Target}
+		if expected == nil {
+			d.Merge = sourceStatus.FindString(record.MergeableState)
+			d.Checks, d.Review = repo.githubStatus(ctx, path, record.Head.SHA)
+		}
 		changes = result.Files
 		complete = len(changes) == record.Changed
 	} else {
 		d.Description, d.Source, d.Target = record.Description, record.Source, record.Target
+		if expected == nil && sourceCommit.MatchString(record.SHA) {
+			d.Merge = sourceStatus.FindString(record.DetailedStatus)
+			if record.Pipeline.SHA == record.SHA {
+				d.Checks = sourceStatus.FindString(record.Pipeline.Status)
+			}
+			d.Review = repo.gitlabApprovals(ctx, path, n, record.SHA)
+		}
 		var versions []sourceLabVersion
 		if err := repo.get(ctx, path+"/versions?per_page=1", &versions); err != nil {
 			return d, nil, false, err
@@ -230,6 +254,141 @@ func (repo sourceRepo) readReview(ctx context.Context, n int, expected *sourceVe
 		return d, nil, false, sourceChanged
 	}
 	return d, changes, complete, nil
+}
+
+var sourceStatus = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+
+const sourceStatusWait = 3 * time.Second
+
+func (repo sourceRepo) gitlabApprovals(ctx context.Context, path string, n int, head string) string {
+	var approvals struct {
+		IID       int    `json:"iid"`
+		Project   int64  `json:"project_id"`
+		SHA       string `json:"sha"`
+		Approved  bool   `json:"approved"`
+		Reviewers []struct {
+			User struct {
+				ID int64 `json:"id"`
+			} `json:"user"`
+		} `json:"approved_by"`
+		Left int `json:"approvals_left"`
+	}
+	ctx, cancel := context.WithTimeout(ctx, sourceStatusWait)
+	defer cancel()
+	if repo.get(ctx, path+"/approvals", &approvals) != nil || approvals.IID != n || approvals.Project != repo.ID ||
+		approvals.SHA != "" && approvals.SHA != head {
+		return ""
+	}
+	if approvals.Left > 0 && !approvals.Approved {
+		return "review_required"
+	}
+	if approvals.Approved && approvals.Left == 0 {
+		for _, reviewer := range approvals.Reviewers {
+			if reviewer.User.ID > 0 {
+				return "approved"
+			}
+		}
+	}
+	return ""
+}
+
+func (repo sourceRepo) githubStatus(ctx context.Context, path, head string) (string, string) {
+	var reviews []struct {
+		Commit string `json:"commit_id"`
+		State  string `json:"state"`
+		User   struct {
+			ID int64 `json:"id"`
+		} `json:"user"`
+	}
+	var checks struct {
+		Count *int `json:"total_count"`
+		Runs  []struct {
+			Head       string `json:"head_sha"`
+			State      string `json:"status"`
+			Conclusion string `json:"conclusion"`
+		} `json:"check_runs"`
+	}
+	var status struct {
+		SHA   string `json:"sha"`
+		State string `json:"state"`
+		Count *int   `json:"total_count"`
+	}
+	commit := "repos/" + repo.Name + "/commits/" + head
+	ctx, cancel := context.WithTimeout(ctx, sourceStatusWait)
+	defer cancel()
+	var requests sync.WaitGroup
+	var statusErr, checksErr, reviewsErr error
+	requests.Go(func() { statusErr = repo.get(ctx, commit+"/status?per_page=1", &status) })
+	requests.Go(func() { checksErr = repo.get(ctx, commit+"/check-runs?per_page=100", &checks) })
+	requests.Go(func() { reviewsErr = repo.get(ctx, path+"/reviews?per_page=100", &reviews) })
+	requests.Wait()
+	review := ""
+	if reviewsErr == nil && len(reviews) < 100 {
+		latest := make(map[int64]string)
+		for _, row := range reviews {
+			if row.User.ID <= 0 {
+				continue
+			}
+			switch row.State {
+			case "DISMISSED":
+				delete(latest, row.User.ID)
+			case "CHANGES_REQUESTED":
+				latest[row.User.ID] = row.State
+			case "APPROVED":
+				if row.Commit == head {
+					latest[row.User.ID] = row.State
+				} else {
+					delete(latest, row.User.ID)
+				}
+			}
+		}
+		for _, state := range latest {
+			if state == "CHANGES_REQUESTED" {
+				review = "changes_requested"
+				break
+			}
+			review = "approved"
+		}
+	}
+	if statusErr != nil || checksErr != nil || status.SHA != head || status.Count == nil || *status.Count < 0 ||
+		checks.Count == nil || checks.Runs == nil || *checks.Count != len(checks.Runs) {
+		return "", review
+	}
+	result := ""
+	if *status.Count > 0 {
+		switch status.State {
+		case "success", "pending", "failure", "error":
+			result = status.State
+		default:
+			return "", review
+		}
+	}
+	for _, run := range checks.Runs {
+		if run.Head != head {
+			return "", review
+		}
+		if result == "failure" || result == "error" {
+			continue
+		}
+		switch run.State {
+		case "queued", "in_progress", "waiting", "pending", "requested":
+			result = "pending"
+		case "completed":
+			switch run.Conclusion {
+			case "failure", "cancelled", "timed_out", "action_required", "startup_failure", "stale":
+				result = "failure"
+			case "success", "neutral", "skipped":
+				if result == "" {
+					result = "success"
+				}
+			default:
+				return "", review
+			}
+		default:
+			return "", review
+		}
+	}
+	return result, review
 }
 
 type sourceChange struct {
