@@ -22,12 +22,20 @@ const (
 	inputCreating          mobileInputPhase = "creating"
 	inputCreated           mobileInputPhase = "created"
 	inputSubmitting        mobileInputPhase = "submitting"
+	inputAppendingGoal     mobileInputPhase = "appendingGoal"
+	inputGoalDisplaced     mobileInputPhase = "goalDisplaced"
 	inputAccepted          mobileInputPhase = "accepted"
 	inputExecutionRejected mobileInputPhase = "executionRejected"
 	inputNotWritten        mobileInputPhase = "notWritten"
 )
 
+type mobileGoalLaunch struct {
+	After  uint64 `json:"after"`
+	Digest string `json:"digest"`
+}
+
 type mobileInputRecord struct {
+	GoalLaunch       *mobileGoalLaunch `json:"goalLaunch,omitempty"`
 	GoalRequested    bool              `json:"goalRequested,omitempty"`
 	SelectedRootHash string            `json:"selectedRootHash,omitempty"`
 	Intent           string            `json:"intent"`
@@ -139,8 +147,12 @@ func (s mobileInputStore) records(ctx context.Context, target v4MobileTarget) it
 	}
 }
 
-func (s mobileInputStore) lockDispatch(ctx context.Context) (*flock.Flock, error) {
-	lock := flock.New(filepath.Join(s.dir, "rcp-input-v1-store-"+s.scope+".lock"))
+func (s mobileInputStore) lockDispatch(ctx context.Context, goalID uuid.UUID) (*flock.Flock, error) {
+	path := filepath.Join(s.dir, "rcp-input-v1-store-"+s.scope+".lock")
+	if goalID != uuid.Nil {
+		path = s.path(goalID) + ".lock"
+	}
+	lock := flock.New(path)
 	ok, err := lock.TryLockContext(ctx, 20*time.Millisecond)
 	if err != nil {
 		return nil, err

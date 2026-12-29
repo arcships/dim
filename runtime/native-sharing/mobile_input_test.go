@@ -756,7 +756,7 @@ func TestMobileInputCanRetryAfterAnExplicitPreWriteRejection(t *testing.T) {
 	}
 }
 
-func TestMobileCreationSettingsBindGoalAndPermissionBeforeSubmit(t *testing.T) {
+func TestMobileCreationSettingsBindPermissionAndAppendInputBeforeGoal(t *testing.T) {
 	const goal = "Report just the first line"
 	features := []string{"session.create.launchId", "session.methods", "session.goal", mobileNativePreview, mobileNativePermissionGet, mobileModelQuery}
 	requested := []string{mobileCreateSettingsCapability, mobileInputResumeCapability}
@@ -775,7 +775,7 @@ func TestMobileCreationSettingsBindGoalAndPermissionBeforeSubmit(t *testing.T) {
 	hash, _ := mobileWorkspaceIdentity(workspace)
 	store := newMobileInputStore(t.TempDir(), accountTicket{AccountID: "owner", ComputerID: "host", Generation: "1"})
 	var launches, goals, sends atomic.Int32
-	var changed atomic.Bool
+	var changed, observed atomic.Bool
 	handle := func(r mobileInputTestRequest) string {
 		switch r.Method {
 		case mobileModelQuery:
@@ -814,24 +814,33 @@ func TestMobileCreationSettingsBindGoalAndPermissionBeforeSubmit(t *testing.T) {
 			return `{"methods":[{"name":"session.goal.get","mutating":false},{"name":"session.goal.set","mutating":true},{"name":"session.goal.pause","mutating":true},{"name":"session.goal.resume","mutating":true}]}`
 		case "session.goal.get":
 			if goals.Load() == 0 {
-				return `{"branchId":"main","through":0,"goal":null}`
+				return `{"branchId":"main","through":1,"goal":null}`
 			}
-			return fmt.Sprintf(`{"branchId":"main","through":2,"goal":{"objective":%q,"status":{"kind":"active"}}}`, goal)
+			if !observed.Load() {
+				return fmt.Sprintf(`{"branchId":"main","through":1,"goal":{"objective":%q,"status":{"kind":"active"}}}`, goal)
+			}
+			return fmt.Sprintf(`{"branchId":"main","through":3,"goal":{"objective":%q,"status":{"kind":"completed"}}}`, goal)
 		case "session.goal.set":
 			var set struct {
 				v4MobileTarget
 				Objective string `json:"objective"`
 			}
-			if json.Unmarshal(r.Params, &set) != nil || set.Objective != goal || set.SessionID != "created" || set.BranchID != "main" || goals.Add(1) != 1 {
+			if json.Unmarshal(r.Params, &set) != nil || set.Objective != goal || set.SessionID != "created" || set.BranchID != "main" || sends.Load() != 1 || goals.Add(1) != 1 {
 				t.Errorf("wrong or repeated goal: %s", r.Params)
 			}
 			return ""
 		case "session.submit":
 			var submit v4MobileSubmit
-			if json.Unmarshal(r.Params, &submit) != nil || submit.Text != "first" || goals.Load() != 1 || sends.Add(1) != 1 {
+			if json.Unmarshal(r.Params, &submit) != nil || submit.Text != "first" || submit.Mode != "append" || goals.Load() != 0 || sends.Add(1) != 1 {
 				t.Errorf("unexpected submission %s", r.Params)
 			}
-			return fmt.Sprintf(`{"status":"accepted","event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}}`, submit.UUID)
+			return ""
+		case "session.input_lookup":
+			var lookup v4MobileInputLookup
+			if json.Unmarshal(r.Params, &lookup) != nil || lookup.UUID != store.nativeID(uuid.MustParse(fixtureInputID)).String() || lookup.SessionID != "created" || lookup.BranchID != "main" || sends.Load() != 1 {
+				t.Errorf("unexpected lookup %s", r.Params)
+			}
+			return fmt.Sprintf(`{"status":"accepted","event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}}`, lookup.UUID)
 		default:
 			t.Errorf("unexpected method %s", r.Method)
 			return ""
@@ -867,8 +876,14 @@ func TestMobileCreationSettingsBindGoalAndPermissionBeforeSubmit(t *testing.T) {
 		t.Fatalf("changed host policy reissued launch: %+v", reply)
 	}
 	changed.Store(false)
-	if reply := inputTestCall(t, connect(), "session.send_input", send); reply.State != "created" || reply.Input != "unknown" || sends.Load() != 0 || goals.Load() != 1 {
-		t.Fatalf("uncertain goal dispatched input: %+v", reply)
+	status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
+	if reply := inputTestCall(t, connect(), "session.send_input", send); reply.State != "created" || reply.Input != "unknown" || sends.Load() != 1 || goals.Load() != 0 ||
+		inputTestCall(t, connect(), "session.send_status", status) != reply {
+		t.Fatalf("uncertain append triggered goal: %+v", reply)
+	}
+	if reply := inputTestCall(t, connect(), "session.send_input", send); reply.State != "created" || reply.Input != "unknown" || sends.Load() != 1 || goals.Load() != 1 ||
+		inputTestCall(t, connect(), "session.send_status", status) != reply {
+		t.Fatalf("uncertain goal reported as accepted: %+v", reply)
 	}
 	nativeID := store.nativeID(uuid.MustParse(fixtureInputID))
 	saved, err := os.ReadFile(store.path(nativeID))
@@ -878,8 +893,194 @@ func TestMobileCreationSettingsBindGoalAndPermissionBeforeSubmit(t *testing.T) {
 	if reply := inputTestCall(t, connect(), "session.send_input", strings.Replace(send, goal, "changed", 1)); reply.State != "conflict" {
 		t.Fatalf("changed goal reused original intent: %+v", reply)
 	}
-	accepted := inputTestCall(t, connect(), "session.send_input", send)
-	if accepted.State != "accepted" || accepted.Event != "saved" || inputTestCall(t, connect(), "session.send_input", send) != accepted || inputTestCall(t, connect(), "session.send_status", fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)) != accepted || sends.Load() != 1 || goals.Load() != 1 || launches.Load() != 2 {
+	observed.Store(true)
+	accepted := inputTestCall(t, connect(), "session.send_status", status)
+	if accepted.State != "accepted" || accepted.Event != "saved" || inputTestCall(t, connect(), "session.send_input", send) != accepted || inputTestCall(t, connect(), "session.send_status", status) != accepted || sends.Load() != 1 || goals.Load() != 1 || launches.Load() != 2 {
 		t.Fatalf("lost receipt: %+v", accepted)
+	}
+}
+
+func TestMobileGoalLostReplyCannotBeConfirmedByAReplacement(t *testing.T) {
+	store := newMobileInputStore(t.TempDir(), accountTicket{AccountID: "owner", ComputerID: "host", Generation: "1"})
+	goal := "Original"
+	intent, err := mobileInputIntent(mobileInputTarget{WorkspaceID: "project", GoalObjective: &goal}, "details", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := mobileInputRecord{
+		ID: fixtureInputID, NativeID: store.nativeID(uuid.MustParse(fixtureInputID)), Intent: intent, Phase: inputAppendingGoal,
+		Original: mobileInputTarget{WorkspaceID: "project"}, Target: v4MobileTarget{"s", "real-branch"}, Event: "original",
+	}
+	record.GoalLaunch = &mobileGoalLaunch{After: 4, Digest: record.goalDigest(goal)}
+	if err := store.save(record); err != nil {
+		t.Fatal(err)
+	}
+	connect := func(current string) *mobileBusiness {
+		b := inputTestBusiness(t, store, func(r mobileInputTestRequest) string {
+			switch r.Method {
+			case "session.input_lookup":
+				return fmt.Sprintf(`{"status":"accepted","event":{"id":"original","type":"input","name":"message","data":{"submission_id":%q}}}`, record.NativeID)
+			case "session.goal.get":
+				return fmt.Sprintf(`{"branchId":"real-branch","through":10,"goal":{"objective":%q,"status":{"kind":"active"}}}`, current)
+			default:
+				t.Errorf("uncertain Goal dispatched another operation: %s", r.Method)
+				return ""
+			}
+		})
+		b.controls = []string{mobileCreateSettingsCapability, mobileInputResumeCapability}
+		return b
+	}
+	params := fmt.Sprintf(`{"target":{"workspaceId":"project","goalObjective":%q},"message":"details","clientMessageId":%q}`, goal, fixtureInputID)
+	status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
+	pending := mobileInputReply{State: "created", ID: fixtureInputID, Session: "s", Branch: "real-branch", Input: "unknown"}
+	revoked := connect(goal)
+	var reads int
+	revoked.historyAuthorize = func(context.Context) error {
+		reads++
+		if reads > 1 {
+			return errMobileControlDenied
+		}
+		return nil
+	}
+	if got := inputTestCall(t, revoked, "session.send_status", status); got != (mobileInputReply{State: "unknown", ID: fixtureInputID}) {
+		t.Fatalf("revoked read exposed a Goal receipt: %+v", got)
+	}
+	if got := inputTestCall(t, connect("Another"), "session.send_status", status); got != pending ||
+		inputTestCall(t, connect(goal), "session.send_status", status) != pending ||
+		inputTestCall(t, connect(goal), "session.send_input", params) != pending {
+		t.Fatalf("a later matching objective replaced the original receipt: %+v", got)
+	}
+}
+
+func TestMobileGoalFirstInputRetriesOnlyProvenNonWrites(t *testing.T) {
+	goal := "Finish the report"
+	store := newMobileInputStore(t.TempDir(), accountTicket{AccountID: "owner", ComputerID: "host", Generation: "1"})
+	nativeID := store.nativeID(uuid.MustParse(fixtureInputID))
+	intent, err := mobileInputIntent(mobileInputTarget{WorkspaceID: "project", GoalObjective: &goal}, "details", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := mobileInputRecord{
+		ID: fixtureInputID, NativeID: nativeID, Intent: intent, Phase: inputCreated,
+		Original: mobileInputTarget{WorkspaceID: "project"}, Target: v4MobileTarget{"s", "real-branch"},
+	}
+	if err := store.save(record); err != nil {
+		t.Fatal(err)
+	}
+	var sends, attempts atomic.Int32
+	var missing atomic.Bool
+	connect := func() *mobileBusiness {
+		b := inputTestBusiness(t, store, func(r mobileInputTestRequest) string {
+			switch r.Method {
+			case "session.methods":
+				return `{"methods":[{"name":"session.goal.get","mutating":false},{"name":"session.goal.set","mutating":true},{"name":"session.goal.pause","mutating":true},{"name":"session.goal.resume","mutating":true}]}`
+			case "session.goal.get":
+				if attempts.Load() >= 2 {
+					t.Error("a committed Goal depended on a later state read")
+				}
+				return `{"branchId":"real-branch","through":4,"goal":null}`
+			case "session.submit", "session.input_lookup":
+				if r.Method == "session.submit" {
+					if sends.Add(1) != 1 {
+						t.Error("the stored input was appended a second time")
+					}
+				} else if missing.Load() {
+					return `{"status":"unknown"}`
+				}
+				return fmt.Sprintf(`{"status":"accepted","event":{"id":"original","type":"input","name":"message","data":{"submission_id":%q}}}`, nativeID)
+			case "session.goal.set":
+				if attempts.Add(1) == 1 {
+					return `{"code":-32000,"data":{"appError":"service_reloading"}}`
+				}
+				return `{"sequence":6}`
+			default:
+				t.Errorf("unexpected Goal request %s", r.Method)
+				return ""
+			}
+		})
+		b.controls = []string{mobileCreateSettingsCapability, mobileInputResumeCapability}
+		return b
+	}
+	params := fmt.Sprintf(`{"target":{"workspaceId":"project","goalObjective":%q},"message":"details","clientMessageId":%q}`, goal, fixtureInputID)
+	status := fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)
+	before := connect()
+	before.inputAuthorize = func(context.Context) error {
+		if saved, err := store.find(nativeID); err == nil && saved.GoalLaunch != nil {
+			return errMobileControlDenied
+		}
+		return nil
+	}
+	unknown := mobileInputReply{State: "unknown", ID: fixtureInputID}
+	pending := mobileInputReply{State: "created", ID: fixtureInputID, Session: "s", Branch: "real-branch", Input: "unknown"}
+	if got := inputTestCall(t, before, "session.send_input", params); got != unknown || sends.Load() != 1 || attempts.Load() != 0 {
+		t.Fatalf("authorization failure dispatched Goal or exposed the session: %+v", got)
+	}
+	if got := inputTestCall(t, connect(), "session.send_status", status); got != pending || attempts.Load() != 0 {
+		t.Fatalf("status started a Goal after authorization failure: %+v", got)
+	}
+	if got := inputTestCall(t, connect(), "session.send_input", params); got != pending || attempts.Load() != 1 {
+		t.Fatalf("definitive rejection lost the original input: %+v", got)
+	}
+	missing.Store(true)
+	if got := inputTestCall(t, connect(), "session.send_input", params); got != pending || sends.Load() != 1 || attempts.Load() != 1 {
+		t.Fatalf("missing lookup replayed a known append: %+v", got)
+	}
+	missing.Store(false)
+	after := connect()
+	after.inputAuthorize = func(context.Context) error {
+		if attempts.Load() >= 2 {
+			return errMobileControlDenied
+		}
+		return nil
+	}
+	if got := inputTestCall(t, after, "session.send_input", params); got != unknown || attempts.Load() != 2 {
+		t.Fatalf("authorization loss exposed the committed Goal: %+v", got)
+	}
+	accepted := inputTestCall(t, connect(), "session.send_status", status)
+	if accepted.State != "accepted" || accepted.Event != "original" ||
+		inputTestCall(t, connect(), "session.send_input", params) != accepted || sends.Load() != 1 || attempts.Load() != 2 {
+		t.Fatalf("lost or repeated committed Goal: %+v", accepted)
+	}
+}
+
+func TestMobileCreationResumesAnAlreadyStartedGoalWithoutTriggeringAgain(t *testing.T) {
+	goal := "Describe the requested change"
+	store := newMobileInputStore(t.TempDir(), accountTicket{AccountID: "owner", ComputerID: "host", Generation: "1"})
+	nativeID := store.nativeID(uuid.MustParse(fixtureInputID))
+	target := mobileInputTarget{WorkspaceID: "project", GoalObjective: &goal}
+	intent, err := mobileInputIntent(target, "details", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := mobileInputRecord{
+		ID: fixtureInputID, NativeID: nativeID, Intent: intent, Phase: inputCreated, GoalRequested: true,
+		Original: mobileInputTarget{WorkspaceID: "project"}, Target: v4MobileTarget{"s", "real-branch"},
+	}
+	if err := store.save(record); err != nil {
+		t.Fatal(err)
+	}
+	var writes atomic.Int32
+	b := inputTestBusiness(t, store, func(req mobileInputTestRequest) string {
+		switch req.Method {
+		case "session.methods":
+			return `{"methods":[{"name":"session.goal.get","mutating":false},{"name":"session.goal.set","mutating":true},{"name":"session.goal.pause","mutating":true},{"name":"session.goal.resume","mutating":true}]}`
+		case "session.goal.get":
+			return fmt.Sprintf(`{"branchId":"real-branch","through":2,"goal":{"objective":%q,"status":{"kind":"active"}}}`, goal)
+		case "session.submit":
+			var submit v4MobileSubmit
+			if json.Unmarshal(req.Params, &submit) != nil || submit.UUID != nativeID.String() || submit.Mode != "queue" || submit.Text != "details" || writes.Add(1) != 1 {
+				t.Errorf("legacy goal lost or duplicated its pending user input: %s", req.Params)
+			}
+			return fmt.Sprintf(`{"event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}}`, nativeID)
+		default:
+			t.Errorf("unexpected request during old goal recovery: %s", req.Method)
+			return ""
+		}
+	})
+	b.controls = []string{mobileCreateSettingsCapability, mobileInputResumeCapability}
+	params := fmt.Sprintf(`{"target":{"workspaceId":"project","goalObjective":%q},"message":"details","clientMessageId":%q}`, goal, fixtureInputID)
+	got := inputTestCall(t, b, "session.send_input", params)
+	if got.State != "accepted" || got.Event != "saved" || inputTestCall(t, b, "session.send_input", params) != got || writes.Load() != 1 {
+		t.Fatalf("legacy goal first input receipt changed: %+v", got)
 	}
 }

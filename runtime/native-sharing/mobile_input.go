@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -249,8 +250,12 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 	}
 	store := b.eligibility != nil && b.eligibility.ClientPolicy.Name == iosStorePolicy
 	canResume := b.control(mobileInputResumeCapability)
-	if store || (!hasFiles && target.WorkspaceID != "") {
-		lock, err := b.input.lockDispatch(ctx)
+	if store || target.GoalObjective != nil || (!hasFiles && target.WorkspaceID != "") {
+		var goalID uuid.UUID
+		if target.GoalObjective != nil {
+			goalID = nativeID
+		}
+		lock, err := b.input.lockDispatch(ctx, goalID)
 		if err != nil {
 			return record.reply(id), nil
 		}
@@ -268,7 +273,8 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		record = prior
 		resumeCreation := prior.Phase == inputCreating && canResume && prior.Launch != nil
 		resumeCreated := prior.Phase == inputCreated && prior.Reason == "" && (canResume || hasFiles)
-		if !resumeCreation && !resumeCreated {
+		resumeGoal := prior.Phase == inputAppendingGoal && prior.GoalLaunch == nil && canResume && target.GoalObjective != nil
+		if !resumeCreation && !resumeCreated && !resumeGoal {
 			resumeFirst := canResume && target.WorkspaceID != ""
 			if prior.Phase == inputSubmitting && resumeFirst && b.active == nil &&
 				(b.inputAuthorize(ctx) != nil || !b.attachCreatedInput(ctx, &record)) {
@@ -408,7 +414,7 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			return mobileInputReply{State: "unknown", ID: record.ID}, nil
 		}
 	}
-	if record.Phase == inputCreated && (record.Target.BranchID == "" || b.active == nil) {
+	if (record.Phase == inputCreated || record.Phase == inputAppendingGoal) && (record.Target.BranchID == "" || b.active == nil) {
 		if !b.attachCreatedInput(ctx, &record) {
 			return record.reply(id), nil
 		}
@@ -429,7 +435,7 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			return record.reply(id), nil
 		}
 	}
-	recovering := resuming && record.Phase == inputSubmitting
+	recovering := resuming && (record.Phase == inputSubmitting || record.Phase == inputAppendingGoal)
 	var user *v4MobileUserInput
 	if hasFiles {
 		user, err = b.attachmentContent(ctx, record.Target, message, attachments)
@@ -445,7 +451,7 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		message = ""
 	}
 	if target.PermissionPreset != "" || target.GoalObjective != nil {
-		if err := b.prepareFirstInput(ctx, &record, target); err != nil {
+		if err := b.prepareFirstInput(ctx, record, target); err != nil {
 			return record.reply(id), nil
 		}
 	}
@@ -454,11 +460,14 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			return b.inputRejected(record, "target_changed"), nil
 		}
 		record.Phase = inputSubmitting
+		if target.GoalObjective != nil && !record.GoalRequested {
+			record.Phase = inputAppendingGoal
+		}
 		if err := b.input.save(record); err != nil {
 			return mobileInputReply{State: "unknown", ID: id}, nil
 		}
 	}
-	return b.submitInput(ctx, record, message, user, recovering), nil
+	return b.submitInput(ctx, record, message, user, target.GoalObjective, recovering), nil
 }
 
 func (b *mobileBusiness) attachCreatedInput(ctx context.Context, record *mobileInputRecord) bool {
@@ -489,11 +498,32 @@ func (b *mobileBusiness) rememberInput(record mobileInputRecord) {
 	}
 }
 
-func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputRecord, text string, user *v4MobileUserInput, recovering bool) mobileInputReply {
+func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputRecord, text string, user *v4MobileUserInput, objective *string, recovering bool) mobileInputReply {
 	lookup := v4MobileInputLookup{record.Target, record.NativeID.String()}
 	var receipt v4MobileInputReceipt
 	mode := "queue"
-	if record.Steer {
+	if record.Phase == inputAppendingGoal {
+		mode = "append"
+		if recovering {
+			if b.historyAuthorize(ctx) != nil {
+				return mobileInputReply{State: "unknown", ID: record.ID}
+			}
+			if b.call(ctx, "session.input_lookup", lookup, &receipt) != nil {
+				return record.reply(record.ID)
+			}
+			if receipt.Status == "accepted" && receipt.matches(record.NativeID) &&
+				(record.Event == "" || record.Event == receipt.Event.ID) {
+				record.Event = receipt.Event.ID
+				return b.acceptInput(ctx, record, objective)
+			}
+			if record.Event != "" || !receipt.absent() {
+				return record.reply(record.ID)
+			}
+			if b.inputAuthorize(ctx) != nil {
+				return mobileInputReply{State: "unknown", ID: record.ID}
+			}
+		}
+	} else if record.Steer {
 		mode = "steer"
 	}
 	input := v4MobileSubmit{v4MobileInputLookup: lookup, Mode: mode, Text: text, User: user, Authorization: b.eligibility.authorization()}
@@ -536,10 +566,70 @@ func (b *mobileBusiness) submitInput(ctx context.Context, record mobileInputReco
 			reply, _ := b.inputReceipt(ctx, record, record.ID)
 			return reply
 		}
-		record.Phase, record.Event = inputAccepted, receipt.Event.ID
-		b.rememberInput(record)
-		_ = b.input.save(record)
+		record.Event = receipt.Event.ID
+		return b.acceptInput(ctx, record, objective)
 	}
+	return record.reply(record.ID)
+}
+
+func (r mobileInputRecord) goalDigest(objective string) string {
+	digest := sha256.Sum256([]byte(r.NativeID.String() + "\x00" + objective))
+	return hex.EncodeToString(digest[:])
+}
+
+func goalNotDispatched(err error) bool {
+	if errors.Is(err, errMobileControlDenied) || errors.Is(err, errMobileControlTarget) {
+		return true
+	}
+	var failure *mobileBackendError
+	if errors.As(err, &failure) {
+		switch failure.Data.Kind {
+		case "invalid_params", "unknown_method", "branch_not_default", "branch_ended", "session_invalid_input", "service_reloading", "input_blocked":
+			return true
+		}
+	}
+	return false
+}
+
+func (b *mobileBusiness) acceptInput(ctx context.Context, record mobileInputRecord, objective *string) mobileInputReply {
+	if record.Phase == inputAppendingGoal {
+		if objective == nil || record.Event == "" || b.input.save(record) != nil {
+			return record.reply(record.ID)
+		}
+		if b.inputAuthorize(ctx) != nil || !b.isCurrentTarget(record.Target) {
+			return mobileInputReply{State: "unknown", ID: record.ID}
+		}
+		state, err := b.readGoal(ctx)
+		if err != nil || state == nil || state.Status != "none" {
+			return record.reply(record.ID)
+		}
+		after, err := strconv.ParseUint(state.Through, 10, 64)
+		if err != nil {
+			return record.reply(record.ID)
+		}
+		record.GoalLaunch = &mobileGoalLaunch{After: after, Digest: record.goalDigest(*objective)}
+		if b.input.save(record) != nil {
+			return record.reply(record.ID)
+		}
+		sequence, err := b.changeGoal(ctx, record.Target, "session.goal.set", *objective)
+		if err != nil || sequence <= after {
+			if goalNotDispatched(err) {
+				record.GoalLaunch = nil
+				_ = b.input.save(record)
+			}
+			if errors.Is(err, errMobileControlDenied) {
+				return mobileInputReply{State: "unknown", ID: record.ID}
+			}
+			return record.reply(record.ID)
+		}
+		record.GoalLaunch = nil
+	}
+	record.Phase = inputAccepted
+	_ = b.input.save(record)
+	if objective != nil && b.inputAuthorize(ctx) != nil {
+		return mobileInputReply{State: "unknown", ID: record.ID}
+	}
+	b.rememberInput(record)
 	return record.reply(record.ID)
 }
 
@@ -590,6 +680,17 @@ func (b *mobileBusiness) sendStatus(ctx context.Context, raw json.RawMessage) (m
 	if err != nil {
 		return mobileInputReply{State: "unknown", ID: params.ID}, nil
 	}
+	if record.GoalLaunch != nil {
+		lock, err := b.input.lockDispatch(ctx, record.NativeID)
+		if err != nil {
+			return mobileInputReply{State: "unknown", ID: params.ID}, nil
+		}
+		defer lock.Unlock()
+		record, err = b.input.find(record.NativeID)
+		if err != nil {
+			return mobileInputReply{State: "unknown", ID: params.ID}, nil
+		}
+	}
 	reply, _ := b.inputReceipt(ctx, record, params.ID)
 	return reply, nil
 }
@@ -598,18 +699,40 @@ func (b *mobileBusiness) inputReceipt(ctx context.Context, record mobileInputRec
 	if err := b.historyAuthorize(ctx); err != nil {
 		return mobileInputReply{State: "unknown", ID: id}, false
 	}
-	if record.Phase == inputSubmitting && record.Target.SessionID != "" && record.Target.BranchID != "" {
+	confirmGoal := record.Phase == inputAppendingGoal && record.GoalLaunch != nil
+	if (record.Phase == inputSubmitting || confirmGoal) && record.Target.SessionID != "" && record.Target.BranchID != "" {
 		var receipt v4MobileInputReceipt
 		err := b.call(ctx, "session.input_lookup", v4MobileInputLookup{record.Target, record.NativeID.String()}, &receipt)
 		var failure *mobileBackendError
 		if errors.As(err, &failure) && failure.Data.Kind == "submission_ambiguous" {
 			return mobileInputReply{State: "conflict", ID: id, Reason: "input_ambiguous"}, false
 		}
-		if err == nil && receipt.Status == "unknown" && receipt.Event.ID == "" &&
-			!receipt.ExecutionAuthorized && receipt.ExecutionRejection == "" {
-			return record.reply(id), true
+		if err == nil && receipt.absent() {
+			return record.reply(id), !confirmGoal
 		}
 		if err == nil && receipt.Status == "accepted" && receipt.matches(record.NativeID) {
+			if confirmGoal {
+				if b.eligibility != nil || record.Event != receipt.Event.ID {
+					return record.reply(id), false
+				}
+				state, err := b.readGoalTarget(ctx, record.Target)
+				if b.historyAuthorize(ctx) != nil {
+					return mobileInputReply{State: "unknown", ID: id}, false
+				}
+				if err != nil || state.Status == "none" {
+					return record.reply(id), false
+				}
+				through, err := strconv.ParseUint(state.Through, 10, 64)
+				if err != nil || through <= record.GoalLaunch.After {
+					return record.reply(id), false
+				}
+				if record.GoalLaunch.Digest != record.goalDigest(state.Text) {
+					record.GoalLaunch, record.Phase = nil, inputGoalDisplaced
+					_ = b.input.save(record)
+					return record.reply(id), false
+				}
+				record.GoalLaunch = nil
+			}
 			if b.eligibility == nil {
 				record.Phase, record.Event = inputAccepted, receipt.Event.ID
 				_ = b.input.save(record)
@@ -640,6 +763,10 @@ func isTerminalExecutionRejection(reason string) bool {
 	}
 }
 
+func (r v4MobileInputReceipt) absent() bool {
+	return r.Status == "unknown" && r.Event.ID == "" && !r.ExecutionAuthorized && r.ExecutionRejection == ""
+}
+
 func (r v4MobileInputReceipt) matches(id uuid.UUID) bool {
 	return r.Event.ID != "" && r.Event.Type == "input" && r.Event.Name == "message" && r.Event.Data.UUID == id.String()
 }
@@ -660,7 +787,7 @@ func (r mobileInputRecord) reply(id string) mobileInputReply {
 		if r.Reason == mobileImportUnknown || r.GoalRequested {
 			result.Input = "unknown"
 		}
-	case inputSubmitting:
+	case inputSubmitting, inputAppendingGoal, inputGoalDisplaced:
 		if r.Original.WorkspaceID != "" && r.Target.SessionID != "" && r.Target.BranchID != "" {
 			result.State, result.Session, result.Branch, result.Input = "created", r.Target.SessionID, r.Target.BranchID, "unknown"
 		}

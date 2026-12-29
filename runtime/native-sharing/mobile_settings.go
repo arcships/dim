@@ -165,6 +165,10 @@ func (b *mobileBusiness) readGoal(ctx context.Context) (*mobileGoalState, error)
 	if len(available) != 0 {
 		return nil, nil
 	}
+	return b.readGoalTarget(ctx, target)
+}
+
+func (b *mobileBusiness) readGoalTarget(ctx context.Context, target v4MobileTarget) (*mobileGoalState, error) {
 	var native struct {
 		BranchID string          `json:"branchId"`
 		Through  json.RawMessage `json:"through"`
@@ -238,23 +242,8 @@ func (b *mobileBusiness) setGoalMode(ctx context.Context, raw json.RawMessage) (
 		}
 		return current, nil
 	}
-	return b.changeGoal(ctx, request.v4MobileTarget, method, request.Objective)
-}
-
-func (b *mobileBusiness) changeGoal(ctx context.Context, target v4MobileTarget, method, objective string) (*mobileGoalState, error) {
-	var params any = target
-	if method == "session.goal.set" {
-		params = struct {
-			v4MobileTarget
-			Objective string `json:"objective"`
-		}{target, objective}
-	}
-	if b.inputAuthorize(ctx) != nil {
-		return nil, errMobileControlDenied
-	}
-	var result json.RawMessage
-	if err := b.callTarget(ctx, target, method, params, &result); err != nil {
-		if errors.Is(err, errMobileControlTarget) {
+	if _, err := b.changeGoal(ctx, request.v4MobileTarget, method, request.Objective); err != nil {
+		if errors.Is(err, errMobileControlDenied) || errors.Is(err, errMobileControlTarget) {
 			return nil, errMobileControlDenied
 		}
 		return nil, errMobileGoalChanged
@@ -263,6 +252,24 @@ func (b *mobileBusiness) changeGoal(ctx context.Context, target v4MobileTarget, 
 		return nil, errMobileControlDenied
 	}
 	return b.readGoal(ctx)
+}
+
+func (b *mobileBusiness) changeGoal(ctx context.Context, target v4MobileTarget, method, objective string) (uint64, error) {
+	var params any = target
+	if method == "session.goal.set" {
+		params = struct {
+			v4MobileTarget
+			Objective string `json:"objective"`
+		}{target, objective}
+	}
+	if b.inputAuthorize(ctx) != nil {
+		return 0, errMobileControlDenied
+	}
+	var result struct {
+		Sequence uint64 `json:"sequence"`
+	}
+	err := b.callTarget(ctx, target, method, params, &result)
+	return result.Sequence, err
 }
 
 const (
@@ -290,7 +297,7 @@ func (b *mobileBusiness) creationPermission(ctx context.Context, cwd string, mod
 	return preview.Policy, nil
 }
 
-func (b *mobileBusiness) prepareFirstInput(ctx context.Context, record *mobileInputRecord, target mobileInputTarget) error {
+func (b *mobileBusiness) prepareFirstInput(ctx context.Context, record mobileInputRecord, target mobileInputTarget) error {
 	if b.inputAuthorize(ctx) != nil || !b.isCurrentTarget(record.Target) {
 		return errMobileControlDenied
 	}
@@ -305,17 +312,11 @@ func (b *mobileBusiness) prepareFirstInput(ctx context.Context, record *mobileIn
 		if err != nil || state == nil {
 			return errMobileGoalChanged
 		}
-		if !record.GoalRequested {
-			if state.Status != "none" || record.Phase != inputCreated {
+		if record.GoalRequested {
+			if state.Status != "active" || state.Text != *target.GoalObjective {
 				return errMobileGoalChanged
 			}
-			record.GoalRequested = true
-			if err := b.input.save(*record); err != nil {
-				return err
-			}
-			state, err = b.changeGoal(ctx, record.Target, "session.goal.set", *target.GoalObjective)
-		}
-		if err != nil || state == nil || state.Status != "active" || state.Text != *target.GoalObjective {
+		} else if state.Status != "none" {
 			return errMobileGoalChanged
 		}
 	}
