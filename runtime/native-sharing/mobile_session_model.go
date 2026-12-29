@@ -11,6 +11,7 @@ import (
 const (
 	mobileModelSelectCapability = "session_set_model_v1"
 	mobileEffortCapability      = "session_reasoning_effort_v1"
+	mobileTierCapability        = "session_service_tier_v1"
 	mobileNativeModelGet        = "session.model.get"
 	mobileNativeModelUpdate     = "session.model.update"
 )
@@ -24,12 +25,13 @@ var (
 
 type mobileModelSelection struct {
 	mobileModelTarget
-	ReasoningEffort string               `json:"reasoningEffort,omitempty"`
-	ServiceTier     string               `json:"serviceTier,omitempty"`
-	EffortControl   *mobileEffortControl `json:"effortControl,omitempty"`
+	ReasoningEffort    string                   `json:"reasoningEffort,omitempty"`
+	ServiceTier        string                   `json:"serviceTier,omitempty"`
+	EffortControl      *mobilePreferenceControl `json:"effortControl,omitempty"`
+	ServiceTierControl *mobilePreferenceControl `json:"serviceTierControl,omitempty"`
 }
 
-type mobileEffortControl struct {
+type mobilePreferenceControl struct {
 	Through uint64   `json:"through"`
 	Options []string `json:"options"`
 }
@@ -49,7 +51,8 @@ func (b *mobileBusiness) adoptedModel(ctx context.Context, target v4MobileTarget
 				Capabilities struct {
 					Reasoning bool `json:"reasoning"`
 				} `json:"capabilities"`
-				Reasoning *mobileReasoning `json:"reasoning"`
+				Reasoning   *mobileReasoning   `json:"reasoning"`
+				ServiceTier *mobileServiceTier `json:"serviceTier"`
 			} `json:"capabilitySnapshot"`
 			Preferences struct {
 				ReasoningEffort string `json:"reasoningEffort"`
@@ -78,10 +81,16 @@ func (b *mobileBusiness) adoptedModel(ctx context.Context, target v4MobileTarget
 	if tier := state.Configuration.Preferences.ServiceTier; mobileServiceTierKnown(tier) {
 		selection.ServiceTier = tier
 	}
-	if snapshot := state.Configuration.Snapshot; b.control(mobileEffortCapability) && snapshot != nil &&
-		snapshot.Capabilities.Reasoning && state.Configuration.Model == model {
-		if choices := snapshot.Reasoning.project(); choices != nil {
-			selection.EffortControl = &mobileEffortControl{*state.Through, choices.Options}
+	if snapshot := state.Configuration.Snapshot; snapshot != nil && state.Configuration.Model == model {
+		if b.control(mobileEffortCapability) && snapshot.Capabilities.Reasoning {
+			if choices := snapshot.Reasoning.project(); choices != nil {
+				selection.EffortControl = &mobilePreferenceControl{*state.Through, choices.Options}
+			}
+		}
+		if b.control(mobileTierCapability) && b.eligibility == nil {
+			if choices := snapshot.ServiceTier.project(); choices != nil {
+				selection.ServiceTierControl = &mobilePreferenceControl{*state.Through, choices.Options}
+			}
 		}
 	}
 	return &selection, nil
@@ -118,14 +127,48 @@ func (b *mobileBusiness) setModel(ctx context.Context, raw json.RawMessage) (mob
 	return mobileModelUpdateReply{OK: err == nil}, err
 }
 
+type mobilePreferenceTarget struct {
+	v4MobileTarget
+	mobileModelTarget
+	ExpectedThrough *uint64 `json:"expectedThrough"`
+}
+
 func (b *mobileBusiness) setEffort(ctx context.Context, raw json.RawMessage) (*mobileModelSelection, error) {
 	var params struct {
-		v4MobileTarget
-		mobileModelTarget
-		ExpectedThrough *uint64 `json:"expectedThrough"`
-		Effort          string  `json:"effort"`
+		mobilePreferenceTarget
+		Effort string `json:"effort"`
 	}
-	if readMobileParams(raw, &params) != nil || params.ExpectedThrough == nil || !mobileReasoningKnown(params.Effort) {
+	if readMobileParams(raw, &params) != nil || !mobileReasoningKnown(params.Effort) {
+		return nil, errMobileDirectoryParams
+	}
+	return b.setPreference(ctx, params.mobilePreferenceTarget, mobileCreatePreferences{ReasoningEffort: params.Effort})
+}
+
+func (b *mobileBusiness) setTier(ctx context.Context, raw json.RawMessage) (*mobileModelSelection, error) {
+	var params struct {
+		mobilePreferenceTarget
+		ServiceTier      json.RawMessage `json:"serviceTier"`
+		ClearServiceTier *bool           `json:"clearServiceTier"`
+	}
+	if readMobileParams(raw, &params) != nil {
+		return nil, errMobileDirectoryParams
+	}
+	var tier string
+	if params.ClearServiceTier != nil {
+		if !*params.ClearServiceTier || len(params.ServiceTier) != 0 {
+			return nil, errMobileDirectoryParams
+		}
+	} else if json.Unmarshal(params.ServiceTier, &tier) != nil || !mobileServiceTierKnown(tier) {
+		return nil, errMobileDirectoryParams
+	}
+	if b.eligibility != nil {
+		return nil, errMobileModelDenied
+	}
+	return b.setPreference(ctx, params.mobilePreferenceTarget, mobileCreatePreferences{ServiceTier: tier})
+}
+
+func (b *mobileBusiness) setPreference(ctx context.Context, params mobilePreferenceTarget, change mobileCreatePreferences) (*mobileModelSelection, error) {
+	if params.ExpectedThrough == nil {
 		return nil, errMobileDirectoryParams
 	}
 	if !b.hasControlTarget(params.v4MobileTarget) || b.inputAuthorize(ctx) != nil ||
@@ -133,11 +176,17 @@ func (b *mobileBusiness) setEffort(ctx context.Context, raw json.RawMessage) (*m
 		return nil, errMobileModelDenied
 	}
 	selected, err := b.adoptedModel(ctx, params.v4MobileTarget, nil)
-	if err != nil || selected == nil || selected.mobileModelTarget != params.mobileModelTarget ||
-		selected.EffortControl == nil || selected.EffortControl.Through != *params.ExpectedThrough {
+	if err != nil || selected == nil || selected.mobileModelTarget != params.mobileModelTarget {
 		return nil, errMobileModelChanged
 	}
-	if !slices.Contains(selected.EffortControl.Options, params.Effort) {
+	control, choice := selected.EffortControl, change.ReasoningEffort
+	if change.ReasoningEffort == "" {
+		control, choice = selected.ServiceTierControl, change.ServiceTier
+	}
+	if control == nil || control.Through != *params.ExpectedThrough {
+		return nil, errMobileModelChanged
+	}
+	if choice != "" && !slices.Contains(control.Options, choice) {
 		return nil, errMobileModelRejected
 	}
 	request := struct {
@@ -146,11 +195,18 @@ func (b *mobileBusiness) setEffort(ctx context.Context, raw json.RawMessage) (*m
 			mobileModelTarget
 			Through uint64 `json:"through"`
 		} `json:"expectedModel"`
-		Preferences mobileCreatePreferences `json:"modelPreferences"`
-	}{v4MobileTarget: params.v4MobileTarget}
+		Preferences any `json:"modelPreferences"`
+	}{v4MobileTarget: params.v4MobileTarget, Preferences: change}
 	request.Expected.mobileModelTarget = params.mobileModelTarget
 	request.Expected.Through = *params.ExpectedThrough
-	request.Preferences.ReasoningEffort = params.Effort
+	if choice == "" {
+		type clear struct {
+			Action string `json:"action"`
+		}
+		request.Preferences = struct {
+			ServiceTier clear `json:"serviceTier"`
+		}{clear{"clear"}}
+	}
 	if b.inputAuthorize(ctx) != nil {
 		return nil, errMobileModelDenied
 	}
@@ -158,7 +214,10 @@ func (b *mobileBusiness) setEffort(ctx context.Context, raw json.RawMessage) (*m
 	if err != nil {
 		return nil, err
 	}
-	if applied.ReasoningEffort != params.Effort || b.inputAuthorize(ctx) != nil {
+	if b.inputAuthorize(ctx) != nil || !b.isCurrentTarget(params.v4MobileTarget) ||
+		change.ReasoningEffort != "" && applied.ReasoningEffort != change.ReasoningEffort ||
+		change.ReasoningEffort == "" && (applied.ReasoningEffort != selected.ReasoningEffort || applied.ServiceTierControl == nil ||
+			change.ServiceTier != "" && applied.ServiceTier != change.ServiceTier) {
 		return nil, errMobileModelUnknown
 	}
 	return applied, nil

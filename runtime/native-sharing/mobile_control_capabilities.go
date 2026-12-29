@@ -13,6 +13,7 @@ var mobileControls = []mobileControl{
 	{capability: mobileInputResumeCapability, native: []string{"session.create.launchId"}, requiresInput: true},
 	{mobileModelSelectCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate}, false, true},
 	{mobileEffortCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate, "session.model.update.expectedModel"}, false, true},
+	{mobileTierCapability, []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate, "session.model.update.expectedModel"}, false, true},
 	{mobileCancelCapability, []string{mobileNativeStop}, false, true},
 	{mobileSteerCapability, []string{"session.submit", "session.input_lookup"}, false, true},
 	{mobileContextUsageCapability, []string{mobileNativeModelGet, "session.methods"}, true, true},
@@ -49,7 +50,7 @@ func negotiateMobileControls(request, features []string, policy *accountIOSPolic
 		if control.capability == mobileForkAnchorCapability && !slices.Contains(request, mobileForkCapability) {
 			continue
 		}
-		if control.capability == mobileEffortCapability && !slices.Contains(request, mobileModelSelectCapability) {
+		if (control.capability == mobileEffortCapability || control.capability == mobileTierCapability) && !slices.Contains(request, mobileModelSelectCapability) {
 			continue
 		}
 		if control.capability == mobileCreateSettingsCapability && !slices.Contains(request, mobileInputResumeCapability) {

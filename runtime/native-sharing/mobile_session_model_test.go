@@ -172,3 +172,93 @@ func TestMobilePermissionPresetUsesTheAttachedBranchAndRechecksReadAccess(t *tes
 		t.Fatalf("attached, authorized permission read failed: %+v, %d access checks", reply, reads)
 	}
 }
+
+func TestMobileServiceTierRequiresAdoptedOptionsAndPreservesReasoning(t *testing.T) {
+	const method = "session.set_service_tier"
+	const target = `"sessionId":"s","branchId":"real-branch","providerId":"p","modelId":"m"`
+	const request = `{` + target + `,"expectedThrough":32,"serviceTier":"default"}`
+	requested := []string{mobileModelSelectCapability, mobileTierCapability}
+	features := []string{mobileModelQuery, mobileNativeModelGet, mobileNativeModelUpdate, "session.model.update.expectedModel"}
+	store := &accountIOSPolicy{Name: iosStorePolicy}
+	writes := 0
+	through := 32
+	tier := `,"serviceTier":"priority"`
+	b := inputTestBusiness(t, mobileInputStore{}, func(r mobileInputTestRequest) string {
+		switch r.Method {
+		case mobileModelQuery:
+			return `{"models":[{"providerId":"p","providerName":"P","model":{"id":"m","name":"M","metadata":{"serviceTier":{"supported":true,"options":["auto"]}}}}]}`
+		case mobileNativeModelGet:
+			return fmt.Sprintf(`{"branchId":"real-branch","through":%d,"configuration":{"model":{"providerId":"p","modelId":"m"},"modelPreferences":{"reasoningEffort":"high"%s},"capabilitySnapshot":{"serviceTier":{"supported":true,"options":["priority","default","unsupported","priority"]}}}}`, through, tier)
+		case mobileNativeModelUpdate:
+			edits := []string{`"default"`, `{"action":"clear"}`, `"priority"`, `{"action":"clear"}`}
+			if writes >= len(edits) {
+				t.Errorf("unexpected service tier write: %s", r.Params)
+				return ""
+			}
+			want := fmt.Sprintf(`{"sessionId":"s","branchId":"real-branch","expectedModel":{"providerId":"p","modelId":"m","through":%d},"modelPreferences":{"serviceTier":%s}}`, through, edits[writes])
+			if string(r.Params) != want {
+				t.Errorf("expected %s, got %s", want, r.Params)
+			}
+			tier = []string{`,"serviceTier":"default"`, `,"serviceTier":"priority"`, `,"serviceTier":"priority"`, ""}[writes]
+			writes++
+			if writes == 3 {
+				return `{"code":-32000,"data":{"appError":"configuration_superseded"}}`
+			}
+			through++
+			return `{"outcome":"adopted"}`
+		}
+		t.Errorf("unexpected native method %s", r.Method)
+		return ""
+	})
+	b.modelQuery = true
+	for _, controls := range [][]string{
+		negotiateMobileControls(requested[:1], features, nil, true),
+		negotiateMobileControls(requested[1:], features, nil, true),
+		negotiateMobileControls(requested, features[:3], nil, true),
+		negotiateMobileControls(requested, features, store, true),
+		negotiateMobileControls(requested, features, nil, false),
+	} {
+		b.controls = controls
+		if reply := callMobileControl(t, b, method, request); reply.Error == nil || reply.Error.Code != -32601 {
+			t.Fatalf("unnegotiated service tier accepted: %+v", reply)
+		}
+	}
+	b.controls = negotiateMobileControls(requested, features, nil, true)
+	selection := callMobileControl(t, b, "model.list", `{"sessionId":"s"}`).Result.(mobileModelList).Selection
+	if selection == nil || selection.EffortControl != nil || selection.ServiceTierControl == nil || selection.ServiceTierControl.Through != 32 || !slices.Equal(selection.ServiceTierControl.Options, []string{"priority", "default"}) {
+		t.Fatalf("tier did not use the attached branch snapshot: %+v", selection)
+	}
+	for _, invalid := range []string{
+		`{"sessionId":"s","branchId":"other","providerId":"p","modelId":"m","expectedThrough":32,"serviceTier":"priority"}`,
+		`{"sessionId":"s","branchId":"real-branch","providerId":"p","modelId":"old","expectedThrough":32,"serviceTier":"default"}`,
+		`{` + target + `,"serviceTier":"priority"}`,
+		`{` + target + `,"expectedThrough":31,"serviceTier":"priority"}`,
+		`{` + target + `,"expectedThrough":32,"serviceTier":"auto"}`,
+		`{` + target + `,"expectedThrough":32,"serviceTier":"unsupported"}`,
+		`{` + target + `,"expectedThrough":32,"serviceTier":"priority","clearServiceTier":true}`,
+		`{` + target + `,"expectedThrough":32,"clearServiceTier":false}`,
+		`{` + target + `,"expectedThrough":32,"serviceTier":null}`,
+		`{` + target + `,"expectedThrough":32}`,
+	} {
+		if reply := callMobileControl(t, b, method, invalid); reply.Error == nil {
+			t.Fatalf("invalid service tier accepted: %s", invalid)
+		}
+	}
+	check := func(body, tier string, through uint64) {
+		t.Helper()
+		reply := callMobileControl(t, b, method, body)
+		got, ok := reply.Result.(*mobileModelSelection)
+		if reply.Error != nil || !ok || got.ServiceTier != tier || got.ReasoningEffort != "high" || got.ServiceTierControl == nil || got.ServiceTierControl.Through != through {
+			t.Fatalf("unexpected preference confirmation: %+v, %+v", got, reply.Error)
+		}
+	}
+	check(request, "default", 33)
+	if reply := callMobileControl(t, b, method, request); reply.Error == nil || reply.Error.Message != errMobileModelChanged.Error() {
+		t.Fatalf("stale snapshot changed tier: %+v", reply)
+	}
+	check(`{`+target+`,"expectedThrough":33,"clearServiceTier":true}`, "priority", 34)
+	if reply := callMobileControl(t, b, method, `{`+target+`,"expectedThrough":34,"serviceTier":"priority"}`); reply.Error == nil || reply.Error.Message != errMobileModelChanged.Error() {
+		t.Fatalf("race with native model change was hidden: %+v", reply)
+	}
+	check(`{`+target+`,"expectedThrough":34,"clearServiceTier":true}`, "", 35)
+}

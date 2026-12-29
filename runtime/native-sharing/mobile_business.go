@@ -211,6 +211,12 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		} else {
 			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
 		}
+	case "session.set_service_tier":
+		if b.control(mobileTierCapability) {
+			reply.Result, err = b.setTier(read, request.Params)
+		} else {
+			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
+		}
 	case "session.set_permission_preset":
 		if b.control(mobilePermissionUpdateCapability) {
 			reply.Result, err = b.setPermissionPreset(read, request.Params)
