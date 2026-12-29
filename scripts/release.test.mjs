@@ -1182,14 +1182,27 @@ test('stages the default plugins beside bin/ in the native archive and the npm p
   const manifest=JSON.parse(readFileSync(path.join(stage,'release-manifest.json')));
   const defaults=JSON.parse(readFileSync(path.join(stage,'default-plugins.json'))).plugins;
   assert.deepEqual(Object.keys(defaults),['plugin-authoring','modality','compat-plugins']);
-  for (const file of ['default-plugins.json','plugins/plugin-authoring/dim-plugin.json','plugins/plugin-authoring/skills/plugin-authoring/SKILL.md']) assert(manifest.files[file],file);
+  for (const file of [
+    'default-plugins.json',
+    'plugins/plugin-authoring/dim-plugin.json',
+    'plugins/plugin-authoring/skills/plugin-authoring/SKILL.md',
+    'plugins/plugin-authoring/skills/plugin-authoring/references/plugin-rules.md',
+    'plugins/plugin-authoring/skills/plugin-authoring/contracts/types/plugin.d.ts',
+    'plugins/plugin-authoring/skills/plugin-authoring/contracts/types/branch-services.d.ts',
+    'plugins/plugin-authoring/skills/plugin-authoring/contracts/types/ui.d.ts',
+    'plugins/plugin-authoring/skills/plugin-authoring/contracts/schemas/dim-plugin.schema.json',
+    'plugins/plugin-authoring/skills/plugin-authoring/contracts/schemas/hooks.schema.json',
+  ]) assert(manifest.files[file],file);
   const packed=run('pack-release.mjs',[stage,path.join(temporary,'packed')]);
   assert.equal(packed.status,0,packed.stderr);
   const packedManifest=JSON.parse(readFileSync(path.join(temporary,'packed/release-manifest.json')));
   const npm=path.join(temporary,'packed',packedManifest.npmPackages[0].file);
   const native=path.join(temporary,'packed',packedManifest.nativeArchives[0].file);
   assert(entries(npm).includes('package/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md'));
+  assert(entries(npm).includes('package/plugins/plugin-authoring/skills/plugin-authoring/contracts/types/branch-services.d.ts'));
+  assert(entries(npm).includes('package/plugins/plugin-authoring/skills/plugin-authoring/contracts/schemas/dim-plugin.schema.json'));
   assert(entries(native).includes(`dimcode-${manifest.platform}/default-plugins.json`));
+  assert(entries(native).includes(`dimcode-${manifest.platform}/plugins/plugin-authoring/skills/plugin-authoring/contracts/types/plugin.d.ts`));
   for (const archive of [native,npm]) {
     for (const name of ['scheduler']) {
       assert.equal(entries(archive).some(file=>file.includes(`/plugins/${name}/`)),false,name);

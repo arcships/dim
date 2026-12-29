@@ -40,6 +40,32 @@ const copy = (source, target) => cpSync(source, target, {
   },
 });
 
+const CONTRACT_TYPES = [
+  'plugin.d.ts',
+  'branch-services.d.ts',
+  'ui.d.ts',
+  'client-protocol.d.ts',
+  'acp.d.ts',
+];
+const CONTRACT_SCHEMAS = [
+  'dim-plugin.schema.json',
+  'hooks.schema.json',
+];
+
+const stagePluginAuthoringContracts = (target) => {
+  const contracts = path.join(target, 'skills/plugin-authoring/contracts');
+  const typesDir = path.join(contracts, 'types');
+  const schemasDir = path.join(contracts, 'schemas');
+  mkdirSync(typesDir, { recursive: true });
+  mkdirSync(schemasDir, { recursive: true });
+  for (const file of CONTRACT_TYPES) {
+    cpSync(path.join(repo, 'npm', file), path.join(typesDir, file));
+  }
+  for (const file of CONTRACT_SCHEMAS) {
+    cpSync(path.join(repo, 'npm/schemas', file), path.join(schemasDir, file));
+  }
+};
+
 const install = (target, name) => {
   const result = spawnSync(npm, ['ci', '--omit=dev', '--ignore-scripts', '--no-bin-links',
     '--no-audit', '--no-fund', '--registry', registry],
@@ -286,6 +312,7 @@ function updateLocked(output, rename) {
       rmSync(partial, { recursive: true, force: true });
       mkdirSync(path.dirname(target), { recursive: true });
       copy(source, partial);
+      if (name === 'plugin-authoring') stagePluginAuthoringContracts(partial);
       if (reusable) {
         const modules = path.join(target, 'node_modules');
         if (existsSync(modules)) {
@@ -333,6 +360,7 @@ function freshStage(destination) {
       const code = existsSync(path.join(source, 'package.json'));
       assert(!code || existsSync(path.join(source, 'package-lock.json')), `${name} has no package-lock.json`);
       copy(source, target);
+      if (name === 'plugin-authoring') stagePluginAuthoringContracts(target);
       if (!code || optionalNames.has(name)) continue;
       install(target, name);
     }

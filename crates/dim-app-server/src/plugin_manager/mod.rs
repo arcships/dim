@@ -22,7 +22,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis_loader::report::{EntryInfo, EntryStatus};
 use rutis_loader::{Loader, LoaderError, Patch, ServiceCatalog};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,8 +107,12 @@ fn decode<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, PluginError>
         .map_err(|error| PluginError::new("invalid_params", error.to_string()))
 }
 
-pub(crate) const METHODS: [&str; 7] = [
+const BRANCH_SERVICES_DTS: &str = include_str!("../../../../npm/branch-services.d.ts");
+const RUNTIME_PACKAGE_JSON: &str = include_str!("../../../../runtime/package.json");
+
+pub(crate) const METHODS: [&str; 8] = [
     "plugin.list",
+    "plugin.services",
     "plugin.install",
     "plugin.enable",
     "plugin.disable",
@@ -177,6 +181,10 @@ impl Manager {
             "plugin.list" => {
                 let Empty {} = decode(params)?;
                 Ok(self.list().await)
+            }
+            "plugin.services" => {
+                let Empty {} = decode(params)?;
+                Ok(self.services().await)
             }
             "plugin.install" => self.install(decode(params)?, &phase, cancel).await,
             "plugin.enable" => self.enable(decode(params)?).await,
@@ -1468,6 +1476,185 @@ impl Manager {
         }
         Value::Array(items)
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessServiceEntry {
+    name: String,
+    providers: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopedServicesReply {
+    process: Vec<ProcessServiceEntry>,
+    session: Vec<String>,
+    branch: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplaceableSlotEntry {
+    slot: String,
+    active: String,
+    status: String,
+    required_provides: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServicesReply {
+    dimcode_version: &'static str,
+    rutis_version: &'static str,
+    services: ScopedServicesReply,
+    builtin_tools: Vec<&'static str>,
+    replaceable_slots: Vec<ReplaceableSlotEntry>,
+}
+
+impl Manager {
+    async fn services_reply(&self) -> ServicesReply {
+        let provided = self.provided_services();
+        let mut service_providers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (slot, services) in &provided {
+            for service in services {
+                service_providers
+                    .entry(service.clone())
+                    .or_default()
+                    .insert(slot.clone());
+            }
+        }
+        let scoped = parse_scoped_services(BRANCH_SERVICES_DTS);
+        let session_services = scoped.get("session").cloned().unwrap_or_default();
+        let branch_services = scoped.get("branch").cloned().unwrap_or_default();
+        let session_set: BTreeSet<&str> = session_services.iter().map(String::as_str).collect();
+        let branch_set: BTreeSet<&str> = branch_services.iter().map(String::as_str).collect();
+
+        let mut process_names: BTreeSet<String> = scoped
+            .get("process")
+            .cloned()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        for service in service_providers.keys() {
+            if !session_set.contains(service.as_str()) && !branch_set.contains(service.as_str()) {
+                process_names.insert(service.clone());
+            }
+        }
+        let process_entries: Vec<ProcessServiceEntry> = process_names
+            .into_iter()
+            .map(|name| {
+                let providers: Vec<String> = service_providers
+                    .remove(&name)
+                    .map(|set| set.into_iter().collect())
+                    .unwrap_or_default();
+                ProcessServiceEntry { name, providers }
+            })
+            .collect();
+
+        let mut builtin_tools: BTreeSet<&str> = dim_agent_capabilities::workspace_tools::TOOL_NAMES
+            .into_iter()
+            .collect();
+        builtin_tools.insert("execute");
+        builtin_tools.insert("run_js");
+
+        let list = self.list().await;
+        let replaceable_slots: Vec<ReplaceableSlotEntry> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item["locked"] != true
+                    && item["candidates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|candidate| {
+                            matches!(candidate["id"].as_str(), Some("builtin" | "default"))
+                        })
+            })
+            .filter_map(|item| {
+                let slot = item["name"].as_str()?.to_owned();
+                let active = item["use"]
+                    .as_str()
+                    .unwrap_or(if item["off"] == true { "off" } else { "-" })
+                    .to_owned();
+                let status = item["status"]
+                    .as_str()
+                    .unwrap_or(if item["off"] == true { "off" } else { "-" })
+                    .to_owned();
+                let required_provides: Vec<String> = item["provides"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                Some(ReplaceableSlotEntry {
+                    slot,
+                    active,
+                    status,
+                    required_provides,
+                })
+            })
+            .collect();
+
+        ServicesReply {
+            dimcode_version: env!("CARGO_PKG_VERSION"),
+            rutis_version: pinned_rutis_version(),
+            services: ScopedServicesReply {
+                process: process_entries,
+                session: session_services,
+                branch: branch_services,
+            },
+            builtin_tools: builtin_tools.into_iter().collect(),
+            replaceable_slots,
+        }
+    }
+
+    async fn services(&self) -> Value {
+        serde_json::to_value(self.services_reply().await).expect("ServicesReply serializes to JSON")
+    }
+}
+
+pub(super) fn pinned_rutis_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let parsed: Value =
+            serde_json::from_str(RUNTIME_PACKAGE_JSON).expect("runtime/package.json is valid");
+        parsed["devDependencies"]["@arcships/rutis"]
+            .as_str()
+            .expect("runtime/package.json pins @arcships/rutis")
+            .to_owned()
+    })
+}
+
+pub(super) fn parse_scoped_services(dts: &str) -> BTreeMap<&'static str, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (header, scope) in [
+        ("export type ProcessServices = {", "process"),
+        ("export type SessionServices = {", "session"),
+        ("export type BranchServices = {", "branch"),
+    ] {
+        let mut names = BTreeSet::new();
+        if let Some(start) = dts.find(header) {
+            for line in dts[start + header.len()..].lines() {
+                let trimmed = line.trim();
+                if trimmed == "}" {
+                    break;
+                }
+                if let Some(name) = trimmed.split(':').next().map(str::trim)
+                    && !name.is_empty()
+                    && !name.starts_with('/')
+                    && !name.starts_with('*')
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        out.insert(scope, names.into_iter().collect());
+    }
+    out
 }
 
 fn catalog_service_name(catalog: &ServiceCatalog, key: &TypeKey) -> Option<String> {

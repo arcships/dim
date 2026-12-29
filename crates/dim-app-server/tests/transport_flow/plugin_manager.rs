@@ -6048,3 +6048,70 @@ async fn git_plugin_installed_with_replace_updates_and_still_rejects_manifest_re
     server.join().await.unwrap();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plugin_services_returns_live_scoped_catalog_tools_and_slots() {
+    let home = home();
+    let config = config(&home);
+    let (server, _, _) = start(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let response = call(&mut client, "plugin.services", json!({})).await;
+    assert_ok(&response);
+    let result = &response["result"];
+    assert!(
+        result["dimcodeVersion"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "{result}"
+    );
+    assert!(
+        result["rutisVersion"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "{result}"
+    );
+    let process = result["services"]["process"].as_array().unwrap();
+    assert!(
+        process.iter().any(|entry| {
+            entry["name"] == "settings"
+                && entry["providers"]
+                    .as_array()
+                    .is_some_and(|providers| !providers.is_empty())
+        }),
+        "{result}"
+    );
+    assert!(
+        result["services"]["session"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "toolRegistry"),
+        "{result}"
+    );
+    assert!(
+        result["services"]["branch"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "agentLoop"),
+        "{result}"
+    );
+    let tools = result["builtinTools"].as_array().unwrap();
+    for expected in ["read", "exec", "execute", "run_js"] {
+        assert!(
+            tools.iter().any(|name| name == expected),
+            "{expected}\n{result}"
+        );
+    }
+    let slots = result["replaceableSlots"].as_array().unwrap();
+    assert!(
+        slots.iter().any(|slot| slot["slot"] == "AutoReview"),
+        "{result}"
+    );
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}

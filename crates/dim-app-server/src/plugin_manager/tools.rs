@@ -32,11 +32,21 @@ impl PluginTools {
     }
 }
 
-const COMMANDS: [(&str, &str, &str); 10] = [
+const COMMANDS: [(&str, &str, &str); 12] = [
     (
         "list",
         "list",
         "Lists plugins by name: native Dim plugins (candidates, active use, off/locked, load status) and any active Codex/Claude compatibility plugins.",
+    ),
+    (
+        "services",
+        "services",
+        "Lists live runtime services by scope (process, session, branch), active providers, built-in tool names, replaceable slots, and exact SDK versions.",
+    ),
+    (
+        "slots",
+        "slots",
+        "Lists replaceable built-in plugin slots, active candidates, and required provides.",
     ),
     (
         "install",
@@ -107,6 +117,7 @@ enum Command {
         force_native: bool,
         allow_git_fallback: bool,
     },
+    Slots,
     Compat {
         method: &'static str,
         params: Value,
@@ -222,6 +233,13 @@ impl Command {
                 force_native: false,
                 allow_git_fallback: false,
             },
+            ("services", []) => Command::Native {
+                method: "plugin.services",
+                params: json!({}),
+                force_native: true,
+                allow_git_fallback: false,
+            },
+            ("slots", []) => Command::Slots,
             ("install", _) => {
                 let mut source = None;
                 let mut reference = None;
@@ -736,12 +754,14 @@ impl Command {
         matches!(
             self,
             Command::Native {
-                method: "plugin.list",
+                method: "plugin.list" | "plugin.services",
                 ..
-            } | Command::Compat {
-                read_only: true,
-                ..
-            } | Command::Help(_)
+            } | Command::Slots
+                | Command::Compat {
+                    read_only: true,
+                    ..
+                }
+                | Command::Help(_)
         )
     }
 }
@@ -942,6 +962,14 @@ impl ToolHandler for Plugin {
                             .map_err(|error| error.to_string()),
                     }
                 }
+                Command::Slots => match self
+                    .operations
+                    .call("plugin.services", json!({}), &cancel)
+                    .await
+                {
+                    Ok(value) => Ok(value["replaceableSlots"].clone()),
+                    Err(error) => Err(error.to_string()),
+                },
                 Command::Config { name, set } => self.operations.config(&name, set, &cancel).await,
                 Command::Help(None) => return Ok(ToolResult::text(commands())),
                 Command::Help(Some(name)) => {
@@ -960,6 +988,13 @@ impl ToolHandler for Plugin {
             })
         })
     }
+}
+
+#[cfg(all(test, unix))]
+pub(super) fn parse_for_test(command: &str) -> Result<bool, ()> {
+    Command::parse(command, ".")
+        .map(|parsed| parsed.read_only())
+        .map_err(|_| ())
 }
 
 impl DynPlugin for PluginTools {

@@ -222,8 +222,12 @@ Commands:
   plugin list                     List plugins by name, the one in use
                                   and its status
   plugin slots [--json]           List replaceable built-in and default slots
+  plugin services [--json]        List live runtime services, tools and slots
+  plugin sdk [--out DIR] [--force] [--json]
+                                  Show or export version-matched types, schemas
+                                  and authoring skill offline
   plugin init DIR [--template tool|slot|ui|pack] [--slot SLOT] [--force]
-                                  Generate a zero-build TypeScript scaffold
+                                  Generate a self-contained plugin scaffold
   plugin check [DIR] [--json]     Validate a local plugin directory offline
   plugin install PATH|GIT_URL [--ref R] [--id ID] [--replace SLOT]
                  [--overwrite] [--no-enable]

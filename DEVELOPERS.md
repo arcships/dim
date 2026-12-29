@@ -42,20 +42,20 @@ Both **Dim itself** (inside a user session) and **third-party coding agents** (C
      - [Declarative & compat packs](runtime/plugins/plugin-authoring/skills/plugin-authoring/references/declarative-and-compat.md)
      - [Runtime plugins & Web UI](runtime/plugins/plugin-authoring/skills/plugin-authoring/references/runtime-plugins-and-ui.md)
      - [Built-in slot replacement (advanced)](runtime/plugins/plugin-authoring/skills/plugin-authoring/references/slot-replacement.md)
-   - Inspect exact types and JSON Schemas from the installed `dimcode` package (`node_modules/dimcode/` or `$(npm root -g)/dimcode/`): `plugin.d.ts`, `branch-services.d.ts`, `ui.d.ts`, `schemas/dim-plugin.schema.json`, `schemas/hooks.schema.json`.
+   - Inspect or export version-matched `.d.ts` declarations, JSON Schemas, and skill references directly from any installed `dimcode` binary (`dimcode plugin sdk --json` or `dimcode plugin sdk --out <dir>`). Release archives also stage matching contracts under `plugins/plugin-authoring/skills/plugin-authoring/contracts/`.
 2. **Scaffold, validate, and test in an isolated `DIMCODE_HOME`** (never touch `~/.dimcode`):
 
 ```sh
 export DIMCODE_HOME=/tmp/dim-dev-home
-dimcode plugin init ./hello-tool --template tool   # templates: tool | ui | pack | slot
+dimcode plugin init ./hello-tool --template tool   # writes .dimcode/sdk/ + AGENTS.md + tsconfig paths
 cd ./hello-tool && npm install
-dimcode plugin check . --json                      # static manifest, scope, hook, UI & version checks
+npx tsc --noEmit && dimcode plugin check . --json  # offline type, manifest, scope, hook & UI checks
 dimcode plugin install "$PWD"
 dimcode plugin list
 ```
 
 3. **Debug at runtime without source code:**
-   - Inspect live plugins, compat translation, and replaceable slots: `dimcode plugin list`, `dimcode plugin inspect <path|id> --json`, `dimcode plugin slots --json`.
+   - Inspect live services, built-in tools, replaceable slots, and compat translation: `dimcode plugin services --json`, `dimcode plugin slots --json`, `dimcode plugin inspect <path|id> --json`, `dimcode plugin list` (inside a session, Dim can also call `plugin` tool `services` and `slots`).
    - Edit and hot-reload: `dimcode plugin reload <name>`.
    - Smoke-test a single non-interactive turn: `dimcode --home /tmp/dim-dev-home --model-config /abs/path/model.json --prompt "..."`.
    - Read plugin `console.warn` / `console.error` output and daemon diagnostics in **`$DIMCODE_HOME/rust/daemon.log`**.

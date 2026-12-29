@@ -117,6 +117,9 @@ pub(super) fn description(code: &str) -> &'static str {
 }
 
 pub(super) fn reply(method: &str, mut value: Value) -> Value {
+    if method == "plugin.services" {
+        return value;
+    }
     if method == "plugin.list" {
         if let Value::Array(items) = &mut value {
             for item in items {

@@ -380,6 +380,7 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "mcp.auth.cancel",
     "mcp.auth.logout",
     "plugin.list",
+    "plugin.services",
     "plugin.install",
     "plugin.enable",
     "plugin.disable",

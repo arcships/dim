@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "Use plugin list | slots [--json] | init <dir> [--template tool|slot|ui|pack] [--slot <SLOT>] [--force] | check [dir] [--json] | inspect <path|id> [--json] | install <path|git-url|owner/repo|item@marketplace> [--ref R] [--id ID] [--replace SLOT] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--overwrite] [--no-enable] | enable <name> [--use ID|builtin|default] [--native|--compat] | disable <name> [--native|--compat] | reload <name> [--native|--compat] | update <id|name> [--ref R] [--native|--compat] | check-update [name] | remove <id|name> [--native|--compat] | marketplace <add|list|upgrade|remove|items|info|install> ...";
+const USAGE: &str = "Use plugin list | slots [--json] | services [--json] | sdk [--out DIR] [--force] [--json] | init <dir> [--template tool|slot|ui|pack] [--slot <SLOT>] [--force] | check [dir] [--json] | inspect <path|id> [--json] | install <path|git-url|owner/repo|item@marketplace> [--ref R] [--id ID] [--replace SLOT] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--overwrite] [--no-enable] | enable <name> [--use ID|builtin|default] [--native|--compat] | disable <name> [--native|--compat] | reload <name> [--native|--compat] | update <id|name> [--ref R] [--native|--compat] | check-update [name] | remove <id|name> [--native|--compat] | marketplace <add|list|upgrade|remove|items|info|install> ...";
 const MARKETPLACE_USAGE: &str = "Use plugin marketplace add <path|git-url|owner/repo> [--name N] [--ref R] | list | upgrade [name] | remove <name> | items [marketplace] [--query Q] [--category C] | info <item@marketplace> | install <item@marketplace> [--skill S ...] [--overwrite] [--no-enable]";
 
 const COMPAT_READY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -115,6 +115,8 @@ pub(crate) fn parse(
     match command.as_str() {
         "list" if rest.is_empty() => Ok(("plugin.list".into(), json!({}))),
         "slots" => plugin_dev::parse_slots(rest),
+        "services" => plugin_dev::parse_services(rest),
+        "sdk" => plugin_dev::parse_sdk(rest),
         "init" => plugin_dev::parse_init(rest),
         "check" => plugin_dev::parse_check(rest),
         "inspect" => parse_inspect(rest),
@@ -759,7 +761,7 @@ fn compat_owns(compat_list: &Value, target: &str) -> bool {
 }
 
 pub(crate) fn is_offline(method: &str) -> bool {
-    matches!(method, "plugin.init" | "plugin.check")
+    matches!(method, "plugin.init" | "plugin.check" | "plugin.sdk")
 }
 
 pub(crate) fn run_offline(method: &str, params: &Value, json_flag: bool) -> Result<i32> {
@@ -770,6 +772,7 @@ pub(crate) fn run_offline(method: &str, params: &Value, json_flag: bool) -> Resu
     match method {
         "plugin.init" => plugin_dev::run_init(&params),
         "plugin.check" => plugin_dev::run_check(&params),
+        "plugin.sdk" => plugin_dev::run_sdk(&params),
         _ => Err(USAGE.into()),
     }
 }
@@ -793,6 +796,11 @@ pub(crate) async fn run(client: &mut Client, method: &str, mut params: Value) ->
     if method == "plugin.slots" {
         let native = send_rpc(client, "plugin.list", json!({})).await?;
         return plugin_dev::print_slots(&native, json_out);
+    }
+
+    if method == "plugin.services" {
+        let services = send_rpc(client, "plugin.services", json!({})).await?;
+        return plugin_dev::print_services(&services, json_out);
     }
 
     if method == "plugin.inspect" {
@@ -3002,6 +3010,18 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         let cases = [
             (vec!["list"], "plugin.list", json!({})),
+            (vec!["services"], "plugin.services", json!({})),
+            (
+                vec!["services", "--json"],
+                "plugin.services",
+                json!({"__json": true}),
+            ),
+            (vec!["sdk"], "plugin.sdk", json!({"force": false})),
+            (
+                vec!["sdk", "--out", "./sdk", "--force", "--json"],
+                "plugin.sdk",
+                json!({"out": "./sdk", "force": true, "__json": true}),
+            ),
             (
                 vec!["install", "x", "--no-enable", "--id", "y"],
                 "plugin.install",

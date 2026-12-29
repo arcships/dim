@@ -35,6 +35,19 @@ fn plugin_init_and_check_run_offline_without_starting_a_daemon() {
             && init_stdout.contains("--replace AutoReview"),
         "{init_stdout}"
     );
+    assert!(target.join("AGENTS.md").is_file());
+    assert!(target.join(".dimcode/sdk/types/plugin.d.ts").is_file());
+    assert!(
+        target
+            .join(".dimcode/sdk/types/branch-services.d.ts")
+            .is_file()
+    );
+    assert!(
+        target
+            .join(".dimcode/sdk/schemas/dim-plugin.schema.json")
+            .is_file()
+    );
+    assert!(target.join(".dimcode/sdk/SKILL.md").is_file());
     assert!(!home.0.join("rust/daemon.sock").exists());
 
     let non_empty = home
@@ -378,4 +391,153 @@ fn plugin_slots_install_replace_overwrite_and_runtime_aliases_flow() {
             "{stdout}"
         );
     }
+}
+
+#[test]
+fn plugin_sdk_runs_offline_and_exports_contracts() {
+    let home = Home::new();
+    let summary = home
+        .command()
+        .args(["plugin", "sdk", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        summary.status.success(),
+        "{}",
+        String::from_utf8_lossy(&summary.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&summary.stdout).unwrap();
+    assert_eq!(parsed["daemonLogRelativePath"], "rust/daemon.log");
+    assert!(
+        parsed["contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|path| path == "types/plugin.d.ts"),
+        "{parsed}"
+    );
+    assert!(
+        parsed["services"]["session"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "toolRegistry"),
+        "{parsed}"
+    );
+    assert!(!home.0.join("rust/daemon.sock").exists());
+
+    let out = home.0.join("exported-sdk");
+    let out_str = out.to_str().unwrap();
+    let export = home
+        .command()
+        .args(["plugin", "sdk", "--out", out_str, "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        export.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    assert!(out.join("types/plugin.d.ts").is_file());
+    assert!(out.join("types/branch-services.d.ts").is_file());
+    assert!(out.join("schemas/dim-plugin.schema.json").is_file());
+    assert!(out.join("SKILL.md").is_file());
+    assert!(out.join("references/plugin-rules.md").is_file());
+
+    let conflict = home
+        .command()
+        .args(["plugin", "sdk", "--out", out_str])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("pass --force to overwrite"),
+        "{}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+
+    let forced = home
+        .command()
+        .args(["plugin", "sdk", "--out", out_str, "--force"])
+        .output()
+        .unwrap();
+    assert!(
+        forced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert!(!home.0.join("rust/daemon.sock").exists());
+}
+
+#[test]
+fn plugin_services_formats_text_and_json_reports() {
+    let home = Home::new();
+    let payload = json!({
+        "dimcodeVersion": "0.1.0-test",
+        "rutisVersion": "0.26.0",
+        "services": {
+            "process": [
+                { "name": "partRegistry", "providers": ["PartRegistry"] },
+                { "name": "settings", "providers": ["Settings"] }
+            ],
+            "session": ["toolRegistry", "sessionMethods"],
+            "branch": ["agentLoop", "timeline"]
+        },
+        "builtinTools": ["exec", "read", "run_js"],
+        "replaceableSlots": [{
+            "slot": "CodeMode",
+            "active": "builtin",
+            "status": "running",
+            "requiredProvides": ["codeModeSlots"]
+        }]
+    });
+
+    let daemon_payload = payload.clone();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&["plugin.services"]);
+        let req = wire.read("plugin.services");
+        wire.reply(&req, daemon_payload);
+    });
+    let text = home
+        .command()
+        .args(["plugin", "services"])
+        .output()
+        .unwrap();
+    daemon.join().unwrap();
+    assert!(
+        text.status.success(),
+        "{}",
+        String::from_utf8_lossy(&text.stderr)
+    );
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        stdout.contains("Dim 0.1.0-test (@arcships/rutis 0.26.0)"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("settings  [Settings]"), "{stdout}");
+    assert!(stdout.contains("toolRegistry, sessionMethods"), "{stdout}");
+    assert!(stdout.contains("agentLoop, timeline"), "{stdout}");
+    assert!(stdout.contains("CodeMode"), "{stdout}");
+    assert!(stdout.contains("codeModeSlots"), "{stdout}");
+
+    let _ = fs::remove_file(home.0.join("rust/daemon.sock"));
+    let daemon_payload = payload.clone();
+    let daemon = home.daemon(move |wire| {
+        wire.hello(&["plugin.services"]);
+        let req = wire.read("plugin.services");
+        wire.reply(&req, daemon_payload);
+    });
+    let json_out = home
+        .command()
+        .args(["plugin", "services", "--json"])
+        .output()
+        .unwrap();
+    daemon.join().unwrap();
+    assert!(
+        json_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed, payload);
 }

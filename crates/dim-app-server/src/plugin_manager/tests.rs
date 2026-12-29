@@ -216,3 +216,27 @@ fn row_value_forwards_provides_when_non_empty() {
     let emitted = row_value("sample", "sample", dir, &with_provides, json!({}));
     assert_eq!(emitted.get("provides"), Some(&Value::Object(provides)));
 }
+
+#[test]
+fn parse_scoped_services_covers_process_session_and_branch_catalogs() {
+    let scoped = parse_scoped_services(BRANCH_SERVICES_DTS);
+    assert!(scoped["process"].iter().any(|name| name == "partRegistry"));
+    assert!(scoped["process"].iter().any(|name| name == "settings"));
+    assert!(scoped["process"].iter().any(|name| name == "pluginFiles"));
+    assert!(scoped["session"].iter().any(|name| name == "toolRegistry"));
+    assert!(
+        scoped["session"]
+            .iter()
+            .any(|name| name == "sessionMethods")
+    );
+    assert!(scoped["branch"].iter().any(|name| name == "agentLoop"));
+    assert!(!pinned_rutis_version().is_empty());
+}
+
+#[test]
+fn plugin_tool_services_and_slots_commands_are_read_only() {
+    let services = tools::parse_for_test("services").unwrap();
+    assert!(services);
+    let slots = tools::parse_for_test("slots").unwrap();
+    assert!(slots);
+}
