@@ -33,7 +33,13 @@ var mobileSessionTools = []mobileParityMethod{
 	{"session.files.changes", "session.files.changes", false},
 	{"session.input.pending", "session.input.pending", false},
 	{"session.input.withdraw", "session.input.withdraw", true},
+	{"session.input.steer", "session.input.withdraw", true},
 	{"session.context.compact", "session.context.compact", true},
+}
+
+func (b *mobileBusiness) sessionToolAvailable(method mobileParityMethod, inventory []mobileSessionMethod) bool {
+	return slices.Contains(inventory, mobileSessionMethod{method.native, method.mutating}) &&
+		(method.wire != "session.input.steer" || b.control(mobileSteerCapability) && slices.Contains(inventory, mobileSessionMethod{"session.sources", false}))
 }
 
 func (b *mobileBusiness) parity(ctx context.Context, request mobileRequest) (result any, err error) {
@@ -66,7 +72,7 @@ func (b *mobileBusiness) parity(ctx context.Context, request mobileRequest) (res
 					Methods []string `json:"methods"`
 				}{Methods: []string{}}
 				for _, method := range mobileSessionTools {
-					if slices.Contains(inventory, mobileSessionMethod{method.native, method.mutating}) {
+					if b.sessionToolAvailable(method, inventory) {
 						output.Methods = append(output.Methods, method.wire)
 					}
 				}
@@ -119,7 +125,7 @@ func (b *mobileBusiness) sessionTool(ctx context.Context, method mobileParityMet
 	if err != nil {
 		return nil, err
 	}
-	if !slices.Contains(inventory, mobileSessionMethod{method.native, method.mutating}) {
+	if !b.sessionToolAvailable(method, inventory) {
 		return nil, errMobileMethodUnavailable
 	}
 	ref := mobileSessionRef{p.SessionID}
@@ -168,7 +174,7 @@ func (b *mobileBusiness) sessionTool(ctx context.Context, method mobileParityMet
 		}
 		return reply, err
 	case "session.input.pending", "session.input.withdraw":
-		return b.queueOperation(ctx, method.native, p)
+		return b.queueOperation(ctx, method.wire, p)
 	case "session.context.compact":
 		var reply struct {
 			Status string `json:"status"`
@@ -191,41 +197,89 @@ type mobileHeldInput struct {
 	Withdrawable bool   `json:"withdrawable"`
 }
 
+type mobileQueuePage struct {
+	Branch  string  `json:"branchId"`
+	Through *uint64 `json:"through"`
+	Inputs  []struct {
+		ID           string             `json:"inputId"`
+		Sequence     uint64             `json:"sequence"`
+		Mode         string             `json:"mode"`
+		Applied      bool               `json:"applied"`
+		User         *v4MobileUserInput `json:"user"`
+		HasRawBlocks *bool              `json:"hasRawBlocks"`
+		References   []json.RawMessage  `json:"references"`
+	} `json:"inputs"`
+	Next json.RawMessage `json:"next"`
+}
+
+type mobileQueueReply struct {
+	Inputs []mobileHeldInput `json:"inputs"`
+	More   bool              `json:"more"`
+	Status string            `json:"status,omitempty"`
+}
+
 func (b *mobileBusiness) queueOperation(ctx context.Context, method string, p mobileSessionToolRequest) (any, error) {
-	var pending struct {
-		Branch string `json:"branchId"`
-		Inputs []struct {
-			ID           string             `json:"inputId"`
-			Mode         string             `json:"mode"`
-			Applied      bool               `json:"applied"`
-			User         *v4MobileUserInput `json:"user"`
-			HasRawBlocks *bool              `json:"hasRawBlocks"`
-			References   []json.RawMessage  `json:"references"`
-		} `json:"inputs"`
-		Next json.RawMessage `json:"next"`
+	list := method == "session.input.pending"
+	if !list && p.InputID == "" {
+		return nil, errMobileDirectoryParams
 	}
 	query := struct {
 		v4MobileTarget
-		IncludeBlockPresence bool `json:"includeBlockPresence,omitempty"`
-	}{p.v4MobileTarget, b.queueBlocks && method == "session.input.pending"}
-	if err := b.call(ctx, "session.input.pending", query, &pending); err != nil || pending.Branch != p.BranchID {
-		return nil, errMobileQueueChanged
-	}
-	owned := make(map[string]*mobileInputRecord)
-	for _, row := range pending.Inputs {
-		if row.Mode == "queue" && !row.Applied && row.User != nil {
-			owned[row.ID] = nil
+		IncludeBlockPresence bool            `json:"includeBlockPresence,omitempty"`
+		Through              *uint64         `json:"through,omitempty"`
+		After                json.RawMessage `json:"after,omitempty"`
+	}{v4MobileTarget: p.v4MobileTarget, IncludeBlockPresence: b.queueBlocks && list}
+	reply := mobileQueueReply{Inputs: []mobileHeldInput{}}
+	var size int
+	for page := 0; ; page++ {
+		var pending mobileQueuePage
+		if err := b.call(ctx, "session.input.pending", query, &pending); err != nil || pending.Branch != p.BranchID ||
+			query.Through != nil && (pending.Through == nil || *pending.Through != *query.Through) {
+			return nil, errMobileQueueChanged
 		}
-	}
-	if b.input != nil && len(owned) != 0 {
-		b.input.markOwnedQueued(ctx, p.v4MobileTarget, owned)
-	}
-	if method == "session.input.pending" {
-		held := make([]mobileHeldInput, 0, len(owned))
+		owned := make(map[string]*mobileInputRecord)
+		for _, row := range pending.Inputs {
+			if row.Mode == "queue" && !row.Applied && row.User != nil && (list || p.InputID == row.ID) {
+				owned[row.ID] = nil
+			}
+		}
+		if list && p.InputID != "" && page == 0 {
+			owned[p.InputID] = nil
+		}
+		if b.input != nil && len(owned) != 0 {
+			b.input.markOwnedQueued(ctx, p.v4MobileTarget, owned)
+		}
+		if list && page == 0 && owned[p.InputID] != nil {
+			reply.Status = b.queueResolution(ctx, p, pending.Through)
+		}
 		for _, row := range pending.Inputs {
 			receipt := owned[row.ID]
-			if receipt == nil {
+			if receipt == nil || row.Mode != "queue" || row.Applied || row.User == nil {
 				continue
+			}
+			if !list {
+				var result struct {
+					Status string `json:"status"`
+				}
+				params := struct {
+					v4MobileTarget
+					InputID       string `json:"inputId"`
+					SteerSequence uint64 `json:"steerSequence,omitempty"`
+				}{v4MobileTarget: p.v4MobileTarget, InputID: p.InputID}
+				if method == "session.input.steer" {
+					if row.Sequence == 0 {
+						return nil, errMobileQueueChanged
+					}
+					params.SteerSequence = row.Sequence
+				}
+				if b.inputAuthorize(ctx) != nil {
+					return nil, errMobileControlDenied
+				}
+				err := b.callTarget(ctx, p.v4MobileTarget, "session.input.withdraw", params, &result)
+				if errors.Is(err, errMobileControlTarget) {
+					return nil, errMobileQueueChanged
+				}
+				return result, err
 			}
 			var text []string
 			for _, block := range row.User.Content {
@@ -234,32 +288,61 @@ func (b *mobileBusiness) queueOperation(ctx context.Context, method string, p mo
 				}
 			}
 			item := mobileHeldInput{ID: row.ID, Text: strings.Join(text, "\n"), Withdrawable: true}
-			if query.IncludeBlockPresence && row.HasRawBlocks != nil && !*row.HasRawBlocks && len(row.References) == 0 &&
-				len(row.User.Content) == 1 && strings.TrimSpace(item.Text) != "" {
+			if query.IncludeBlockPresence && row.HasRawBlocks != nil && !*row.HasRawBlocks && len(row.References) == 0 && len(row.User.Content) == 1 && strings.TrimSpace(item.Text) != "" {
 				intent, err := mobileInputIntent(receipt.Original, item.Text, nil, false)
 				item.Recallable = err == nil && intent == receipt.Intent
 			}
-			held = append(held, item)
+			size += len(item.Text)
+			if len(reply.Inputs) > 0 && size > 512<<10 {
+				reply.More = true
+				return reply, nil
+			}
+			reply.Inputs = append(reply.Inputs, item)
 		}
-		return struct {
-			Inputs []mobileHeldInput `json:"inputs"`
-			More   bool              `json:"more"`
-		}{held, len(pending.Next) > 0 && string(pending.Next) != "null"}, nil
-	}
-	if method == "session.input.withdraw" && owned[p.InputID] != nil {
-		var reply struct {
-			Status string `json:"status"`
+		if len(pending.Next) == 0 || string(pending.Next) == "null" {
+			break
 		}
-		err := b.callTarget(ctx, p.v4MobileTarget, method, struct {
-			v4MobileTarget
-			InputID string `json:"inputId"`
-		}{p.v4MobileTarget, p.InputID}, &reply)
-		if errors.Is(err, errMobileControlTarget) {
+		if pending.Through == nil || string(query.After) == string(pending.Next) {
 			return nil, errMobileQueueChanged
 		}
-		return reply, err
+		if page >= 31 {
+			reply.More = true
+			break
+		}
+		query.After, query.Through = pending.Next, pending.Through
 	}
-	return nil, errMobileQueueChanged
+	if !list {
+		return nil, errMobileQueueChanged
+	}
+	return reply, nil
+}
+
+func (b *mobileBusiness) queueResolution(ctx context.Context, p mobileSessionToolRequest, through *uint64) string {
+	params := v4MobileHistoryParams{LatestTurn: true, v4MobileTarget: p.v4MobileTarget, Through: through, Limit: mobileHistoryReadLimit}
+	for page := 0; page < 8; page++ {
+		var history v4MobilePage
+		if b.readHistory(ctx, params, &history) != nil {
+			return ""
+		}
+		for _, fact := range slices.Backward(history.Items) {
+			if fact.InputID == p.InputID {
+				switch fact.Kind {
+				case "input_removed":
+					return "deleted"
+				case "input_consumed":
+					return "consumed"
+				}
+			}
+			if fact.ID == p.InputID {
+				return ""
+			}
+		}
+		if history.NextBefore == nil || *history.NextBefore <= 1 || *history.Done && !params.LatestTurn {
+			return ""
+		}
+		params.LatestTurn, params.Before, params.Through = false, history.NextBefore, history.Through
+	}
+	return ""
 }
 
 func (s mobileInputStore) markOwnedQueued(ctx context.Context, target v4MobileTarget, ids map[string]*mobileInputRecord) {

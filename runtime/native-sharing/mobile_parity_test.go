@@ -205,3 +205,98 @@ func TestMobileQueueRecallOnlyForAnUnchangedPlainInput(t *testing.T) {
 		})
 	}
 }
+
+func TestMobileQueueRecoversAResolvedInputAndPromotesOnlyItsOriginalSequence(t *testing.T) {
+	store := newMobileInputStore(t.TempDir(), accountTicket{AuthorizedClientID: "phone"})
+	id, err := store.operationID(fixtureInputID, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.save(mobileInputRecord{ID: fixtureInputID, NativeID: id, Intent: "intent", Phase: inputAccepted, Event: "mine", Target: v4MobileTarget{"s", "real-branch"}}); err != nil {
+		t.Fatal(err)
+	}
+	var writes, histories int
+	var settled string
+	b := inputTestBusiness(t, store, func(req mobileInputTestRequest) string {
+		switch req.Method {
+		case "session.methods":
+			return `{"methods":[{"name":"session.input.pending","mutating":false},{"name":"session.sources","mutating":false},{"name":"session.input.withdraw","mutating":true}]}`
+		case "session.input.pending":
+			if settled != "" {
+				return `{"branchId":"real-branch","through":10,"inputs":[]}`
+			}
+			if !strings.Contains(string(req.Params), `"after"`) {
+				return `{"branchId":"real-branch","through":8,"next":{"binding":"original","keys":[]},"inputs":[{"inputId":"other","sequence":2,"mode":"queue","user":{"content":[{"type":"text","text":"not mine"}]}}]}`
+			}
+			if !strings.Contains(string(req.Params), `"through":8`) || !strings.Contains(string(req.Params), `"binding":"original"`) {
+				t.Errorf("unbound queue page %s", req.Params)
+			}
+			return `{"branchId":"real-branch","through":8,"inputs":[{"inputId":"mine","sequence":4,"mode":"queue","user":{"content":[{"type":"text","text":"original"}]}}]}`
+		case "session.input.withdraw":
+			writes++
+			if !strings.Contains(string(req.Params), `"steerSequence":4`) || !strings.Contains(string(req.Params), `"inputId":"mine"`) || strings.Contains(string(req.Params), `"steer":`) {
+				t.Errorf("wrong promotion %s", req.Params)
+			}
+			return `{"status":"deleted","sequence":9}`
+		case "session.history":
+			histories++
+			if !strings.Contains(string(req.Params), `"through":10`) {
+				t.Errorf("unbound history %s", req.Params)
+			}
+			if !strings.Contains(string(req.Params), `"before":10`) {
+				if !strings.Contains(string(req.Params), `"latestTurn":true`) {
+					t.Errorf("must start from latest turn %s", req.Params)
+				}
+				return `{"through":10,"nextAfter":10,"nextBefore":10,"done":true,"events":[]}`
+			}
+			if strings.Contains(string(req.Params), `"latestTurn":true`) {
+				t.Errorf("must read earlier turns %s", req.Params)
+			}
+			return `{"through":10,"nextAfter":9,"done":true,"events":[{"id":"terminal","sequence":9,"create_at":1720000000003,"type":"input","name":"` + settled + `","data":{"input_id":"mine"}}]}`
+		default:
+			t.Errorf("unexpected method %s", req.Method)
+			return ""
+		}
+	})
+	b.controls = []string{mobileSessionToolsCapability}
+	call := func(method, id string) mobileResponse {
+		return b.respond(t.Context(), mobileRequest{Method: method, Params: json.RawMessage(`{"sessionId":"s","branchId":"real-branch","inputId":"` + id + `"}`)})
+	}
+	list := call("session.input.pending", "")
+	if list.Error != nil || !slices.Equal(list.Result.(mobileQueueReply).Inputs, []mobileHeldInput{{ID: "mine", Text: "original", Withdrawable: true}}) {
+		t.Fatalf("wrong second page %+v", list)
+	}
+	advertised := func() bool {
+		reply := b.respond(t.Context(), mobileRequest{Method: "session.tools", Params: json.RawMessage(`{"sessionId":"s","branchId":"real-branch"}`)})
+		data, err := json.Marshal(reply.Result)
+		if reply.Error != nil || err != nil {
+			t.Fatalf("tool inventory: %v %v", reply.Error, err)
+		}
+		return strings.Contains(string(data), `"session.input.steer"`)
+	}
+	if advertised() || call("session.input.steer", "mine").Error == nil {
+		t.Fatal("promotion without steer capability")
+	}
+	b.controls = append(b.controls, mobileSteerCapability)
+	if !advertised() {
+		t.Fatal("missing negotiated promotion")
+	}
+	if reply := call("session.input.steer", "other"); reply.Error == nil {
+		t.Fatal("another device was able to promote")
+	}
+	if reply := call("session.input.steer", "mine"); reply.Error != nil {
+		t.Fatal(reply.Error)
+	}
+	for _, outcome := range []string{"deleted", "consumed"} {
+		settled = outcome
+		if reply := call("session.input.pending", "mine"); reply.Error != nil || reply.Result.(mobileQueueReply).Status != outcome {
+			t.Fatalf("unrecovered result %+v", reply)
+		}
+		if reply := call("session.input.pending", "other"); reply.Error != nil || reply.Result.(mobileQueueReply).Status != "" {
+			t.Fatal("exposed non-owned state")
+		}
+	}
+	if writes != 1 || histories != 4 {
+		t.Fatalf("writes=%d histories=%d", writes, histories)
+	}
+}
