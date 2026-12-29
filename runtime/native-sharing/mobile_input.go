@@ -205,11 +205,7 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 	return b.submitPhoneInput(ctx, params.ID, target, *params.Message, params.Attachments, false)
 }
 
-func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target mobileInputTarget, message string, attachments []mobileInputAttachment, steer bool) (mobileInputReply, error) {
-	nativeID, err := b.input.operationID(id, steer)
-	if err != nil {
-		return mobileInputReply{}, err
-	}
+func mobileInputIntent(target mobileInputTarget, message string, attachments []mobileInputAttachment, steer bool) (string, error) {
 	wire, err := json.Marshal(struct {
 		Target      mobileInputTarget
 		Message     string
@@ -217,11 +213,23 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		Steer       bool                    `json:",omitempty"`
 	}{target, message, attachments, steer})
 	if err != nil {
-		return mobileInputReply{}, err
+		return "", err
 	}
 	intent := sha256.Sum256(wire)
+	return hex.EncodeToString(intent[:]), nil
+}
+
+func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target mobileInputTarget, message string, attachments []mobileInputAttachment, steer bool) (mobileInputReply, error) {
+	nativeID, err := b.input.operationID(id, steer)
+	if err != nil {
+		return mobileInputReply{}, err
+	}
+	intent, err := mobileInputIntent(target, message, attachments, steer)
+	if err != nil {
+		return mobileInputReply{}, err
+	}
 	record := mobileInputRecord{
-		ID: id, NativeID: nativeID, Steer: steer, Intent: hex.EncodeToString(intent[:]), Original: target,
+		ID: id, NativeID: nativeID, Steer: steer, Intent: intent, Original: target,
 		Target: v4MobileTarget{SessionID: target.SessionID, BranchID: target.BranchID}, Phase: inputSubmitting,
 	}
 	record.Original.GoalObjective = nil

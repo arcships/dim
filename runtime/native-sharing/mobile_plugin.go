@@ -273,6 +273,7 @@ func (p *mobilePlugin) Open(ctx context.Context, request mobilePluginOpen) (mobi
 			reader: frames, writer: json.NewEncoder(backend.conn), closer: backend.conn, requestID: 1,
 			mobileRead: backend.mobileRead, modelQuery: backend.modelQuery, controls: controls,
 			requireDefault: backend.requireDefault,
+			queueBlocks:    slices.Contains(backend.features, "session.input.pending.blockPresence"),
 			localEndpoint:  p.endpoint + "\x00" + request.EndpointGeneration,
 			endpointID:     "native-" + request.ComputerID, input: input, eligibility: identity, readOnly: !canWrite,
 			historyTokens:    historyTokens,

@@ -136,3 +136,72 @@ func TestMobileDirectoriesStayUnderCatalogRoot(t *testing.T) {
 		}
 	}
 }
+
+func TestMobileQueueRecallOnlyForAnUnchangedPlainInput(t *testing.T) {
+	const target = `{"sessionId":"s","branchId":"real-branch"}`
+	const text = "  keep\nthis draft  "
+	const plain = `{"type":"text","text":"  keep\nthis draft  "}`
+	const blocks = `,"hasRawBlocks":false`
+	original := mobileInputTarget{SessionID: "s", BranchID: "real-branch"}
+	intent := mobileTestIntent(original, text, false)
+	fileIntent, err := mobileInputIntent(original, "", []mobileInputAttachment{{ID: "u1", Name: "notes.md"}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, content, metadata, intent string
+		legacy, recallable              bool
+	}{
+		{"plain", plain, blocks, intent, false, true},
+		{"without feature", plain, blocks, intent, true, false},
+		{"missing evidence", plain, "", intent, false, false},
+		{"raw context", plain, `,"hasRawBlocks":true`, intent, false, false},
+		{"references", plain, blocks + `,"references":[{"kind":"session","sessionId":"other"}]`, intent, false, false},
+		{"image", plain + `,{"type":"image"}`, blocks, intent, false, false},
+		{"changed", `{"type":"text","text":"changed"}`, blocks, intent, false, false},
+		{"imported file", `{"type":"text","text":"[notes.md](</native/notes.md>)"}`, blocks, fileIntent, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newMobileInputStore(t.TempDir(), accountTicket{Generation: "g"})
+			id, err := store.operationID(fixtureInputID, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			record := mobileInputRecord{
+				ID: fixtureInputID, NativeID: id, Original: original, Target: v4MobileTarget{"s", "real-branch"},
+				Intent: tc.intent, Phase: inputAccepted, Event: "held",
+			}
+			if err := store.save(record); err != nil {
+				t.Fatal(err)
+			}
+			phone := inputTestBusiness(t, store, func(req mobileInputTestRequest) string {
+				switch req.Method {
+				case "session.methods":
+					return `{"methods":[{"name":"session.input.pending","mutating":false},{"name":"session.input.withdraw","mutating":true}]}`
+				case "session.input.pending":
+					if strings.Contains(string(req.Params), `"includeBlockPresence":true`) == tc.legacy {
+						t.Errorf("unexpected block presence query: %s", req.Params)
+					}
+					return `{"branchId":"real-branch","inputs":[{"inputId":"held","mode":"queue","applied":false,"user":{"content":[` + tc.content + `]}` + tc.metadata + `}]}`
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+					return ""
+				}
+			})
+			phone.controls = []string{mobileSessionToolsCapability}
+			phone.queueBlocks = !tc.legacy
+			list := phone.respond(t.Context(), mobileRequest{Method: "session.input.pending", Params: json.RawMessage(target)})
+			body, _ := json.Marshal(list.Result)
+			var pending struct {
+				Inputs []mobileHeldInput `json:"inputs"`
+			}
+			if list.Error != nil || json.Unmarshal(body, &pending) != nil || len(pending.Inputs) != 1 || !strings.Contains(string(body), `"recallable":`) {
+				t.Fatalf("missing queued input: %s %+v", body, list.Error)
+			}
+			row := pending.Inputs[0]
+			if row.Recallable != tc.recallable || row.Editable || !row.Withdrawable || row.Recallable && row.Text != text {
+				t.Fatalf("unexpected queue controls: %s", body)
+			}
+		})
+	}
+}

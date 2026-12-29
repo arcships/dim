@@ -38,6 +38,7 @@ type mobileBusiness struct {
 	modelQuery       bool
 	controls         []string
 	requireDefault   bool
+	queueBlocks      bool
 	readOnly         bool
 	input            *mobileInputStore
 	attachments      *mobileAttachmentStore

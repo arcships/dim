@@ -187,6 +187,7 @@ type mobileHeldInput struct {
 	ID           string `json:"inputId"`
 	Text         string `json:"text"`
 	Editable     bool   `json:"editable"`
+	Recallable   bool   `json:"recallable"`
 	Withdrawable bool   `json:"withdrawable"`
 }
 
@@ -194,22 +195,26 @@ func (b *mobileBusiness) queueOperation(ctx context.Context, method string, p mo
 	var pending struct {
 		Branch string `json:"branchId"`
 		Inputs []struct {
-			ID      string `json:"inputId"`
-			Mode    string `json:"mode"`
-			Applied bool   `json:"applied"`
-			User    *struct {
-				Content []v4MobileContentBlock `json:"content"`
-			} `json:"user"`
+			ID           string             `json:"inputId"`
+			Mode         string             `json:"mode"`
+			Applied      bool               `json:"applied"`
+			User         *v4MobileUserInput `json:"user"`
+			HasRawBlocks *bool              `json:"hasRawBlocks"`
+			References   []json.RawMessage  `json:"references"`
 		} `json:"inputs"`
 		Next json.RawMessage `json:"next"`
 	}
-	if err := b.call(ctx, "session.input.pending", p.v4MobileTarget, &pending); err != nil || pending.Branch != p.BranchID {
+	query := struct {
+		v4MobileTarget
+		IncludeBlockPresence bool `json:"includeBlockPresence,omitempty"`
+	}{p.v4MobileTarget, b.queueBlocks && method == "session.input.pending"}
+	if err := b.call(ctx, "session.input.pending", query, &pending); err != nil || pending.Branch != p.BranchID {
 		return nil, errMobileQueueChanged
 	}
-	owned := make(map[string]bool)
+	owned := make(map[string]*mobileInputRecord)
 	for _, row := range pending.Inputs {
 		if row.Mode == "queue" && !row.Applied && row.User != nil {
-			owned[row.ID] = false
+			owned[row.ID] = nil
 		}
 	}
 	if b.input != nil && len(owned) != 0 {
@@ -218,7 +223,8 @@ func (b *mobileBusiness) queueOperation(ctx context.Context, method string, p mo
 	if method == "session.input.pending" {
 		held := make([]mobileHeldInput, 0, len(owned))
 		for _, row := range pending.Inputs {
-			if !owned[row.ID] {
+			receipt := owned[row.ID]
+			if receipt == nil {
 				continue
 			}
 			var text []string
@@ -227,14 +233,20 @@ func (b *mobileBusiness) queueOperation(ctx context.Context, method string, p mo
 					text = append(text, block.Text)
 				}
 			}
-			held = append(held, mobileHeldInput{ID: row.ID, Text: strings.Join(text, "\n"), Withdrawable: true})
+			item := mobileHeldInput{ID: row.ID, Text: strings.Join(text, "\n"), Withdrawable: true}
+			if query.IncludeBlockPresence && row.HasRawBlocks != nil && !*row.HasRawBlocks && len(row.References) == 0 &&
+				len(row.User.Content) == 1 && strings.TrimSpace(item.Text) != "" {
+				intent, err := mobileInputIntent(receipt.Original, item.Text, nil, false)
+				item.Recallable = err == nil && intent == receipt.Intent
+			}
+			held = append(held, item)
 		}
 		return struct {
 			Inputs []mobileHeldInput `json:"inputs"`
 			More   bool              `json:"more"`
 		}{held, len(pending.Next) > 0 && string(pending.Next) != "null"}, nil
 	}
-	if method == "session.input.withdraw" && owned[p.InputID] {
+	if method == "session.input.withdraw" && owned[p.InputID] != nil {
 		var reply struct {
 			Status string `json:"status"`
 		}
@@ -250,11 +262,11 @@ func (b *mobileBusiness) queueOperation(ctx context.Context, method string, p mo
 	return nil, errMobileQueueChanged
 }
 
-func (s mobileInputStore) markOwnedQueued(ctx context.Context, target v4MobileTarget, ids map[string]bool) {
+func (s mobileInputStore) markOwnedQueued(ctx context.Context, target v4MobileTarget, ids map[string]*mobileInputRecord) {
 	remaining := len(ids)
 	for receipt := range s.records(ctx, target) {
-		if matched, exists := ids[receipt.Event]; exists && !matched && !receipt.Steer && receipt.Phase == inputAccepted {
-			ids[receipt.Event] = true
+		if matched, exists := ids[receipt.Event]; exists && matched == nil && !receipt.Steer && receipt.Phase == inputAccepted {
+			ids[receipt.Event] = &receipt
 			remaining--
 			if remaining == 0 {
 				return
