@@ -28,6 +28,7 @@ var mobileControls = []mobileControl{
 	{capability: mobileQuestionCapability, native: []string{"session.methods"}, requiresInput: true},
 	{capability: mobileForkCapability, native: []string{"session.fork", mobileForkResolve}, requiresInput: true},
 	{capability: mobileForkAnchorCapability, native: []string{"session.fork", mobileForkResolve}, requiresInput: true},
+	{capability: mobileCreateSettingsCapability, native: []string{"session.create.launchId", "session.methods", "session.goal", mobileNativePreview, mobileNativePermissionGet, mobileModelQuery}, requiresInput: true},
 	{capability: mobileCreatePreferencesCapability, native: []string{"session.create", mobileModelQuery}, requiresInput: true},
 	{capability: mobileCreateWorktreeCapability, native: []string{"session.create.worktree", mobileWorktreeListMethod, "session.catalog.workspaces"}, requiresInput: true},
 	{capability: mobileSessionToolsCapability, native: []string{"session.methods"}, requiresInput: true},
@@ -49,6 +50,9 @@ func negotiateMobileControls(request, features []string, policy *accountIOSPolic
 			continue
 		}
 		if control.capability == mobileEffortCapability && !slices.Contains(request, mobileModelSelectCapability) {
+			continue
+		}
+		if control.capability == mobileCreateSettingsCapability && !slices.Contains(request, mobileInputResumeCapability) {
 			continue
 		}
 		if control.capability == mobileCreateWorktreeCapability && !slices.Contains(request, mobileWorktreeGroupCapability) {

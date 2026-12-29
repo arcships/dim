@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -21,12 +23,14 @@ const (
 )
 
 type mobileInputTarget struct {
-	SessionID   string                   `json:"sessionId,omitempty"`
-	BranchID    string                   `json:"branchId,omitempty"`
-	WorkspaceID string                   `json:"workspaceId,omitempty"`
-	Model       *mobileModelTarget       `json:"model,omitempty"`
-	Preferences *mobileCreatePreferences `json:"modelPreferences,omitempty"`
-	Worktree    *mobileCreateWorktree    `json:"worktree,omitempty"`
+	SessionID        string                   `json:"sessionId,omitempty"`
+	BranchID         string                   `json:"branchId,omitempty"`
+	WorkspaceID      string                   `json:"workspaceId,omitempty"`
+	PermissionPreset string                   `json:"permissionPreset,omitempty"`
+	GoalObjective    *string                  `json:"goalObjective,omitempty"`
+	Model            *mobileModelTarget       `json:"model,omitempty"`
+	Preferences      *mobileCreatePreferences `json:"modelPreferences,omitempty"`
+	Worktree         *mobileCreateWorktree    `json:"worktree,omitempty"`
 }
 
 type mobileCreatePreferences struct {
@@ -64,12 +68,13 @@ type mobileInputReply struct {
 }
 
 type v4MobileCreate struct {
-	LaunchID    string                   `json:"launchId,omitempty"`
-	Cwd         string                   `json:"cwd"`
-	Interactive bool                     `json:"interactive"`
-	Model       *v4MobileCreateModel     `json:"model,omitempty"`
-	Preferences *mobileCreatePreferences `json:"modelPreferences,omitempty"`
-	Worktree    *mobileCreateWorktree    `json:"worktree,omitempty"`
+	LaunchID         string                   `json:"launchId,omitempty"`
+	Cwd              string                   `json:"cwd"`
+	Interactive      bool                     `json:"interactive"`
+	PermissionPolicy *mobilePermissionPolicy  `json:"permissionPolicy,omitempty"`
+	Model            *v4MobileCreateModel     `json:"model,omitempty"`
+	Preferences      *mobileCreatePreferences `json:"modelPreferences,omitempty"`
+	Worktree         *mobileCreateWorktree    `json:"worktree,omitempty"`
 }
 
 type v4MobileCreateModel struct {
@@ -148,13 +153,19 @@ func parseMobileInputTarget(raw json.RawMessage) (mobileInputTarget, error) {
 	}
 	if target.WorkspaceID == "" {
 		if strings.TrimSpace(target.SessionID) == "" || strings.TrimSpace(target.BranchID) == "" ||
-			target.Model != nil || target.Preferences != nil || target.Worktree != nil {
+			target.Model != nil || target.Preferences != nil || target.Worktree != nil || target.PermissionPreset != "" || target.GoalObjective != nil {
 			return mobileInputTarget{}, errMobileInputParams
 		}
 		return target, nil
 	}
 	if strings.TrimSpace(target.WorkspaceID) == "" || target.SessionID != "" || target.BranchID != "" ||
 		target.Model != nil && (strings.TrimSpace(target.Model.ProviderID) == "" || strings.TrimSpace(target.Model.ModelID) == "") {
+		return mobileInputTarget{}, errMobileInputParams
+	}
+	if target.PermissionPreset != "" && mobilePermissionRank(target.PermissionPreset) < 0 {
+		return mobileInputTarget{}, errMobileInputParams
+	}
+	if goal := target.GoalObjective; goal != nil && (*goal == "" || len(*goal) > 4096 || utf8.RuneCountInString(*goal) > 4000 || strings.TrimSpace(*goal) != *goal) {
 		return mobileInputTarget{}, errMobileInputParams
 	}
 	if p := target.Preferences; p != nil {
@@ -183,6 +194,10 @@ func (b *mobileBusiness) sendInput(ctx context.Context, raw json.RawMessage) (mo
 	if err != nil {
 		return mobileInputReply{}, err
 	}
+	if (target.PermissionPreset != "" || target.GoalObjective != nil) &&
+		(b.eligibility != nil || !b.control(mobileCreateSettingsCapability) || !b.control(mobileInputResumeCapability)) {
+		return mobileInputReply{}, errMobileControlDenied
+	}
 	if target.Preferences != nil && !b.control(mobileCreatePreferencesCapability) ||
 		target.Worktree != nil && !b.control(mobileCreateWorktreeCapability) {
 		return mobileInputReply{}, errMobileControlDenied
@@ -209,6 +224,7 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 		ID: id, NativeID: nativeID, Steer: steer, Intent: hex.EncodeToString(intent[:]), Original: target,
 		Target: v4MobileTarget{SessionID: target.SessionID, BranchID: target.BranchID}, Phase: inputSubmitting,
 	}
+	record.Original.GoalObjective = nil
 	if target.WorkspaceID != "" {
 		record.Phase = inputCreating
 	}
@@ -299,6 +315,21 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 				record.Launch = launch
 			}
 		}
+		if target.PermissionPreset != "" {
+			policy, err := b.creationPermission(ctx, cwd, launch.Model)
+			if err != nil || mobilePermissionRank(target.PermissionPreset) > mobilePermissionRank(policy.Preset) {
+				return failed("creation_rejected"), nil
+			}
+			policy.Preset = target.PermissionPreset
+			if original := launch.PermissionPolicy; original != nil {
+				if original.Preset != policy.Preset || !slices.Equal(original.AllowedTools, policy.AllowedTools) ||
+					!slices.Equal(original.DisallowedTools, policy.DisallowedTools) {
+					return record.reply(id), nil
+				}
+			} else {
+				launch.PermissionPolicy = &policy
+			}
+		}
 		if b.eligibility != nil {
 			if b.inputAuthorize(ctx) != nil {
 				return failed("execution_authorization_unavailable"), nil
@@ -351,7 +382,7 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			if errors.As(err, &rejected) && rejected.Data.Kind == "session_launch_conflict" {
 				return mobileInputReply{State: "conflict", ID: id, Reason: "intent_changed"}, nil
 			}
-			if !resuming && (target.Preferences != nil || target.Worktree != nil) && rejected != nil {
+			if !resuming && (target.Preferences != nil || target.Worktree != nil || target.PermissionPreset != "") && rejected != nil {
 				switch rejected.Data.Kind {
 				case "invalid_params", "worktree_invalid", "worktree_unavailable", "worktree_branch_exists":
 					return b.inputRejected(record, "creation_rejected"), nil
@@ -404,6 +435,11 @@ func (b *mobileBusiness) submitPhoneInput(ctx context.Context, id string, target
 			return b.inputRejected(record, mobileAttachmentReason(err)), nil
 		}
 		message = ""
+	}
+	if target.PermissionPreset != "" || target.GoalObjective != nil {
+		if err := b.prepareFirstInput(ctx, &record, target); err != nil {
+			return record.reply(id), nil
+		}
 	}
 	if record.Phase == inputCreated {
 		if !b.isCurrentTarget(record.Target) {
@@ -613,7 +649,7 @@ func (r mobileInputRecord) reply(id string) mobileInputReply {
 		result.State, result.Reason = "notWritten", r.Reason
 	case inputCreated:
 		result.State, result.Session, result.Branch, result.Input = "created", r.Target.SessionID, r.Target.BranchID, "notSubmitted"
-		if r.Reason == mobileImportUnknown {
+		if r.Reason == mobileImportUnknown || r.GoalRequested {
 			result.Input = "unknown"
 		}
 	case inputSubmitting:

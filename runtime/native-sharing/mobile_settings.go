@@ -238,18 +238,22 @@ func (b *mobileBusiness) setGoalMode(ctx context.Context, raw json.RawMessage) (
 		}
 		return current, nil
 	}
-	var params any = request.v4MobileTarget
+	return b.changeGoal(ctx, request.v4MobileTarget, method, request.Objective)
+}
+
+func (b *mobileBusiness) changeGoal(ctx context.Context, target v4MobileTarget, method, objective string) (*mobileGoalState, error) {
+	var params any = target
 	if method == "session.goal.set" {
 		params = struct {
 			v4MobileTarget
 			Objective string `json:"objective"`
-		}{request.v4MobileTarget, request.Objective}
+		}{target, objective}
 	}
 	if b.inputAuthorize(ctx) != nil {
 		return nil, errMobileControlDenied
 	}
 	var result json.RawMessage
-	if err := b.callTarget(ctx, request.v4MobileTarget, method, params, &result); err != nil {
+	if err := b.callTarget(ctx, target, method, params, &result); err != nil {
 		if errors.Is(err, errMobileControlTarget) {
 			return nil, errMobileControlDenied
 		}
@@ -259,4 +263,61 @@ func (b *mobileBusiness) setGoalMode(ctx context.Context, raw json.RawMessage) (
 		return nil, errMobileControlDenied
 	}
 	return b.readGoal(ctx)
+}
+
+const (
+	mobileCreateSettingsCapability = "session_create_settings_v1"
+	mobileNativePreview            = "session.model.preview"
+)
+
+func (b *mobileBusiness) creationPermission(ctx context.Context, cwd string, model *v4MobileCreateModel) (mobilePermissionPolicy, error) {
+	if cwd == "" || b.eligibility != nil || b.inputAuthorize(ctx) != nil {
+		return mobilePermissionPolicy{}, errMobileControlDenied
+	}
+	var preview struct {
+		Policy mobilePermissionPolicy `json:"permissionPolicy"`
+	}
+	params := struct {
+		Cwd   string               `json:"cwd"`
+		Model *v4MobileCreateModel `json:"model,omitempty"`
+	}{cwd, model}
+	if err := b.call(ctx, mobileNativePreview, params, &preview); err != nil {
+		return mobilePermissionPolicy{}, err
+	}
+	if mobilePermissionRank(preview.Policy.Preset) < 0 || b.inputAuthorize(ctx) != nil {
+		return mobilePermissionPolicy{}, errMobileControlDenied
+	}
+	return preview.Policy, nil
+}
+
+func (b *mobileBusiness) prepareFirstInput(ctx context.Context, record *mobileInputRecord, target mobileInputTarget) error {
+	if b.inputAuthorize(ctx) != nil || !b.isCurrentTarget(record.Target) {
+		return errMobileControlDenied
+	}
+	if target.PermissionPreset != "" {
+		permission, err := b.readPermission(ctx)
+		if err != nil || permission.Policy.Preset != target.PermissionPreset {
+			return errMobilePermissionChanged
+		}
+	}
+	if target.GoalObjective != nil {
+		state, err := b.readGoal(ctx)
+		if err != nil || state == nil {
+			return errMobileGoalChanged
+		}
+		if !record.GoalRequested {
+			if state.Status != "none" || record.Phase != inputCreated {
+				return errMobileGoalChanged
+			}
+			record.GoalRequested = true
+			if err := b.input.save(*record); err != nil {
+				return err
+			}
+			state, err = b.changeGoal(ctx, record.Target, "session.goal.set", *target.GoalObjective)
+		}
+		if err != nil || state == nil || state.Status != "active" || state.Text != *target.GoalObjective {
+			return errMobileGoalChanged
+		}
+	}
+	return b.inputAuthorize(ctx)
 }

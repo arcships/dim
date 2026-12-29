@@ -28,6 +28,7 @@ const (
 )
 
 type mobileInputRecord struct {
+	GoalRequested    bool              `json:"goalRequested,omitempty"`
 	SelectedRootHash string            `json:"selectedRootHash,omitempty"`
 	Intent           string            `json:"intent"`
 	ID               string            `json:"clientMessageId"`

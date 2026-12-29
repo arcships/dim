@@ -207,6 +207,15 @@ func (b *mobileBusiness) modelList(ctx context.Context, raw json.RawMessage) (mo
 			provider.Models = append(provider.Models, model)
 		}
 		if page.Next == nil {
+			if params.SessionID == "" && workspace != "" && b.control(mobileCreateSettingsCapability) {
+				cwd := selected
+				if cwd == "" {
+					cwd = b.directory.workspace[workspace]
+				}
+				if policy, err := b.creationPermission(ctx, cwd, nil); err == nil {
+					list.Permission = &mobilePermissionOptions{Preset: policy.Preset, Allowed: mobilePermissionPresets[:mobilePermissionRank(policy.Preset)+1]}
+				}
+			}
 			if readSelection {
 				selected, err := b.adoptedModel(ctx, b.active.v4MobileTarget, nil)
 				if err != nil {

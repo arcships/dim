@@ -755,3 +755,131 @@ func TestMobileInputCanRetryAfterAnExplicitPreWriteRejection(t *testing.T) {
 		t.Fatalf("explicit retry could not settle the same input: %+v", reply)
 	}
 }
+
+func TestMobileCreationSettingsBindGoalAndPermissionBeforeSubmit(t *testing.T) {
+	const goal = "Report just the first line"
+	features := []string{"session.create.launchId", "session.methods", "session.goal", mobileNativePreview, mobileNativePermissionGet, mobileModelQuery}
+	requested := []string{mobileCreateSettingsCapability, mobileInputResumeCapability}
+	for _, denied := range [][]string{
+		negotiateMobileControls(requested, features, &accountIOSPolicy{Name: iosStorePolicy}, true),
+		negotiateMobileControls(requested, features, nil, false),
+		negotiateMobileControls(requested[:1], features, nil, true),
+		negotiateMobileControls(requested, features[1:], nil, true),
+		negotiateMobileControls(requested, slices.Delete(slices.Clone(features), 2, 3), nil, true),
+	} {
+		if slices.Contains(denied, mobileCreateSettingsCapability) {
+			t.Fatalf("creation settings offered on restricted or incomplete connection: %v", denied)
+		}
+	}
+	workspace := t.TempDir()
+	hash, _ := mobileWorkspaceIdentity(workspace)
+	store := newMobileInputStore(t.TempDir(), accountTicket{AccountID: "owner", ComputerID: "host", Generation: "1"})
+	var launches, goals, sends atomic.Int32
+	var changed atomic.Bool
+	handle := func(r mobileInputTestRequest) string {
+		switch r.Method {
+		case mobileModelQuery:
+			return `{"models":[]}`
+		case mobileNativePreview:
+			var preview struct {
+				Cwd string `json:"cwd"`
+			}
+			if json.Unmarshal(r.Params, &preview) != nil || preview.Cwd != workspace {
+				t.Errorf("preview missing workspace: %s", r.Params)
+			}
+			if changed.Load() {
+				return `{"permissionPolicy":{"preset":"workspace-write","disallowedTools":["blocked","other"]}}`
+			}
+			return `{"permissionPolicy":{"preset":"workspace-write","allowedTools":["safe"],"disallowedTools":["blocked"]}}`
+		case "session.create":
+			var launch v4MobileCreate
+			if json.Unmarshal(r.Params, &launch) != nil || launch.LaunchID == "" || launch.PermissionPolicy == nil || launch.PermissionPolicy.Preset != "read-only" || !slices.Equal(launch.PermissionPolicy.AllowedTools, []string{"safe"}) || !slices.Equal(launch.PermissionPolicy.DisallowedTools, []string{"blocked"}) {
+				t.Errorf("unsafe or repeated creation: %s", r.Params)
+			}
+			if launches.Add(1) == 1 {
+				return ""
+			}
+			return `{"sessionId":"created"}`
+		case "session.catalog":
+			return fmt.Sprintf(`{"sessions":[{"sessionId":"created","cwd":%q,"createdAt":1720000000000,"updatedAt":1720000000000,"closed":false,"running":false,"pendingApprovalCount":0,"pendingQuestionCount":0}]}`, workspace)
+		case "session.attach":
+			return fmt.Sprintf(`{"sessionId":"created","cwd":%q,"defaultBranch":{"branchId":"main","sequence":0}}`, workspace)
+		case "session.branches":
+			return `{"branches":[{"branchId":"main"}],"defaultBranchId":"main"}`
+		case "session.history":
+			return `{"events":[],"through":0,"nextAfter":0,"done":true}`
+		case mobileNativePermissionGet:
+			return `{"version":1,"policy":{"preset":"read-only"}}`
+		case "session.methods":
+			return `{"methods":[{"name":"session.goal.get","mutating":false},{"name":"session.goal.set","mutating":true},{"name":"session.goal.pause","mutating":true},{"name":"session.goal.resume","mutating":true}]}`
+		case "session.goal.get":
+			if goals.Load() == 0 {
+				return `{"branchId":"main","through":0,"goal":null}`
+			}
+			return fmt.Sprintf(`{"branchId":"main","through":2,"goal":{"objective":%q,"status":{"kind":"active"}}}`, goal)
+		case "session.goal.set":
+			var set struct {
+				v4MobileTarget
+				Objective string `json:"objective"`
+			}
+			if json.Unmarshal(r.Params, &set) != nil || set.Objective != goal || set.SessionID != "created" || set.BranchID != "main" || goals.Add(1) != 1 {
+				t.Errorf("wrong or repeated goal: %s", r.Params)
+			}
+			return ""
+		case "session.submit":
+			var submit v4MobileSubmit
+			if json.Unmarshal(r.Params, &submit) != nil || submit.Text != "first" || goals.Load() != 1 || sends.Add(1) != 1 {
+				t.Errorf("unexpected submission %s", r.Params)
+			}
+			return fmt.Sprintf(`{"status":"accepted","event":{"id":"saved","type":"input","name":"message","data":{"submission_id":%q}}}`, submit.UUID)
+		default:
+			t.Errorf("unexpected method %s", r.Method)
+			return ""
+		}
+	}
+	connect := func() *mobileBusiness {
+		b := inputTestBusiness(t, store, handle)
+		b.active, b.modelQuery, b.controls = nil, true, negotiateMobileControls(requested, features, nil, true)
+		b.directory.workspace = map[string]string{hash: workspace}
+		return b
+	}
+	list := folderTestCall(connect(), "model.list", fmt.Sprintf(`{"workspaceRootHash":%q}`, hash))
+	if choices, ok := list.Result.(mobileModelList); !ok || choices.Permission == nil || choices.Permission.Preset != "workspace-write" || !slices.Equal(choices.Permission.Allowed, []string{"read-only", "workspace-write"}) {
+		t.Fatalf("host limits missing: %+v", list)
+	}
+	send := fmt.Sprintf(`{"clientMessageId":%q,"target":{"workspaceId":%q,"permissionPreset":"read-only","goalObjective":%q},"message":"first"}`, fixtureInputID, hash, goal)
+	old := connect()
+	old.controls = nil
+	if folderTestCall(old, "session.send_input", send).Error == nil || folderTestCall(connect(), "session.send_input", strings.Replace(send, goal, " ", 1)).Error == nil {
+		t.Fatal("unnegotiated or blank goal accepted")
+	}
+	if reply := inputTestCall(t, connect(), "session.send_input", strings.Replace(send, "read-only", "full-access", 1)); reply.State != "notWritten" || launches.Load() != 0 {
+		t.Fatalf("escalation allowed: %+v", reply)
+	}
+	if folderTestCall(connect(), "session.send_input", strings.Replace(send, goal, strings.Repeat("a", 4001), 1)).Error == nil {
+		t.Fatal("oversized goal reached session creation")
+	}
+	if reply := inputTestCall(t, connect(), "session.send_input", send); reply.State != "unknown" || launches.Load() != 1 {
+		t.Fatalf("lost creation was settled: %+v", reply)
+	}
+	changed.Store(true)
+	if reply := inputTestCall(t, connect(), "session.send_input", send); reply.State != "unknown" || launches.Load() != 1 {
+		t.Fatalf("changed host policy reissued launch: %+v", reply)
+	}
+	changed.Store(false)
+	if reply := inputTestCall(t, connect(), "session.send_input", send); reply.State != "created" || reply.Input != "unknown" || sends.Load() != 0 || goals.Load() != 1 {
+		t.Fatalf("uncertain goal dispatched input: %+v", reply)
+	}
+	nativeID := store.nativeID(uuid.MustParse(fixtureInputID))
+	saved, err := os.ReadFile(store.path(nativeID))
+	if err != nil || strings.Contains(string(saved), goal) {
+		t.Fatal("receipt should not contain objective text")
+	}
+	if reply := inputTestCall(t, connect(), "session.send_input", strings.Replace(send, goal, "changed", 1)); reply.State != "conflict" {
+		t.Fatalf("changed goal reused original intent: %+v", reply)
+	}
+	accepted := inputTestCall(t, connect(), "session.send_input", send)
+	if accepted.State != "accepted" || accepted.Event != "saved" || inputTestCall(t, connect(), "session.send_input", send) != accepted || inputTestCall(t, connect(), "session.send_status", fmt.Sprintf(`{"clientMessageId":%q}`, fixtureInputID)) != accepted || sends.Load() != 1 || goals.Load() != 1 || launches.Load() != 2 {
+		t.Fatalf("lost receipt: %+v", accepted)
+	}
+}
