@@ -304,12 +304,20 @@ func (b *mobileBusiness) respond(ctx context.Context, request mobileRequest) mob
 		reply.Result = nil
 		if errors.Is(err, errMobileMethodUnavailable) {
 			reply.Error = &mobileError{Code: -32601, Message: "Method not found"}
-		} else if errors.Is(err, errMobileDirectoryParams) || errors.Is(err, errMobileInputParams) || errors.Is(err, errMobileControlTarget) ||
+		} else if errors.Is(err, errSourceCursor) || errors.Is(err, errMobileDirectoryParams) || errors.Is(err, errMobileInputParams) || errors.Is(err, errMobileControlTarget) ||
 			errors.Is(err, errMobileAttachmentParams) || errors.Is(err, errMobileAttachmentConflict) || errors.Is(err, errMobileAttachmentRejected) ||
 			errors.Is(err, errMobileApprovalParams) || errors.Is(err, errMobileQuestionParams) {
 			reply.Error = &mobileError{Code: -32602, Message: err.Error()}
 		} else {
 			reply.Error = &mobileError{Code: -32000, Message: err.Error()}
+			if err == errSourceNotFound {
+				err = sourceDenied
+				reply.Error.Message = err.Error()
+			}
+			if reason, ok := err.(sourceFailure); ok {
+				reply.Error.Data = &mobileOperationErrorData{Reason: string(reason)}
+				return reply
+			}
 			var expired mobileAttachmentExpired
 			if errors.Is(err, errMobileCheckoutChanged) {
 				reply.Error.Data = &mobileOperationErrorData{Reason: "version_changed"}

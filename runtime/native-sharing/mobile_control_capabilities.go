@@ -1,6 +1,9 @@
 package main
 
-import "slices"
+import (
+	"os/exec"
+	"slices"
+)
 
 type mobileControl struct {
 	capability    string
@@ -10,6 +13,7 @@ type mobileControl struct {
 }
 
 var mobileControls = []mobileControl{
+	{capability: sourceReviewCapability, native: []string{"session.workspace.summaries"}},
 	{capability: mobileGitStatusCapability, native: []string{"session.methods"}},
 	{capability: mobileWorkspaceReviewCapability, native: []string{"session.methods", mobileWorktreeListMethod}},
 	{capability: mobileInputResumeCapability, native: []string{"session.create.launchId"}, requiresInput: true},
@@ -44,6 +48,13 @@ func negotiateMobileControls(request, features []string, policy *accountIOSPolic
 		storeControl := store && (control.capability == mobileAttachmentCapability || control.capability == mobileApprovalCapability || control.capability == mobileInputResumeCapability)
 		if (policy != nil && !control.restricted && !storeControl) || (control.requiresInput && !input) || !slices.Contains(request, control.capability) {
 			continue
+		}
+		if control.capability == sourceReviewCapability {
+			_, gh := exec.LookPath("gh")
+			_, glab := exec.LookPath("glab")
+			if gh != nil && glab != nil {
+				continue
+			}
 		}
 		if control.capability == mobileForkAnchorCapability && !slices.Contains(request, mobileForkCapability) {
 			continue

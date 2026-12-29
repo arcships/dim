@@ -40,6 +40,8 @@ func (b *mobileBusiness) parity(ctx context.Context, request mobileRequest) (res
 	switch request.Method {
 	case "session.git.status", "session.git.diff", "session.workspace.files.list", "session.workspace.files.read":
 		return b.workspaceReview(ctx, request)
+	case "source_control.review.list", "source_control.review.get", "source_control.review.diff":
+		return b.sourceReview(ctx, request)
 	case "session.attention.list":
 		if b.control(mobileAttentionCapability) && b.historyAuthorize(ctx) == nil {
 			return b.attention(ctx, request.Params)
