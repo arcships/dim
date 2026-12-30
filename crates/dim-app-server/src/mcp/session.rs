@@ -24,8 +24,8 @@ use dim_agent_runtime::{
     SessionLoader, SessionScope, StateCell,
 };
 use dim_agent_types::{
-    McpToolOrigin, McpToolSource, ToolCall, ToolContent, ToolDefinition, ToolMetadata, ToolResult,
-    ToolSource,
+    McpToolOrigin, McpToolSource, ToolCall, ToolContent, ToolContentBlock, ToolDefinition,
+    ToolMetadata, ToolResult, ToolSource,
 };
 use rutis::host::diagnostics::ServiceChanged;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, InstanceId, Key, TypeKey};
@@ -175,6 +175,8 @@ impl From<ViewFailure> for McpAppError {
 }
 
 const MAX_APP_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
+const OFFLOAD_PREVIEW_MAX_BYTES: usize = 2 * 1024;
 
 fn usable(state: McpServerState) -> bool {
     matches!(
@@ -186,6 +188,7 @@ fn usable(state: McpServerState) -> bool {
 pub struct McpSession {
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     image_decode_budget: Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>,
+    max_inline_text_bytes: usize,
     session_id: String,
     connections: super::McpOwner,
     elicitation: Arc<super::McpElicitation>,
@@ -445,6 +448,7 @@ pub struct McpSessionPlugin {
     tools: Key<ToolRegistry>,
     methods: Key<SessionMethods>,
     responders: Key<super::ElicitationResponders>,
+    max_inline_text_bytes: usize,
 }
 impl McpSessionPlugin {
     pub fn new(names: &Names<'_>) -> Result<Self, Error> {
@@ -464,7 +468,13 @@ impl McpSessionPlugin {
             tools: names.key()?,
             methods: names.key()?,
             responders: names.key()?,
+            max_inline_text_bytes: DEFAULT_MAX_INLINE_TEXT_BYTES,
         })
+    }
+
+    pub fn with_max_inline_text_bytes(mut self, bytes: usize) -> Self {
+        self.max_inline_text_bytes = bytes;
+        self
     }
 }
 impl DynPlugin for McpSessionPlugin {
@@ -515,6 +525,7 @@ impl DynPlugin for McpSessionPlugin {
                 image_decode_budget: ctx
                     .get::<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>()
                     .unwrap_or_default(),
+                max_inline_text_bytes: self.max_inline_text_bytes,
                 session_id,
                 connections: super::McpOwner::in_session(
                     ctx.clone(),
@@ -947,6 +958,7 @@ async fn discover(
                                         McpToolStorage {
                                             files: owner.files.clone(),
                                             image_decode_budget: owner.image_decode_budget.clone(),
+                                            max_inline_text_bytes: owner.max_inline_text_bytes,
                                             session_id: owner.session_id.clone(),
                                         },
                                         McpToolProvenance {
@@ -1161,6 +1173,7 @@ pub(super) struct McpToolStorage {
     pub(super) files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     pub(super) image_decode_budget:
         Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>,
+    pub(super) max_inline_text_bytes: usize,
     pub(super) session_id: String,
 }
 
@@ -1194,6 +1207,7 @@ pub(super) fn contribution(
         handler: Arc::new(McpToolHandler {
             files: storage.files,
             image_decode_budget: storage.image_decode_budget,
+            max_inline_text_bytes: storage.max_inline_text_bytes,
             session_id: storage.session_id,
             server: id.to_owned(),
             connection,
@@ -1208,6 +1222,7 @@ pub(super) fn contribution(
 struct McpToolHandler {
     files: Option<Arc<dim_agent_capabilities::host::SessionFiles>>,
     image_decode_budget: Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>,
+    max_inline_text_bytes: usize,
     session_id: String,
     server: String,
     connection: Arc<McpConnection>,
@@ -1293,10 +1308,148 @@ impl ToolHandler for McpToolHandler {
                             &cancel,
                         )
                         .await?;
+                        offload_oversized_text(
+                            files,
+                            &self.session_id,
+                            &self.original,
+                            self.max_inline_text_bytes,
+                            &mut result,
+                            &cancel,
+                        )
+                        .await?;
                     }
                     Ok(result)
                 }
             }
         })
     }
+}
+
+fn offload_file_name(tool_name: &str) -> String {
+    let safe: String = tool_name
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-') {
+                byte as char
+            } else {
+                '_'
+            }
+        })
+        .take(56)
+        .collect();
+    let trimmed = safe.trim_matches('_');
+    if trimmed.is_empty() {
+        "mcp-output.txt".to_owned()
+    } else {
+        format!("mcp-{trimmed}.txt")
+    }
+}
+
+async fn offload_oversized_text(
+    files: &dim_agent_capabilities::host::SessionFiles,
+    session_id: &str,
+    tool_name: &str,
+    max_inline_text_bytes: usize,
+    result: &mut ToolResult,
+    cancel: &CancellationToken,
+) -> std::result::Result<(), HostError> {
+    let combined = match &result.content {
+        ToolContent::Text(text) => {
+            if text.len() <= max_inline_text_bytes {
+                return Ok(());
+            }
+            text.clone()
+        }
+        ToolContent::Blocks(blocks) => {
+            let mut text_blocks = 0usize;
+            let mut text_bytes = 0usize;
+            for block in blocks {
+                if let ToolContentBlock::Text { text } = block {
+                    text_blocks += 1;
+                    text_bytes += text.len();
+                }
+            }
+            let total_bytes = text_bytes + text_blocks.saturating_sub(1);
+            if text_blocks == 0 || total_bytes <= max_inline_text_bytes {
+                return Ok(());
+            }
+            let mut combined = String::with_capacity(total_bytes);
+            let mut first = true;
+            for block in blocks {
+                if let ToolContentBlock::Text { text } = block {
+                    if !first {
+                        combined.push('\n');
+                    }
+                    first = false;
+                    combined.push_str(text);
+                }
+            }
+            combined
+        }
+    };
+
+    let total_bytes = combined.len();
+    let max_file_bytes = crate::storage::MAX_SESSION_FILE_BYTES;
+    let stored_slice = if total_bytes > max_file_bytes {
+        &combined[..combined.floor_char_boundary(max_file_bytes)]
+    } else {
+        &combined
+    };
+    let stored_bytes = stored_slice.len();
+    let file_name = offload_file_name(tool_name);
+    let stored = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(files)
+        .put(
+            session_id.to_owned(),
+            file_name.clone(),
+            stored_slice.as_bytes().to_vec(),
+            cancel.clone(),
+        )
+        .await
+        .map_err(|error| match error.code {
+            dim_agent_capabilities::host::SessionFileErrorCode::Cancelled => {
+                HostError::Cancelled(error.message)
+            }
+            _ => HostError::failed(error.message),
+        })?;
+    let blob_ref = format!(
+        "{}session-files/{}/{}",
+        dim_agent_capabilities::host::BLOB_REF_PREFIX,
+        stored.file_id,
+        file_name,
+    );
+    let preview_limit = max_inline_text_bytes.min(OFFLOAD_PREVIEW_MAX_BYTES);
+    let preview = &combined[..combined.floor_char_boundary(preview_limit)];
+    let summary = if stored_bytes < total_bytes {
+        format!(
+            "MCP tool output too large ({total_bytes} bytes; first {stored_bytes} bytes saved to {blob_ref}, truncated at session file limit).\nUse `read` on `{blob_ref}` with `offset` and `limit` to inspect it.\n\nPreview (first {} bytes):\n{preview}",
+            preview.len(),
+        )
+    } else {
+        format!(
+            "MCP tool output too large ({total_bytes} bytes). Full output: {blob_ref}\nUse `read` on `{blob_ref}` with `offset` and `limit` to inspect it.\n\nPreview (first {} bytes):\n{preview}",
+            preview.len(),
+        )
+    };
+    match &mut result.content {
+        ToolContent::Text(text) => *text = summary,
+        ToolContent::Blocks(blocks) => {
+            let mut next = Vec::with_capacity(blocks.len());
+            let mut inserted = false;
+            for block in std::mem::take(blocks) {
+                match block {
+                    ToolContentBlock::Text { .. } => {
+                        if !inserted {
+                            next.push(ToolContentBlock::Text {
+                                text: summary.clone(),
+                            });
+                            inserted = true;
+                        }
+                    }
+                    image @ ToolContentBlock::Image { .. } => next.push(image),
+                }
+            }
+            *blocks = next;
+        }
+    }
+    Ok(())
 }
