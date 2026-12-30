@@ -154,6 +154,45 @@ fn build_multi_mib_text() -> String {
     out
 }
 
+fn build_large_single_line_json() -> String {
+    let items: Vec<Value> = (1..=4500)
+        .map(|i| {
+            json!({
+                "id": i,
+                "payload": format!("item-{i:04}-0123456789abcdef0123456789abcdef0123456789abcdef")
+            })
+        })
+        .collect();
+    let compact = serde_json::to_string(&json!({
+        "items": items,
+        "cursor": "page-999-single-line-end"
+    }))
+    .unwrap();
+    assert!(!compact.contains('\n'));
+    assert!(
+        compact.len() > 350 * 1024,
+        "must exceed read's 256 Ki single-line truncation limit: {}",
+        compact.len()
+    );
+    compact
+}
+
+fn build_dense_interleaved_blocks() -> Value {
+    let mut blocks = Vec::with_capacity(20);
+    for i in 1..=10 {
+        blocks.push(json!({
+            "type": "text",
+            "text": format!("CAPTION-{i:02}: dense-image-caption!")
+        }));
+        blocks.push(json!({
+            "type": "image",
+            "data": TOOL_IMAGE_PNG,
+            "mimeType": "image/png"
+        }));
+    }
+    Value::Array(blocks)
+}
+
 async fn start_mock_mcp(
     payloads: Arc<MockMcpPayloads>,
 ) -> (String, CancellationToken, tokio::task::JoinHandle<()>) {
@@ -197,6 +236,8 @@ async fn start_mock_mcp(
                         tool("interleaved_large", true),
                         tool("interleaved_medium", true),
                         tool("multi_mib_dump", true),
+                        tool("single_line_json", true),
+                        tool("dense_interleaved", true),
                         tool("large_json_dup", true),
                         tool("medium_text", true),
                         tool("multi_block_medium", true),
@@ -272,6 +313,14 @@ async fn start_mock_mcp(
                 }),
                 "multi_mib_dump" => json!({
                     "content": [{ "type": "text", "text": build_multi_mib_text() }],
+                    "isError": false
+                }),
+                "single_line_json" => json!({
+                    "content": [{ "type": "text", "text": build_large_single_line_json() }],
+                    "isError": false
+                }),
+                "dense_interleaved" => json!({
+                    "content": build_dense_interleaved_blocks(),
                     "isError": false
                 }),
                 "write_record" => {
@@ -1755,6 +1804,240 @@ async fn mcp_offload_storage_failure_preserves_write_outcome_and_cancellation() 
 
     session.close().await.unwrap();
     agent.close().await.unwrap();
+    mcp_stop.cancel();
+    mcp_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn dense_interleaved_mcp_captions_stay_bounded_with_readable_index() {
+    let ws = TempWorkspace::new("dense-interleaved");
+    let payloads = Arc::new(MockMcpPayloads::new());
+    let (url, mcp_stop, mcp_task) = start_mock_mcp(payloads).await;
+    write_mcp_json(&ws.home(), &url);
+    let model = Arc::new(ScriptedModel::default());
+    let server = start_server(&ws, model.clone(), 256).await;
+    let session = create_ready_session(
+        &server,
+        &ws,
+        PermissionPolicy {
+            preset: PermissionPreset::FullAccess,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    run_turn(
+        &session,
+        &model,
+        [
+            Step::CallMcp {
+                call_id: "call-dense".into(),
+                server_id: "docs".into(),
+                tool: "dense_interleaved".into(),
+            },
+            Step::ReadToolBlob {
+                call_id: "call-read-dense-index".into(),
+                from_call_id: "call-dense".into(),
+                blob_index: 0,
+                offset: Some(1),
+                limit: Some(21),
+            },
+            Step::ReadToolBlob {
+                call_id: "call-read-caption-10".into(),
+                from_call_id: "call-dense".into(),
+                blob_index: 0,
+                offset: Some(31),
+                limit: Some(1),
+            },
+            Step::Finish,
+        ],
+    )
+    .await;
+
+    let visible_bytes = model_visible_tool_text_bytes(&model.requests(), "call-dense");
+    assert!(
+        visible_bytes <= 256,
+        "dense interleaved captions must stay within 256-byte cap, got {visible_bytes}"
+    );
+    let dense = find_tool_result(&session, "call-dense").await;
+    let ToolContent::Blocks(blocks) = &dense.content else {
+        panic!("expected blocks for dense_interleaved");
+    };
+    assert_eq!(blocks.len(), 11, "1 compact summary + 10 images");
+    assert!(matches!(
+        &blocks[0],
+        ToolContentBlock::Text { text }
+            if text.contains("blob:session-files/")
+                && text.contains("10 texts, 10 images")
+                && text.contains("index lines 1-21")
+    ));
+    for block in &blocks[1..] {
+        assert!(matches!(
+            block,
+            ToolContentBlock::Image { source }
+                if source.source_type == ImageSourceType::File && source.file_id.is_some()
+        ));
+    }
+
+    let index_text =
+        tool_result_texts(&find_tool_result(&session, "call-read-dense-index").await).join("\n");
+    assert!(
+        index_text.contains("[mcp-offload-index]")
+            && index_text.contains("block 1 text (32 bytes): line 22")
+            && index_text.contains("block 2 image#1")
+            && index_text.contains("block 19 text (32 bytes): line 31")
+            && index_text.contains("block 20 image#10"),
+        "{index_text}"
+    );
+    let caption10 =
+        tool_result_texts(&find_tool_result(&session, "call-read-caption-10").await).join("\n");
+    assert!(
+        caption10.contains("CAPTION-10: dense-image-caption!"),
+        "{caption10}"
+    );
+
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let tiny_ws = TempWorkspace::new("dense-tiny");
+    write_mcp_json(&tiny_ws.home(), &url);
+    let tiny_model = Arc::new(ScriptedModel::default());
+    let tiny_server = start_server(&tiny_ws, tiny_model.clone(), 64).await;
+    let tiny_session = create_ready_session(
+        &tiny_server,
+        &tiny_ws,
+        PermissionPolicy {
+            preset: PermissionPreset::FullAccess,
+            ..Default::default()
+        },
+    )
+    .await;
+    run_turn(
+        &tiny_session,
+        &tiny_model,
+        [
+            Step::CallMcp {
+                call_id: "call-dense-tiny".into(),
+                server_id: "docs".into(),
+                tool: "dense_interleaved".into(),
+            },
+            Step::Finish,
+        ],
+    )
+    .await;
+    let tiny_dense = find_tool_result(&tiny_session, "call-dense-tiny").await;
+    let ToolContent::Blocks(tiny_blocks) = &tiny_dense.content else {
+        panic!("expected blocks");
+    };
+    assert_eq!(tiny_blocks.len(), 11);
+    let ToolContentBlock::Text { text: tiny_summary } = &tiny_blocks[0] else {
+        panic!("expected single minimal pointer block");
+    };
+    assert!(
+        tiny_summary.contains("blob:session-files/")
+            && !tiny_summary.contains("Preview:")
+            && tiny_summary.len() < 220,
+        "below minimal pointer floor, emit one intact pointer without multiplying: {tiny_summary}"
+    );
+    tiny_session.close().await.unwrap();
+    tiny_server.shutdown();
+    tiny_server.join().await.unwrap();
+
+    mcp_stop.cancel();
+    mcp_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn large_single_line_json_recovers_final_cursor_via_readonly_read() {
+    let ws = TempWorkspace::new("single-line-json");
+    let payloads = Arc::new(MockMcpPayloads::new());
+    let (url, mcp_stop, mcp_task) = start_mock_mcp(payloads).await;
+    write_mcp_json(&ws.home(), &url);
+    let model = Arc::new(ScriptedModel::default());
+    let server = start_server(&ws, model.clone(), mcp::DEFAULT_MAX_INLINE_TEXT_BYTES).await;
+    let session = create_ready_session(
+        &server,
+        &ws,
+        PermissionPolicy {
+            preset: PermissionPreset::ReadOnly,
+            allowed_tools: [dim_agent_capabilities::tool_registry::mcp_names::legacy(
+                "docs",
+                "single_line_json",
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let raw_len = build_large_single_line_json().len();
+    let wrapped_lines = raw_len.div_ceil(8 * 1024) as u64;
+    let final_line = 2 + wrapped_lines;
+    run_turn(
+        &session,
+        &model,
+        [
+            Step::CallMcp {
+                call_id: "call-single-line".into(),
+                server_id: "docs".into(),
+                tool: "single_line_json".into(),
+            },
+            Step::ReadToolBlob {
+                call_id: "call-read-wrap-index".into(),
+                from_call_id: "call-single-line".into(),
+                blob_index: 0,
+                offset: Some(1),
+                limit: Some(2),
+            },
+            Step::ReadToolBlob {
+                call_id: "call-read-final-cursor".into(),
+                from_call_id: "call-single-line".into(),
+                blob_index: 0,
+                offset: Some(final_line - 1),
+                limit: Some(2),
+            },
+            Step::Finish,
+        ],
+    )
+    .await;
+
+    let visible_bytes = model_visible_tool_text_bytes(&model.requests(), "call-single-line");
+    assert!(
+        visible_bytes < 4096 && visible_bytes <= mcp::DEFAULT_MAX_INLINE_TEXT_BYTES,
+        "single-line JSON inline summary must stay bounded: {visible_bytes}"
+    );
+    let offloaded = find_tool_result(&session, "call-single-line").await;
+    let inline = tool_result_texts(&offloaded).join("\n");
+    assert!(
+        inline.contains("blob:session-files/")
+            && inline.contains("wrapped")
+            && inline.contains("index lines 1-2"),
+        "{inline}"
+    );
+
+    let index_text =
+        tool_result_texts(&find_tool_result(&session, "call-read-wrap-index").await).join("\n");
+    assert!(
+        index_text.contains("[mcp-offload-index]")
+            && index_text.contains(&format!("wrapped lines 3-{final_line}"))
+            && index_text.contains("join without newline"),
+        "{index_text}"
+    );
+
+    let tail = find_tool_result(&session, "call-read-final-cursor").await;
+    assert_ne!(tail.is_error, Some(true), "{tail:?}");
+    let tail_text = tool_result_texts(&tail).join("\n");
+    assert!(
+        tail_text.contains("\"cursor\":\"page-999-single-line-end\"}")
+            && !tail_text.contains("exceeds the safe read budget"),
+        "{tail_text}"
+    );
+
+    session.close().await.unwrap();
+    server.shutdown();
+    server.join().await.unwrap();
     mcp_stop.cancel();
     mcp_task.await.unwrap();
 }

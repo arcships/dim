@@ -177,6 +177,7 @@ impl From<ViewFailure> for McpAppError {
 const MAX_APP_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_INLINE_TEXT_BYTES: usize = 32 * 1024;
 const OFFLOAD_PREVIEW_MAX_BYTES: usize = 2 * 1024;
+const MAX_STORED_LINE_BYTES: usize = 8 * 1024;
 
 fn usable(state: McpServerState) -> bool {
     matches!(
@@ -1348,6 +1349,19 @@ struct StoredPart {
     lines: u64,
 }
 
+struct WrappedSpan {
+    part_index: usize,
+    start_line: u64,
+    end_line: u64,
+    original_bytes: usize,
+    continues_in_next_part: bool,
+}
+
+struct PreparedText {
+    stored: String,
+    wrapped_ranges: Vec<(u64, u64, usize)>,
+}
+
 fn offload_file_name(tool_name: &str, part: Option<usize>) -> String {
     let suffix = match part {
         Some(part) => format!("-p{part}.txt"),
@@ -1382,6 +1396,59 @@ fn line_count(text: &str) -> u64 {
         newlines
     } else {
         newlines + 1
+    }
+}
+
+fn wrap_long_lines(text: &str, max_line_bytes: usize) -> PreparedText {
+    let max_line_bytes = max_line_bytes.max(4);
+    if !text.split('\n').any(|line| line.len() > max_line_bytes) {
+        return PreparedText {
+            stored: text.to_owned(),
+            wrapped_ranges: Vec::new(),
+        };
+    }
+    let mut stored = String::with_capacity(text.len() + text.len() / max_line_bytes + 1);
+    let mut wrapped_ranges = Vec::new();
+    let mut current_line = 1u64;
+    for raw_line in text.split_inclusive('\n') {
+        let (body, has_nl) = match raw_line.strip_suffix('\n') {
+            Some(stripped) => (stripped, true),
+            None => (raw_line, false),
+        };
+        if body.len() <= max_line_bytes {
+            stored.push_str(body);
+            if has_nl {
+                stored.push('\n');
+            }
+            current_line += 1;
+        } else {
+            let start_line = current_line;
+            let mut rest = body;
+            while rest.len() > max_line_bytes {
+                let mut cut = rest.floor_char_boundary(max_line_bytes);
+                if cut > 1 && rest.as_bytes()[cut - 1] == b'\r' {
+                    cut -= 1;
+                }
+                if cut == 0 {
+                    cut = rest.ceil_char_boundary(1);
+                }
+                stored.push_str(&rest[..cut]);
+                stored.push('\n');
+                rest = &rest[cut..];
+                current_line += 1;
+            }
+            stored.push_str(rest);
+            if has_nl {
+                stored.push('\n');
+            }
+            let end_line = current_line;
+            current_line += 1;
+            wrapped_ranges.push((start_line, end_line, body.len()));
+        }
+    }
+    PreparedText {
+        stored,
+        wrapped_ranges,
     }
 }
 
@@ -1428,16 +1495,130 @@ fn format_line_range(start_line: u64, end_line: u64) -> String {
 fn estimate_offload_header_bytes(
     seg_len: usize,
     first_offloaded: bool,
+    has_long_line: bool,
     single_file_name_len: usize,
     max_part_bytes: usize,
 ) -> usize {
     let est_parts = seg_len.div_ceil(max_part_bytes).max(1);
     if est_parts > 1 {
-        96 + est_parts * (96 + single_file_name_len + 8)
+        112 + est_parts * (96 + single_file_name_len + 8)
     } else if first_offloaded {
-        140 + single_file_name_len
+        152 + single_file_name_len + if has_long_line { 32 } else { 0 }
     } else {
         64
+    }
+}
+
+fn build_offload_index(
+    segments: &[ContentSegment],
+    locations: &[Option<OffloadLocation>],
+    wrapped_spans: &[WrappedSpan],
+    include_blocks: bool,
+    total_parts: usize,
+    part_shift: usize,
+    part0_line_shift: u64,
+) -> (String, u64) {
+    let mut lines = Vec::new();
+    lines.push("[mcp-offload-index]".to_owned());
+    if include_blocks {
+        let mut image_no = 0usize;
+        for (idx, seg) in segments.iter().enumerate() {
+            let block_no = idx + 1;
+            match seg {
+                ContentSegment::Image(_) => {
+                    image_no += 1;
+                    lines.push(format!("block {block_no} image#{image_no}"));
+                }
+                ContentSegment::Text(text) => {
+                    let bytes = text.len();
+                    let entry = match &locations[idx] {
+                        Some(OffloadLocation::SinglePart {
+                            part_index,
+                            start_line,
+                            end_line,
+                        }) => {
+                            let shifted_part = part_index + part_shift;
+                            let shift = if shifted_part == 0 {
+                                part0_line_shift
+                            } else {
+                                0
+                            };
+                            let range = format_line_range(start_line + shift, end_line + shift);
+                            if total_parts > 1 {
+                                format!(
+                                    "block {block_no} text ({bytes} bytes): part {} {range}",
+                                    shifted_part + 1,
+                                )
+                            } else {
+                                format!("block {block_no} text ({bytes} bytes): {range}")
+                            }
+                        }
+                        Some(OffloadLocation::MultiPart {
+                            first_part,
+                            last_part,
+                        }) => format!(
+                            "block {block_no} text ({bytes} bytes): parts {}-{}",
+                            first_part + part_shift + 1,
+                            last_part + part_shift + 1,
+                        ),
+                        None => format!("block {block_no} text ({bytes} bytes): inline"),
+                    };
+                    lines.push(entry);
+                }
+            }
+        }
+    }
+    for span in wrapped_spans {
+        let shifted_part = span.part_index + part_shift;
+        let shift = if shifted_part == 0 {
+            part0_line_shift
+        } else {
+            0
+        };
+        let range = format_line_range(span.start_line + shift, span.end_line + shift);
+        let cont = if span.continues_in_next_part {
+            format!("; continues in part {}", shifted_part + 2)
+        } else {
+            String::new()
+        };
+        let line = if total_parts > 1 {
+            format!(
+                "wrapped part {} {range} (join without newline; {} bytes{cont})",
+                shifted_part + 1,
+                span.original_bytes,
+            )
+        } else {
+            format!(
+                "wrapped {range} (join without newline; {} bytes{cont})",
+                span.original_bytes,
+            )
+        };
+        lines.push(line);
+    }
+    let count = lines.len() as u64;
+    let mut text = lines.join("\n");
+    text.push('\n');
+    (text, count)
+}
+
+fn append_parts_list(
+    out: &mut String,
+    stored_parts: &[Option<StoredPart>],
+    announced_parts: &mut [bool],
+    range: std::ops::RangeInclusive<usize>,
+    span_total: usize,
+) {
+    for (offset, part_idx) in range.enumerate() {
+        if let Some(part) = &stored_parts[part_idx] {
+            announced_parts[part_idx] = true;
+            out.push_str(&format!(
+                "\n- part {}/{span_total} ({} bytes, {} lines): {}",
+                offset + 1,
+                part.bytes,
+                part.lines,
+                part.blob_ref,
+            ));
+        }
     }
 }
 
@@ -1470,6 +1651,7 @@ async fn offload_oversized_text_with_part_limit(
     result: &mut ToolResult,
     cancel: &CancellationToken,
 ) -> std::result::Result<(), HostError> {
+    let max_line_bytes = MAX_STORED_LINE_BYTES.min(max_part_bytes).max(4);
     let (mut segments, was_single_text) = match &mut result.content {
         ToolContent::Text(text) => {
             if text.len() <= max_inline_text_bytes {
@@ -1516,22 +1698,31 @@ async fn offload_oversized_text_with_part_limit(
         }
     };
 
-    let mut ranked_text: Vec<(usize, usize)> = segments
+    let mut ranked_text: Vec<(usize, usize, bool)> = segments
         .iter()
         .enumerate()
         .filter_map(|(idx, seg)| match seg {
-            ContentSegment::Text(text) if !text.is_empty() => Some((idx, text.len())),
+            ContentSegment::Text(text) if !text.is_empty() => {
+                let has_long_line = text.split('\n').any(|line| line.len() > max_line_bytes);
+                Some((idx, text.len(), has_long_line))
+            }
             _ => None,
         })
         .collect();
     ranked_text.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
 
+    let total_text_bytes: usize = ranked_text.iter().map(|(_, len, _)| *len).sum();
+    let total_text_segments = ranked_text.len();
+    let image_count = segments
+        .iter()
+        .filter(|seg| matches!(seg, ContentSegment::Image(_)))
+        .count();
     let single_file_name_len = offload_file_name(tool_name, None).len();
     let mut offloaded = vec![false; segments.len()];
-    let mut kept_inline_bytes: usize = ranked_text.iter().map(|(_, len)| *len).sum();
+    let mut kept_inline_bytes = total_text_bytes;
     let mut est_header_bytes = 0usize;
     let mut offloaded_count = 0usize;
-    for (idx, len) in ranked_text {
+    for &(idx, len, has_long_line) in &ranked_text {
         if offloaded_count > 0
             && kept_inline_bytes.saturating_add(est_header_bytes) <= max_inline_text_bytes
         {
@@ -1542,30 +1733,45 @@ async fn offload_oversized_text_with_part_limit(
         est_header_bytes = est_header_bytes.saturating_add(estimate_offload_header_bytes(
             len,
             offloaded_count == 0,
+            has_long_line,
             single_file_name_len,
             max_part_bytes,
         ));
         offloaded_count += 1;
     }
 
+    let use_compact_index = offloaded_count > 1
+        && kept_inline_bytes.saturating_add(est_header_bytes) > max_inline_text_bytes;
+    if use_compact_index {
+        for &(idx, _, _) in &ranked_text {
+            offloaded[idx] = true;
+        }
+        kept_inline_bytes = 0;
+    }
+
     let mut parts: Vec<String> = Vec::new();
     let mut current_part = String::new();
     let mut current_line = 1u64;
-    let mut offloaded_entries: Vec<(usize, OffloadLocation)> = Vec::with_capacity(offloaded_count);
+    let mut locations: Vec<Option<OffloadLocation>> = std::iter::repeat_with(|| None)
+        .take(segments.len())
+        .collect();
+    let mut wrapped_spans: Vec<WrappedSpan> = Vec::new();
+
     for (idx, seg) in segments.iter().enumerate() {
         if !offloaded[idx] {
             continue;
         }
-        let ContentSegment::Text(text) = seg else {
+        let ContentSegment::Text(raw_text) = seg else {
             continue;
         };
-        if text.len() <= max_part_bytes {
+        let prepared = wrap_long_lines(raw_text, max_line_bytes);
+        if prepared.stored.len() <= max_part_bytes {
             let sep = usize::from(!current_part.is_empty() && !current_part.ends_with('\n'));
             if !current_part.is_empty()
                 && current_part
                     .len()
                     .saturating_add(sep)
-                    .saturating_add(text.len())
+                    .saturating_add(prepared.stored.len())
                     > max_part_bytes
             {
                 parts.push(std::mem::take(&mut current_part));
@@ -1574,40 +1780,158 @@ async fn offload_oversized_text_with_part_limit(
             if !current_part.is_empty() && !current_part.ends_with('\n') {
                 current_part.push('\n');
             }
+            let part_index = parts.len();
             let start_line = current_line;
-            let lines = line_count(text);
+            let lines = line_count(&prepared.stored);
             let end_line = start_line.saturating_add(lines.saturating_sub(1));
-            current_part.push_str(text);
+            for (rel_start, rel_end, original_bytes) in prepared.wrapped_ranges {
+                wrapped_spans.push(WrappedSpan {
+                    part_index,
+                    start_line: start_line + rel_start - 1,
+                    end_line: start_line + rel_end - 1,
+                    original_bytes,
+                    continues_in_next_part: false,
+                });
+            }
+            current_part.push_str(&prepared.stored);
             current_line = current_line.saturating_add(lines);
-            offloaded_entries.push((
-                idx,
-                OffloadLocation::SinglePart {
-                    part_index: parts.len(),
-                    start_line,
-                    end_line,
-                },
-            ));
+            locations[idx] = Some(OffloadLocation::SinglePart {
+                part_index,
+                start_line,
+                end_line,
+            });
         } else {
             if !current_part.is_empty() {
                 parts.push(std::mem::take(&mut current_part));
                 current_line = 1;
             }
             let first_part = parts.len();
-            for chunk in split_utf8_chunks(text, max_part_bytes) {
+            let mut seg_line_offset = 1u64;
+            for chunk in split_utf8_chunks(&prepared.stored, max_part_bytes) {
+                let part_index = parts.len();
+                let chunk_lines = line_count(chunk);
+                let chunk_end_line = seg_line_offset + chunk_lines - 1;
+                for &(rel_start, rel_end, original_bytes) in &prepared.wrapped_ranges {
+                    if rel_end >= seg_line_offset && rel_start <= chunk_end_line {
+                        let local_start = rel_start.saturating_sub(seg_line_offset) + 1;
+                        let local_end = rel_end.min(chunk_end_line) - seg_line_offset + 1;
+                        wrapped_spans.push(WrappedSpan {
+                            part_index,
+                            start_line: local_start,
+                            end_line: local_end,
+                            original_bytes,
+                            continues_in_next_part: rel_end > chunk_end_line,
+                        });
+                    }
+                }
                 parts.push(chunk.to_owned());
+                seg_line_offset += chunk_lines;
             }
             let last_part = parts.len() - 1;
-            offloaded_entries.push((
-                idx,
-                OffloadLocation::MultiPart {
-                    first_part,
-                    last_part,
-                },
-            ));
+            locations[idx] = Some(OffloadLocation::MultiPart {
+                first_part,
+                last_part,
+            });
         }
     }
     if !current_part.is_empty() {
         parts.push(current_part);
+    }
+
+    let has_index = use_compact_index || !wrapped_spans.is_empty();
+    let mut index_line_count = 0u64;
+    let mut index_part_count = 0usize;
+    let mut index_preview_text = String::new();
+    if has_index {
+        let content_parts_len = parts.len();
+        let raw_index_lines =
+            1u64 + if use_compact_index {
+                segments.len() as u64
+            } else {
+                0
+            } + wrapped_spans.len() as u64;
+        let (inline_index, inline_lines) = build_offload_index(
+            &segments,
+            &locations,
+            &wrapped_spans,
+            use_compact_index,
+            content_parts_len,
+            0,
+            raw_index_lines,
+        );
+        if !parts.is_empty() && inline_index.len().saturating_add(parts[0].len()) <= max_part_bytes
+        {
+            index_line_count = inline_lines;
+            index_preview_text = inline_index.clone();
+            let mut combined_part0 = String::with_capacity(inline_index.len() + parts[0].len());
+            combined_part0.push_str(&inline_index);
+            combined_part0.push_str(&parts[0]);
+            parts[0] = combined_part0;
+            for loc in locations.iter_mut().flatten() {
+                if let OffloadLocation::SinglePart {
+                    part_index: 0,
+                    start_line,
+                    end_line,
+                } = loc
+                {
+                    *start_line += inline_lines;
+                    *end_line += inline_lines;
+                }
+            }
+        } else {
+            let mut part_shift = 1usize;
+            let (mut separate_index, mut separate_lines) = build_offload_index(
+                &segments,
+                &locations,
+                &wrapped_spans,
+                use_compact_index,
+                content_parts_len + part_shift,
+                part_shift,
+                0,
+            );
+            let mut index_chunks: Vec<String> = split_utf8_chunks(&separate_index, max_part_bytes)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            if index_chunks.len() != part_shift {
+                part_shift = index_chunks.len();
+                let rebuilt = build_offload_index(
+                    &segments,
+                    &locations,
+                    &wrapped_spans,
+                    use_compact_index,
+                    content_parts_len + part_shift,
+                    part_shift,
+                    0,
+                );
+                separate_index = rebuilt.0;
+                separate_lines = rebuilt.1;
+                index_chunks = split_utf8_chunks(&separate_index, max_part_bytes)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+            }
+            index_line_count = separate_lines;
+            index_part_count = index_chunks.len();
+            index_preview_text = separate_index;
+            let shift = index_chunks.len();
+            for loc in locations.iter_mut().flatten() {
+                match loc {
+                    OffloadLocation::SinglePart { part_index, .. } => {
+                        *part_index += shift;
+                    }
+                    OffloadLocation::MultiPart {
+                        first_part,
+                        last_part,
+                    } => {
+                        *first_part += shift;
+                        *last_part += shift;
+                    }
+                }
+            }
+            index_chunks.append(&mut parts);
+            parts = index_chunks;
+        }
     }
 
     let total_parts = parts.len();
@@ -1657,18 +1981,122 @@ async fn offload_oversized_text_with_part_limit(
         storage_error = Some("session file storage unavailable".to_owned());
     }
 
+    const PREVIEW_PREFIX: &str = "\nPreview:\n";
     let upstream_is_error = result.is_error == Some(true);
     let outcome_label = if upstream_is_error {
         "MCP tool error"
     } else {
         "MCP tool succeeded"
     };
+    let has_wrapped = !wrapped_spans.is_empty();
+
+    if use_compact_index {
+        let saved_count = stored_parts.iter().filter(|part| part.is_some()).count();
+        let mut announced_parts = vec![false; total_parts];
+        let index_range = format_line_range(1, index_line_count);
+        let wrapped_note = if has_wrapped { ", wrapped" } else { "" };
+        let mut summary = if saved_count == 0 {
+            let reason = storage_error.as_deref().unwrap_or("storage error");
+            format!(
+                "{outcome_label} ({total_text_bytes} bytes, {total_text_segments} texts, {image_count} images); offload failed ({reason}); truncated inline."
+            )
+        } else if total_parts == 1 {
+            let part = stored_parts[0].as_ref().unwrap();
+            format!(
+                "MCP output ({total_text_bytes} bytes) saved to {} ({total_text_segments} texts, {image_count} images{wrapped_note}; index {index_range}; read with offset/limit).",
+                part.blob_ref,
+            )
+        } else if saved_count == total_parts {
+            let mut text = format!(
+                "MCP output ({total_text_bytes} bytes, {total_text_segments} texts, {image_count} images{wrapped_note}; index in part 1 {index_range}) saved in {total_parts} parts (read with offset/limit):"
+            );
+            append_parts_list(
+                &mut text,
+                &stored_parts,
+                &mut announced_parts,
+                0..=(total_parts - 1),
+                total_parts,
+            );
+            text
+        } else {
+            let reason = storage_error.as_deref().unwrap_or("storage error");
+            let mut text = format!(
+                "{outcome_label} ({total_text_bytes} bytes, {total_text_segments} texts, {image_count} images); offload failed after {saved_count}/{total_parts} parts ({reason}); saved parts:"
+            );
+            append_parts_list(
+                &mut text,
+                &stored_parts,
+                &mut announced_parts,
+                0..=(total_parts - 1),
+                total_parts,
+            );
+            text
+        };
+
+        let remaining_preview = max_inline_text_bytes
+            .saturating_sub(summary.len())
+            .min(OFFLOAD_PREVIEW_MAX_BYTES);
+        if remaining_preview > PREVIEW_PREFIX.len() {
+            let allowed = remaining_preview - PREVIEW_PREFIX.len();
+            let preview_source = if saved_count > 0 && !index_preview_text.is_empty() {
+                index_preview_text.as_str()
+            } else {
+                segments
+                    .iter()
+                    .find_map(|seg| match seg {
+                        ContentSegment::Text(text) if !text.is_empty() => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .unwrap_or("")
+            };
+            let preview = &preview_source
+                [..preview_source.floor_char_boundary(allowed.min(preview_source.len()))];
+            if !preview.is_empty() {
+                summary.push_str(PREVIEW_PREFIX);
+                summary.push_str(preview);
+            }
+        }
+
+        let mut rebuilt = Vec::with_capacity(image_count + 1);
+        rebuilt.push(ToolContentBlock::Text { text: summary });
+        for seg in segments.drain(..) {
+            if let ContentSegment::Image(source) = seg {
+                rebuilt.push(ToolContentBlock::Image { source });
+            }
+        }
+        result.content = ToolContent::Blocks(rebuilt);
+        return Ok(());
+    }
+
+    let offloaded_entries: Vec<(usize, &OffloadLocation)> = locations
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, loc)| loc.as_ref().map(|loc| (idx, loc)))
+        .collect();
     let multiple_offloaded = offloaded_entries.len() > 1;
     let mut announced_parts = vec![false; total_parts];
     let mut headers: Vec<String> = Vec::with_capacity(offloaded_entries.len());
+    let index_note = if has_index && index_part_count == 0 {
+        format!(
+            ", wrapped; index {}",
+            format_line_range(1, index_line_count)
+        )
+    } else if has_index {
+        let index_refs = (0..index_part_count)
+            .filter_map(|idx| stored_parts[idx].as_ref().map(|p| p.blob_ref.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        if index_refs.is_empty() {
+            ", wrapped".to_owned()
+        } else {
+            format!(", wrapped; index: {index_refs}")
+        }
+    } else {
+        String::new()
+    };
 
-    for (seg_idx, location) in &offloaded_entries {
-        let ContentSegment::Text(text) = &segments[*seg_idx] else {
+    for &(seg_idx, location) in &offloaded_entries {
+        let ContentSegment::Text(text) = &segments[seg_idx] else {
             continue;
         };
         let seg_bytes = text.len();
@@ -1684,18 +2112,18 @@ async fn offload_oversized_text_with_part_limit(
                         announced_parts[part_index] = true;
                         if total_parts > 1 {
                             format!(
-                                "MCP output ({seg_bytes} bytes) saved to part {}/{total_parts} {} ({range}; read with offset/limit).",
+                                "MCP output ({seg_bytes} bytes) saved to part {}/{total_parts} {} ({range}{index_note}; read with offset/limit).",
                                 part_index + 1,
                                 part.blob_ref,
                             )
                         } else if !multiple_offloaded {
                             format!(
-                                "MCP output ({seg_bytes} bytes) saved to {} (read with offset/limit).",
-                                part.blob_ref,
+                                "MCP output ({seg_bytes} bytes) saved to {} ({} lines{index_note}; read with offset/limit).",
+                                part.blob_ref, part.lines,
                             )
                         } else {
                             format!(
-                                "MCP output ({seg_bytes} bytes) saved to {} ({range}; read with offset/limit).",
+                                "MCP output ({seg_bytes} bytes) saved to {} ({range}{index_note}; read with offset/limit).",
                                 part.blob_ref,
                             )
                         }
@@ -1730,7 +2158,7 @@ async fn offload_oversized_text_with_part_limit(
                 } else {
                     let mut text = if saved_count == span_total {
                         format!(
-                            "MCP output ({seg_bytes} bytes) saved in {span_total} parts (read each with offset/limit):"
+                            "MCP output ({seg_bytes} bytes{index_note}) saved in {span_total} parts (read each with offset/limit):"
                         )
                     } else {
                         let reason = storage_error.as_deref().unwrap_or("storage error");
@@ -1738,18 +2166,13 @@ async fn offload_oversized_text_with_part_limit(
                             "{outcome_label} ({seg_bytes} bytes); offload failed after {saved_count}/{span_total} parts ({reason}); saved parts:"
                         )
                     };
-                    for (offset, part_idx) in (first_part..=last_part).enumerate() {
-                        if let Some(part) = &stored_parts[part_idx] {
-                            announced_parts[part_idx] = true;
-                            text.push_str(&format!(
-                                "\n- part {}/{span_total} ({} bytes, {} lines): {}",
-                                offset + 1,
-                                part.bytes,
-                                part.lines,
-                                part.blob_ref,
-                            ));
-                        }
-                    }
+                    append_parts_list(
+                        &mut text,
+                        &stored_parts,
+                        &mut announced_parts,
+                        first_part..=last_part,
+                        span_total,
+                    );
                     text
                 }
             }
@@ -1757,16 +2180,15 @@ async fn offload_oversized_text_with_part_limit(
         headers.push(header);
     }
 
-    const PREVIEW_PREFIX: &str = "\nPreview:\n";
     let header_bytes: usize = headers.iter().map(String::len).sum();
     let mut remaining_preview = max_inline_text_bytes
         .saturating_sub(kept_inline_bytes.saturating_add(header_bytes))
         .min(OFFLOAD_PREVIEW_MAX_BYTES);
     let slot_total = offloaded_entries.len();
-    for (pos, ((seg_idx, _), header)) in
+    for (pos, (&(seg_idx, _), header)) in
         offloaded_entries.iter().zip(headers.iter_mut()).enumerate()
     {
-        let ContentSegment::Text(text) = &segments[*seg_idx] else {
+        let ContentSegment::Text(text) = &segments[seg_idx] else {
             continue;
         };
         let slots = slot_total - pos;
@@ -1978,5 +2400,123 @@ mod offload_tests {
         assert!(partial_text.contains("part write failed"));
         assert!(partial_text.contains("/mcp-dump_api-p1.txt"));
         assert!(!partial_text.contains("/mcp-dump_api-p2.txt"));
+    }
+
+    #[tokio::test]
+    async fn wrapped_single_line_reconstructs_losslessly_and_dense_1000_captions_stay_bounded() {
+        let long_line = format!(
+            "{{\"prefix\":\"你好🦀\",\"body\":\"{}\",\"cr\":\"a\rb\",\"cursor\":\"end-42\"}}",
+            "x".repeat(MAX_STORED_LINE_BYTES * 5 + 123)
+        );
+        let mixed = format!("HEADER\n{long_line}\nFOOTER\n");
+        assert!(mixed.len() > DEFAULT_MAX_INLINE_TEXT_BYTES);
+        let recorder = Arc::new(RecordingFiles {
+            stored: Mutex::new(Vec::new()),
+            fail_after: None,
+        });
+        let files = SessionFiles::new(recorder.clone());
+        let mut result = ToolResult {
+            content: ToolContent::Blocks(vec![ToolContentBlock::Text {
+                text: mixed.clone(),
+            }]),
+            is_error: Some(false),
+            ..ToolResult::default()
+        };
+        offload_oversized_text(
+            Some(&files),
+            "session-1",
+            "compact_json",
+            DEFAULT_MAX_INLINE_TEXT_BYTES,
+            &mut result,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let stored = recorder.stored.lock().unwrap();
+        assert_eq!(stored.len(), 1);
+        let stored_text = std::str::from_utf8(&stored[0].2).unwrap();
+        let stored_lines: Vec<&str> = stored_text.lines().collect();
+        assert_eq!(stored_lines[0], "[mcp-offload-index]");
+        assert!(
+            stored_lines[1].starts_with("wrapped lines 4-")
+                && stored_lines[1].contains("join without newline"),
+            "{}",
+            stored_lines[1]
+        );
+        for line in &stored_lines[2..] {
+            assert!(
+                line.len() <= MAX_STORED_LINE_BYTES,
+                "stored line exceeds bound: {}",
+                line.len()
+            );
+        }
+        assert_eq!(stored_lines[2], "HEADER");
+        assert_eq!(*stored_lines.last().unwrap(), "FOOTER");
+        let rejoined = stored_lines[3..stored_lines.len() - 1].concat();
+        assert_eq!(rejoined, long_line);
+
+        let mut dense_blocks = Vec::with_capacity(2000);
+        for i in 1..=1000 {
+            dense_blocks.push(ToolContentBlock::Text {
+                text: format!("CAPTION-{i:04}: 0123456789abcdef012345"),
+            });
+            dense_blocks.push(ToolContentBlock::Image {
+                source: dim_agent_types::ImageSource {
+                    file_id: Some(format!("img-{i}")),
+                    source_type: dim_agent_types::ImageSourceType::File,
+                    media_type: "image/png".into(),
+                    data: None,
+                    url: None,
+                },
+            });
+        }
+        let dense_recorder = Arc::new(RecordingFiles {
+            stored: Mutex::new(Vec::new()),
+            fail_after: None,
+        });
+        let dense_files = SessionFiles::new(dense_recorder.clone());
+        let mut dense_result = ToolResult {
+            content: ToolContent::Blocks(dense_blocks),
+            is_error: Some(false),
+            ..ToolResult::default()
+        };
+        offload_oversized_text(
+            Some(&dense_files),
+            "session-1",
+            "dense_gallery",
+            DEFAULT_MAX_INLINE_TEXT_BYTES,
+            &mut dense_result,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let ToolContent::Blocks(out_blocks) = &dense_result.content else {
+            panic!("expected blocks");
+        };
+        assert_eq!(out_blocks.len(), 1001);
+        let ToolContentBlock::Text { text: summary } = &out_blocks[0] else {
+            panic!("expected summary text block");
+        };
+        assert!(
+            summary.len() < 4096 && summary.len() <= DEFAULT_MAX_INLINE_TEXT_BYTES,
+            "1000 dense captions must stay bounded: {}",
+            summary.len()
+        );
+        assert!(summary.contains("1000 texts, 1000 images"), "{summary}");
+        for (idx, block) in out_blocks[1..].iter().enumerate() {
+            let expected = format!("img-{}", idx + 1);
+            assert!(matches!(
+                block,
+                ToolContentBlock::Image { source }
+                    if source.file_id.as_deref() == Some(expected.as_str())
+            ));
+        }
+        let dense_stored = dense_recorder.stored.lock().unwrap();
+        assert_eq!(dense_stored.len(), 1);
+        let dense_file = std::str::from_utf8(&dense_stored[0].2).unwrap();
+        assert!(dense_file.contains("block 1 text (36 bytes): line 2002"));
+        assert!(dense_file.contains("block 2000 image#1000"));
     }
 }
