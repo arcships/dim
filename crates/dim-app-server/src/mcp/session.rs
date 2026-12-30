@@ -1308,16 +1308,16 @@ impl ToolHandler for McpToolHandler {
                             &cancel,
                         )
                         .await?;
-                        offload_oversized_text(
-                            files,
-                            &self.session_id,
-                            &self.original,
-                            self.max_inline_text_bytes,
-                            &mut result,
-                            &cancel,
-                        )
-                        .await?;
                     }
+                    offload_oversized_text(
+                        self.files.as_deref(),
+                        &self.session_id,
+                        &self.original,
+                        self.max_inline_text_bytes,
+                        &mut result,
+                        &cancel,
+                    )
+                    .await?;
                     Ok(result)
                 }
             }
@@ -1325,7 +1325,35 @@ impl ToolHandler for McpToolHandler {
     }
 }
 
-fn offload_file_name(tool_name: &str) -> String {
+enum ContentSegment {
+    Text(String),
+    Image(dim_agent_types::ImageSource),
+}
+
+enum OffloadLocation {
+    SinglePart {
+        part_index: usize,
+        start_line: u64,
+        end_line: u64,
+    },
+    MultiPart {
+        first_part: usize,
+        last_part: usize,
+    },
+}
+
+struct StoredPart {
+    blob_ref: String,
+    bytes: usize,
+    lines: u64,
+}
+
+fn offload_file_name(tool_name: &str, part: Option<usize>) -> String {
+    let suffix = match part {
+        Some(part) => format!("-p{part}.txt"),
+        None => ".txt".to_owned(),
+    };
+    let max_base = 64usize.saturating_sub("mcp-".len() + suffix.len());
     let safe: String = tool_name
         .bytes()
         .map(|byte| {
@@ -1335,121 +1363,620 @@ fn offload_file_name(tool_name: &str) -> String {
                 '_'
             }
         })
-        .take(56)
+        .take(max_base)
         .collect();
     let trimmed = safe.trim_matches('_');
     if trimmed.is_empty() {
-        "mcp-output.txt".to_owned()
+        format!("mcp-output{suffix}")
     } else {
-        format!("mcp-{trimmed}.txt")
+        format!("mcp-{trimmed}{suffix}")
+    }
+}
+
+fn line_count(text: &str) -> u64 {
+    if text.is_empty() {
+        return 0;
+    }
+    let newlines = text.bytes().filter(|&byte| byte == b'\n').count() as u64;
+    if text.ends_with('\n') {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
+fn split_utf8_chunks(mut text: &str, max_bytes: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    while text.len() > max_bytes {
+        let bound = text.floor_char_boundary(max_bytes);
+        let split = text[..bound]
+            .rfind('\n')
+            .map(|pos| pos + 1)
+            .filter(|&pos| pos > 0)
+            .unwrap_or(bound);
+        chunks.push(&text[..split]);
+        text = &text[split..];
+    }
+    if !text.is_empty() {
+        chunks.push(text);
+    }
+    chunks
+}
+
+fn truncate_error_reason(message: &str) -> String {
+    const MAX_REASON_BYTES: usize = 64;
+    let first_line = message.lines().next().unwrap_or("").trim();
+    if first_line.is_empty() {
+        return "storage error".to_owned();
+    }
+    if first_line.len() <= MAX_REASON_BYTES {
+        first_line.to_owned()
+    } else {
+        let cut = first_line.floor_char_boundary(MAX_REASON_BYTES.saturating_sub(3));
+        format!("{}...", &first_line[..cut])
+    }
+}
+
+fn format_line_range(start_line: u64, end_line: u64) -> String {
+    if start_line == end_line {
+        format!("line {start_line}")
+    } else {
+        format!("lines {start_line}-{end_line}")
+    }
+}
+
+fn estimate_offload_header_bytes(
+    seg_len: usize,
+    first_offloaded: bool,
+    single_file_name_len: usize,
+    max_part_bytes: usize,
+) -> usize {
+    let est_parts = seg_len.div_ceil(max_part_bytes).max(1);
+    if est_parts > 1 {
+        96 + est_parts * (96 + single_file_name_len + 8)
+    } else if first_offloaded {
+        140 + single_file_name_len
+    } else {
+        64
     }
 }
 
 async fn offload_oversized_text(
-    files: &dim_agent_capabilities::host::SessionFiles,
+    files: Option<&dim_agent_capabilities::host::SessionFiles>,
     session_id: &str,
     tool_name: &str,
     max_inline_text_bytes: usize,
     result: &mut ToolResult,
     cancel: &CancellationToken,
 ) -> std::result::Result<(), HostError> {
-    let combined = match &result.content {
+    offload_oversized_text_with_part_limit(
+        files,
+        session_id,
+        tool_name,
+        max_inline_text_bytes,
+        crate::storage::MAX_SESSION_FILE_BYTES,
+        result,
+        cancel,
+    )
+    .await
+}
+
+async fn offload_oversized_text_with_part_limit(
+    files: Option<&dim_agent_capabilities::host::SessionFiles>,
+    session_id: &str,
+    tool_name: &str,
+    max_inline_text_bytes: usize,
+    max_part_bytes: usize,
+    result: &mut ToolResult,
+    cancel: &CancellationToken,
+) -> std::result::Result<(), HostError> {
+    let (mut segments, was_single_text) = match &mut result.content {
         ToolContent::Text(text) => {
             if text.len() <= max_inline_text_bytes {
                 return Ok(());
             }
-            text.clone()
+            (vec![ContentSegment::Text(std::mem::take(text))], true)
         }
         ToolContent::Blocks(blocks) => {
-            let mut text_blocks = 0usize;
-            let mut text_bytes = 0usize;
-            for block in blocks {
-                if let ToolContentBlock::Text { text } = block {
-                    text_blocks += 1;
-                    text_bytes += text.len();
+            let mut total_text_bytes = 0usize;
+            let mut prev_was_text = false;
+            for block in blocks.iter() {
+                match block {
+                    ToolContentBlock::Text { text } => {
+                        if prev_was_text {
+                            total_text_bytes = total_text_bytes.saturating_add(1);
+                        }
+                        total_text_bytes = total_text_bytes.saturating_add(text.len());
+                        prev_was_text = true;
+                    }
+                    ToolContentBlock::Image { .. } => {
+                        prev_was_text = false;
+                    }
                 }
             }
-            let total_bytes = text_bytes + text_blocks.saturating_sub(1);
-            if text_blocks == 0 || total_bytes <= max_inline_text_bytes {
+            if total_text_bytes <= max_inline_text_bytes {
                 return Ok(());
             }
-            let mut combined = String::with_capacity(total_bytes);
-            let mut first = true;
-            for block in blocks {
-                if let ToolContentBlock::Text { text } = block {
-                    if !first {
-                        combined.push('\n');
+            let mut segments: Vec<ContentSegment> = Vec::with_capacity(blocks.len());
+            for block in std::mem::take(blocks) {
+                match block {
+                    ToolContentBlock::Text { text } => match segments.last_mut() {
+                        Some(ContentSegment::Text(existing)) => {
+                            existing.push('\n');
+                            existing.push_str(&text);
+                        }
+                        _ => segments.push(ContentSegment::Text(text)),
+                    },
+                    ToolContentBlock::Image { source } => {
+                        segments.push(ContentSegment::Image(source));
                     }
-                    first = false;
-                    combined.push_str(text);
                 }
             }
-            combined
+            (segments, false)
         }
     };
 
-    let total_bytes = combined.len();
-    let max_file_bytes = crate::storage::MAX_SESSION_FILE_BYTES;
-    let stored_slice = if total_bytes > max_file_bytes {
-        &combined[..combined.floor_char_boundary(max_file_bytes)]
-    } else {
-        &combined
-    };
-    let stored_bytes = stored_slice.len();
-    let file_name = offload_file_name(tool_name);
-    let stored = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(files)
-        .put(
-            session_id.to_owned(),
-            file_name.clone(),
-            stored_slice.as_bytes().to_vec(),
-            cancel.clone(),
-        )
-        .await
-        .map_err(|error| match error.code {
-            dim_agent_capabilities::host::SessionFileErrorCode::Cancelled => {
-                HostError::Cancelled(error.message)
+    let mut ranked_text: Vec<(usize, usize)> = segments
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, seg)| match seg {
+            ContentSegment::Text(text) if !text.is_empty() => Some((idx, text.len())),
+            _ => None,
+        })
+        .collect();
+    ranked_text.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+    let single_file_name_len = offload_file_name(tool_name, None).len();
+    let mut offloaded = vec![false; segments.len()];
+    let mut kept_inline_bytes: usize = ranked_text.iter().map(|(_, len)| *len).sum();
+    let mut est_header_bytes = 0usize;
+    let mut offloaded_count = 0usize;
+    for (idx, len) in ranked_text {
+        if offloaded_count > 0
+            && kept_inline_bytes.saturating_add(est_header_bytes) <= max_inline_text_bytes
+        {
+            break;
+        }
+        offloaded[idx] = true;
+        kept_inline_bytes = kept_inline_bytes.saturating_sub(len);
+        est_header_bytes = est_header_bytes.saturating_add(estimate_offload_header_bytes(
+            len,
+            offloaded_count == 0,
+            single_file_name_len,
+            max_part_bytes,
+        ));
+        offloaded_count += 1;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut current_part = String::new();
+    let mut current_line = 1u64;
+    let mut offloaded_entries: Vec<(usize, OffloadLocation)> = Vec::with_capacity(offloaded_count);
+    for (idx, seg) in segments.iter().enumerate() {
+        if !offloaded[idx] {
+            continue;
+        }
+        let ContentSegment::Text(text) = seg else {
+            continue;
+        };
+        if text.len() <= max_part_bytes {
+            let sep = usize::from(!current_part.is_empty() && !current_part.ends_with('\n'));
+            if !current_part.is_empty()
+                && current_part
+                    .len()
+                    .saturating_add(sep)
+                    .saturating_add(text.len())
+                    > max_part_bytes
+            {
+                parts.push(std::mem::take(&mut current_part));
+                current_line = 1;
             }
-            _ => HostError::failed(error.message),
-        })?;
-    let blob_ref = format!(
-        "{}session-files/{}/{}",
-        dim_agent_capabilities::host::BLOB_REF_PREFIX,
-        stored.file_id,
-        file_name,
-    );
-    let preview_limit = max_inline_text_bytes.min(OFFLOAD_PREVIEW_MAX_BYTES);
-    let preview = &combined[..combined.floor_char_boundary(preview_limit)];
-    let summary = if stored_bytes < total_bytes {
-        format!(
-            "MCP tool output too large ({total_bytes} bytes; first {stored_bytes} bytes saved to {blob_ref}, truncated at session file limit).\nUse `read` on `{blob_ref}` with `offset` and `limit` to inspect it.\n\nPreview (first {} bytes):\n{preview}",
-            preview.len(),
-        )
-    } else {
-        format!(
-            "MCP tool output too large ({total_bytes} bytes). Full output: {blob_ref}\nUse `read` on `{blob_ref}` with `offset` and `limit` to inspect it.\n\nPreview (first {} bytes):\n{preview}",
-            preview.len(),
-        )
-    };
-    match &mut result.content {
-        ToolContent::Text(text) => *text = summary,
-        ToolContent::Blocks(blocks) => {
-            let mut next = Vec::with_capacity(blocks.len());
-            let mut inserted = false;
-            for block in std::mem::take(blocks) {
-                match block {
-                    ToolContentBlock::Text { .. } => {
-                        if !inserted {
-                            next.push(ToolContentBlock::Text {
-                                text: summary.clone(),
-                            });
-                            inserted = true;
-                        }
-                    }
-                    image @ ToolContentBlock::Image { .. } => next.push(image),
-                }
+            if !current_part.is_empty() && !current_part.ends_with('\n') {
+                current_part.push('\n');
             }
-            *blocks = next;
+            let start_line = current_line;
+            let lines = line_count(text);
+            let end_line = start_line.saturating_add(lines.saturating_sub(1));
+            current_part.push_str(text);
+            current_line = current_line.saturating_add(lines);
+            offloaded_entries.push((
+                idx,
+                OffloadLocation::SinglePart {
+                    part_index: parts.len(),
+                    start_line,
+                    end_line,
+                },
+            ));
+        } else {
+            if !current_part.is_empty() {
+                parts.push(std::mem::take(&mut current_part));
+                current_line = 1;
+            }
+            let first_part = parts.len();
+            for chunk in split_utf8_chunks(text, max_part_bytes) {
+                parts.push(chunk.to_owned());
+            }
+            let last_part = parts.len() - 1;
+            offloaded_entries.push((
+                idx,
+                OffloadLocation::MultiPart {
+                    first_part,
+                    last_part,
+                },
+            ));
         }
     }
+    if !current_part.is_empty() {
+        parts.push(current_part);
+    }
+
+    let total_parts = parts.len();
+    let mut stored_parts: Vec<Option<StoredPart>> = Vec::with_capacity(total_parts);
+    stored_parts.resize_with(total_parts, || None);
+    let mut storage_error: Option<String> = None;
+    if let Some(files) = files {
+        for (part_index, part_text) in parts.into_iter().enumerate() {
+            let part_no = (total_parts > 1).then_some(part_index + 1);
+            let file_name = offload_file_name(tool_name, part_no);
+            let bytes = part_text.len();
+            let lines = line_count(&part_text);
+            match AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(files)
+                .put(
+                    session_id.to_owned(),
+                    file_name.clone(),
+                    part_text.into_bytes(),
+                    cancel.clone(),
+                )
+                .await
+            {
+                Ok(stored) => {
+                    let blob_ref = format!(
+                        "{}session-files/{}/{}",
+                        dim_agent_capabilities::host::BLOB_REF_PREFIX,
+                        stored.file_id,
+                        file_name,
+                    );
+                    stored_parts[part_index] = Some(StoredPart {
+                        blob_ref,
+                        bytes,
+                        lines,
+                    });
+                }
+                Err(error) => {
+                    if error.code == dim_agent_capabilities::host::SessionFileErrorCode::Cancelled
+                        || cancel.is_cancelled()
+                    {
+                        return Err(HostError::Cancelled(error.message));
+                    }
+                    storage_error = Some(truncate_error_reason(&error.message));
+                    break;
+                }
+            }
+        }
+    } else {
+        storage_error = Some("session file storage unavailable".to_owned());
+    }
+
+    let upstream_is_error = result.is_error == Some(true);
+    let outcome_label = if upstream_is_error {
+        "MCP tool error"
+    } else {
+        "MCP tool succeeded"
+    };
+    let multiple_offloaded = offloaded_entries.len() > 1;
+    let mut announced_parts = vec![false; total_parts];
+    let mut headers: Vec<String> = Vec::with_capacity(offloaded_entries.len());
+
+    for (seg_idx, location) in &offloaded_entries {
+        let ContentSegment::Text(text) = &segments[*seg_idx] else {
+            continue;
+        };
+        let seg_bytes = text.len();
+        let header = match *location {
+            OffloadLocation::SinglePart {
+                part_index,
+                start_line,
+                end_line,
+            } => {
+                if let Some(part) = &stored_parts[part_index] {
+                    let range = format_line_range(start_line, end_line);
+                    if !announced_parts[part_index] {
+                        announced_parts[part_index] = true;
+                        if total_parts > 1 {
+                            format!(
+                                "MCP output ({seg_bytes} bytes) saved to part {}/{total_parts} {} ({range}; read with offset/limit).",
+                                part_index + 1,
+                                part.blob_ref,
+                            )
+                        } else if !multiple_offloaded {
+                            format!(
+                                "MCP output ({seg_bytes} bytes) saved to {} (read with offset/limit).",
+                                part.blob_ref,
+                            )
+                        } else {
+                            format!(
+                                "MCP output ({seg_bytes} bytes) saved to {} ({range}; read with offset/limit).",
+                                part.blob_ref,
+                            )
+                        }
+                    } else if total_parts == 1 {
+                        format!("MCP output ({seg_bytes} bytes): {range} of above file.")
+                    } else {
+                        format!(
+                            "MCP output ({seg_bytes} bytes): {range} of part {} above.",
+                            part_index + 1,
+                        )
+                    }
+                } else {
+                    let reason = storage_error.as_deref().unwrap_or("storage error");
+                    format!(
+                        "{outcome_label} ({seg_bytes} bytes); offload failed ({reason}); truncated inline."
+                    )
+                }
+            }
+            OffloadLocation::MultiPart {
+                first_part,
+                last_part,
+            } => {
+                let span_total = last_part - first_part + 1;
+                let saved_count = (first_part..=last_part)
+                    .filter(|&part_idx| stored_parts[part_idx].is_some())
+                    .count();
+                if saved_count == 0 {
+                    let reason = storage_error.as_deref().unwrap_or("storage error");
+                    format!(
+                        "{outcome_label} ({seg_bytes} bytes); offload failed ({reason}); truncated inline."
+                    )
+                } else {
+                    let mut text = if saved_count == span_total {
+                        format!(
+                            "MCP output ({seg_bytes} bytes) saved in {span_total} parts (read each with offset/limit):"
+                        )
+                    } else {
+                        let reason = storage_error.as_deref().unwrap_or("storage error");
+                        format!(
+                            "{outcome_label} ({seg_bytes} bytes); offload failed after {saved_count}/{span_total} parts ({reason}); saved parts:"
+                        )
+                    };
+                    for (offset, part_idx) in (first_part..=last_part).enumerate() {
+                        if let Some(part) = &stored_parts[part_idx] {
+                            announced_parts[part_idx] = true;
+                            text.push_str(&format!(
+                                "\n- part {}/{span_total} ({} bytes, {} lines): {}",
+                                offset + 1,
+                                part.bytes,
+                                part.lines,
+                                part.blob_ref,
+                            ));
+                        }
+                    }
+                    text
+                }
+            }
+        };
+        headers.push(header);
+    }
+
+    const PREVIEW_PREFIX: &str = "\nPreview:\n";
+    let header_bytes: usize = headers.iter().map(String::len).sum();
+    let mut remaining_preview = max_inline_text_bytes
+        .saturating_sub(kept_inline_bytes.saturating_add(header_bytes))
+        .min(OFFLOAD_PREVIEW_MAX_BYTES);
+    let slot_total = offloaded_entries.len();
+    for (pos, ((seg_idx, _), header)) in
+        offloaded_entries.iter().zip(headers.iter_mut()).enumerate()
+    {
+        let ContentSegment::Text(text) = &segments[*seg_idx] else {
+            continue;
+        };
+        let slots = slot_total - pos;
+        let share = remaining_preview / slots;
+        if share > PREVIEW_PREFIX.len() {
+            let allowed = share - PREVIEW_PREFIX.len();
+            let preview = &text[..text.floor_char_boundary(allowed.min(text.len()))];
+            if !preview.is_empty() {
+                header.push_str(PREVIEW_PREFIX);
+                header.push_str(preview);
+                remaining_preview =
+                    remaining_preview.saturating_sub(PREVIEW_PREFIX.len() + preview.len());
+            }
+        }
+    }
+
+    if was_single_text {
+        result.content = ToolContent::Text(headers.pop().unwrap_or_default());
+    } else {
+        let mut header_iter = headers.into_iter();
+        let mut rebuilt = Vec::with_capacity(segments.len());
+        for (idx, seg) in segments.drain(..).enumerate() {
+            match seg {
+                ContentSegment::Image(source) => {
+                    rebuilt.push(ToolContentBlock::Image { source });
+                }
+                ContentSegment::Text(text) => {
+                    if offloaded[idx] {
+                        rebuilt.push(ToolContentBlock::Text {
+                            text: header_iter.next().unwrap_or_default(),
+                        });
+                    } else {
+                        rebuilt.push(ToolContentBlock::Text { text });
+                    }
+                }
+            }
+        }
+        result.content = ToolContent::Blocks(rebuilt);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod offload_tests {
+    use super::*;
+    use dim_agent_capabilities::host::{
+        SessionFileError, SessionFileErrorCode, SessionFiles, SessionFilesService,
+        StoredSessionFile,
+    };
+    use std::{future::Future, path::PathBuf, pin::Pin};
+
+    struct RecordingFiles {
+        stored: Mutex<Vec<(String, String, Vec<u8>)>>,
+        fail_after: Option<usize>,
+    }
+
+    impl SessionFilesService for RecordingFiles {
+        fn put(
+            &self,
+            _: String,
+            name: String,
+            content: Vec<u8>,
+            _: CancellationToken,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = std::result::Result<StoredSessionFile, SessionFileError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            let mut guard = self.stored.lock().unwrap();
+            if self.fail_after.is_some_and(|limit| guard.len() >= limit) {
+                return Box::pin(async {
+                    Err(SessionFileError {
+                        code: SessionFileErrorCode::Storage,
+                        message: "part write failed".into(),
+                    })
+                });
+            }
+            let file_id = uuid::Uuid::new_v4().to_string();
+            let bytes = content.len() as u64;
+            let path = PathBuf::from(&name);
+            guard.push((file_id.clone(), name, content));
+            Box::pin(async move {
+                Ok(StoredSessionFile {
+                    file_id,
+                    path,
+                    bytes,
+                })
+            })
+        }
+
+        fn register(
+            &self,
+            _: String,
+            _: PathBuf,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<(), SessionFileError>> + Send + '_>>
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn owns(
+            &self,
+            _: String,
+            _: PathBuf,
+        ) -> Pin<Box<dyn Future<Output = std::result::Result<bool, SessionFileError>> + Send + '_>>
+        {
+            Box::pin(async { Ok(false) })
+        }
+
+        fn owned_paths(
+            &self,
+            _: String,
+        ) -> Pin<
+            Box<
+                dyn Future<Output = std::result::Result<Vec<PathBuf>, SessionFileError>>
+                    + Send
+                    + '_,
+            >,
+        > {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn payload_above_part_limit_splits_losslessly_and_handles_partial_failure() {
+        let payload = (1..=12)
+            .map(|line| format!("RECORD-{line:02}: 你好-🦀-0123456789abcdef\n"))
+            .collect::<String>()
+            + "FINAL-CURSOR: page-999-complete\n";
+        assert!(payload.len() > 256);
+        let recorder = Arc::new(RecordingFiles {
+            stored: Mutex::new(Vec::new()),
+            fail_after: None,
+        });
+        let files = SessionFiles::new(recorder.clone());
+        let mut result = ToolResult {
+            content: ToolContent::Blocks(vec![ToolContentBlock::Text {
+                text: payload.clone(),
+            }]),
+            is_error: Some(false),
+            ..ToolResult::default()
+        };
+        offload_oversized_text_with_part_limit(
+            Some(&files),
+            "session-1",
+            "dump_api",
+            256,
+            180,
+            &mut result,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let stored = recorder.stored.lock().unwrap();
+        assert!(
+            stored.len() >= 3,
+            "expected multiple parts: {}",
+            stored.len()
+        );
+        let mut reconstructed = String::new();
+        for (index, (_, name, bytes)) in stored.iter().enumerate() {
+            assert!(bytes.len() <= 180, "part exceeded limit: {}", bytes.len());
+            assert_eq!(name, &format!("mcp-dump_api-p{}.txt", index + 1));
+            reconstructed.push_str(std::str::from_utf8(bytes).expect("valid UTF-8 part"));
+        }
+        assert_eq!(reconstructed, payload);
+        let ToolContent::Blocks(blocks) = &result.content else {
+            panic!("expected blocks");
+        };
+        let ToolContentBlock::Text { text } = &blocks[0] else {
+            panic!("expected text");
+        };
+        assert!(text.contains(&format!("saved in {} parts", stored.len())));
+        assert!(text.contains("/mcp-dump_api-p1.txt"));
+        assert!(text.contains(&format!("/mcp-dump_api-p{}.txt", stored.len())));
+        assert!(!text.contains("truncated"));
+
+        let partial = Arc::new(RecordingFiles {
+            stored: Mutex::new(Vec::new()),
+            fail_after: Some(1),
+        });
+        let partial_files = SessionFiles::new(partial.clone());
+        let mut partial_result = ToolResult {
+            content: ToolContent::Blocks(vec![ToolContentBlock::Text { text: payload }]),
+            is_error: Some(false),
+            ..ToolResult::default()
+        };
+        offload_oversized_text_with_part_limit(
+            Some(&partial_files),
+            "session-1",
+            "dump_api",
+            256,
+            180,
+            &mut partial_result,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(partial_result.is_error, Some(false));
+        let ToolContent::Blocks(partial_blocks) = &partial_result.content else {
+            panic!("expected blocks");
+        };
+        let ToolContentBlock::Text { text: partial_text } = &partial_blocks[0] else {
+            panic!("expected text");
+        };
+        assert!(partial_text.contains("MCP tool succeeded"));
+        assert!(partial_text.contains("part write failed"));
+        assert!(partial_text.contains("/mcp-dump_api-p1.txt"));
+        assert!(!partial_text.contains("/mcp-dump_api-p2.txt"));
+    }
 }

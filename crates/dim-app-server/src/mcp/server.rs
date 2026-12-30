@@ -1644,12 +1644,8 @@ fn content_contains_structured(blocks: &[ToolContentBlock], structured: &JsonObj
             let trimmed = text.trim();
             trimmed.starts_with('{')
                 && trimmed.ends_with('}')
-                && serde_json::from_str::<serde_json::Value>(trimmed)
+                && serde_json::from_str::<JsonObject>(trimmed)
                     .ok()
-                    .and_then(|value| match value {
-                        serde_json::Value::Object(object) => Some(object),
-                        _ => None,
-                    })
                     .is_some_and(|object| object == *structured)
         }
         ToolContentBlock::Image { .. } => false,
