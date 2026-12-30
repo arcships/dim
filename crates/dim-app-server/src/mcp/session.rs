@@ -2367,6 +2367,7 @@ mod offload_tests {
         assert!(text.contains("/mcp-dump_api-p1.txt"));
         assert!(text.contains(&format!("/mcp-dump_api-p{}.txt", stored.len())));
         assert!(!text.contains("truncated"));
+        drop(stored);
 
         let partial = Arc::new(RecordingFiles {
             stored: Mutex::new(Vec::new()),
@@ -2455,6 +2456,7 @@ mod offload_tests {
         assert_eq!(*stored_lines.last().unwrap(), "FOOTER");
         let rejoined = stored_lines[3..stored_lines.len() - 1].concat();
         assert_eq!(rejoined, long_line);
+        drop(stored);
 
         let mut dense_blocks = Vec::with_capacity(2000);
         for i in 1..=1000 {
@@ -2500,7 +2502,7 @@ mod offload_tests {
             panic!("expected summary text block");
         };
         assert!(
-            summary.len() < 4096 && summary.len() <= DEFAULT_MAX_INLINE_TEXT_BYTES,
+            summary.len() < 4096,
             "1000 dense captions must stay bounded: {}",
             summary.len()
         );

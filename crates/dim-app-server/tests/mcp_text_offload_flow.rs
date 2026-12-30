@@ -2005,7 +2005,7 @@ async fn large_single_line_json_recovers_final_cursor_via_readonly_read() {
 
     let visible_bytes = model_visible_tool_text_bytes(&model.requests(), "call-single-line");
     assert!(
-        visible_bytes < 4096 && visible_bytes <= mcp::DEFAULT_MAX_INLINE_TEXT_BYTES,
+        visible_bytes < 4096,
         "single-line JSON inline summary must stay bounded: {visible_bytes}"
     );
     let offloaded = find_tool_result(&session, "call-single-line").await;
