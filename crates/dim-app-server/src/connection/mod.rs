@@ -59,7 +59,7 @@ use rutis::{Ctx, Error};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -81,6 +81,7 @@ pub(crate) use upload_staging::UploadStaging;
 
 const MAX_REQUESTS: usize = 64;
 const CONTROL_RESERVE: usize = 8;
+const MAX_CANCELLED_SUBMISSIONS: usize = 1024;
 
 const SUMMARY_READ_ATTEMPTS: usize = 2;
 
@@ -180,6 +181,10 @@ struct CreateLaunchFingerprint<'a> {
     append_system_prompt_sha256: Option<String>,
     #[serde(flatten)]
     instructions: dim_agent_runtime::InstructionSources,
+    #[serde(skip_serializing_if = "dim_agent_runtime::InstructionMode::is_auto")]
+    environment_context: dim_agent_runtime::InstructionMode,
+    #[serde(skip_serializing_if = "dim_agent_runtime::InstructionMode::is_auto")]
+    input_guide: dim_agent_runtime::InstructionMode,
     tools: &'a Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     skills: &'a Option<Vec<String>>,
@@ -259,6 +264,8 @@ pub(crate) fn create_launch_fingerprint(
         system_prompt_sha256: params.system_prompt.as_deref().map(sha256_hex),
         append_system_prompt_sha256: params.append_system_prompt.as_deref().map(sha256_hex),
         instructions: params.instructions(),
+        environment_context: params.environment_context.unwrap_or_default(),
+        input_guide: params.input_guide.unwrap_or_default(),
         tools: &params.tools,
         skills: &params.skills,
         permission_policy: &params.permission_policy,
@@ -562,6 +569,39 @@ impl Writer {
     }
 }
 
+#[derive(Default)]
+pub(super) struct ConnectionCancelledSubmissions {
+    order: VecDeque<(String, String)>,
+    entries: HashSet<(String, String)>,
+}
+
+impl ConnectionCancelledSubmissions {
+    fn record(&mut self, key: (String, String)) {
+        if !self.entries.insert(key.clone()) {
+            return;
+        }
+        if self.order.len() >= MAX_CANCELLED_SUBMISSIONS
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key);
+    }
+
+    fn contains(&self, key: &(String, String)) -> bool {
+        self.entries.contains(key)
+    }
+
+    fn remove_session(&mut self, session_id: &str) {
+        self.entries.retain(|(session, _)| session != session_id);
+        self.order.retain(|(session, _)| session != session_id);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 pub(crate) struct Connection {
     pub(crate) id: String,
     pub(crate) version: OnceLock<u32>,
@@ -579,9 +619,23 @@ pub(crate) struct Connection {
     shutdown_reply: Mutex<Option<(RequestId, Option<Arc<DrainControl>>)>>,
     ids: Mutex<HashMap<RequestId, Option<CancellationToken>>>,
     attachments: Mutex<HashMap<String, Attachment>>,
+    cancelled_submissions: Mutex<ConnectionCancelledSubmissions>,
     transitions: tokio::sync::Mutex<()>,
     next_attachment: AtomicU64,
     attention_watch: OnceLock<()>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if !self
+            .cancelled_submissions
+            .get_mut()
+            .expect("cancelled submissions")
+            .is_empty()
+        {
+            self.hub.prune_cancelled_owners();
+        }
+    }
 }
 struct Inflight {
     connection: Arc<Connection>,
@@ -780,6 +834,7 @@ impl Connection {
             hub,
             ids: Mutex::new(HashMap::new()),
             attachments: Mutex::new(HashMap::new()),
+            cancelled_submissions: Mutex::new(ConnectionCancelledSubmissions::default()),
             transitions: tokio::sync::Mutex::new(()),
             next_attachment: AtomicU64::new(1),
             attention_watch: OnceLock::new(),
@@ -1019,6 +1074,7 @@ impl Connection {
                                                 "session.input.acrossBranches",
                                                 "session.stop",
                                                 "session.stop.turnId",
+                                                "session.stop.submissionId",
                                                 "session.keys",
                                                 "session.input_lookup",
                                                 "session.create",
@@ -1067,14 +1123,16 @@ impl Connection {
                                                     features.push(usage);
                                                 }
                                                 let tool_live = dim_agent_types::TOOL_LIVE_FEATURE;
-                                                if dim_agent_runtime::has_part(
-                                                    &self.hub.parts,
-                                                    dim_agent_runtime::PartScope::Session,
-                                                    "ToolMethods",
-                                                ) && params
-                                                    .features
-                                                    .iter()
-                                                    .any(|f| f == tool_live)
+                                                let installed = |name| {
+                                                    dim_agent_runtime::has_part(
+                                                        &self.hub.parts,
+                                                        dim_agent_runtime::PartScope::Session,
+                                                        name,
+                                                    )
+                                                };
+                                                if params.features.iter().any(|f| f == tool_live)
+                                                    && installed("ToolMethods")
+                                                    && installed("ToolLive")
                                                 {
                                                     features.push(tool_live);
                                                 }
@@ -1102,9 +1160,7 @@ impl Connection {
                                             }
                                             if self.hub.config().database_path.is_some() {
                                                 features.push("session.fork");
-                                                if params.protocol_version >= 4 {
-                                                    features.push("session.fork.branch");
-                                                }
+                                                features.push("session.fork.branch");
                                                 features.push("session.fork.expectedConfig");
                                                 features.push("session.import");
                                                 features.push("session.history.latestTurn");
@@ -1368,6 +1424,30 @@ impl Connection {
             .expect("attachments")
             .contains_key(id)
     }
+    pub(super) fn record_cancelled_submission(
+        self: &Arc<Self>,
+        session_id: &str,
+        submission_id: &str,
+    ) {
+        let key = (session_id.to_owned(), submission_id.to_owned());
+        self.cancelled_submissions
+            .lock()
+            .expect("cancelled submissions")
+            .record(key);
+        self.hub.register_cancelled_owner(self);
+    }
+    pub(super) fn has_cancelled_submission(&self, key: &(String, String)) -> bool {
+        self.cancelled_submissions
+            .lock()
+            .expect("cancelled submissions")
+            .contains(key)
+    }
+    pub(super) fn clear_session_cancellations(&self, session_id: &str) {
+        self.cancelled_submissions
+            .lock()
+            .expect("cancelled submissions")
+            .remove_session(session_id);
+    }
     async fn scoped_route_admission(
         &self,
         rpc: &RpcService,
@@ -1606,6 +1686,8 @@ impl Connection {
                 append_system_prompt: None,
                 project_instructions: None,
                 user_instructions: None,
+                environment_context: None,
+                input_guide: None,
                 tools: None,
                 skills: None,
                 permission_policy: None,
@@ -1964,7 +2046,12 @@ impl Connection {
             }
             Call::HistoryDetail(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::Keys(p) => (Some(&p.session_id), Some(&p.branch_id)),
-            Call::Stop(p) => (Some(&p.session_id), Some(&p.branch_id)),
+            Call::Stop(p) => {
+                if p.submission_id.is_some() && self.protocol_version() < 3 {
+                    return Err(RpcError::invalid("submissionId requires protocol v3"));
+                }
+                (Some(&p.session_id), Some(&p.branch_id))
+            }
             Call::Idle(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::ApprovalRespond(p) => (Some(&p.session_id), Some(&p.branch_id)),
             Call::PermissionGet(p) | Call::SessionSkills(p) => (Some(&p.session_id), None),
@@ -3089,6 +3176,8 @@ impl Connection {
         let mut config = crate::agents::session_config(&host_profile, &rpc.config.session_defaults);
         config.cwd = envs_plan.pre_provision_cwd();
         config.instructions = params.instructions();
+        config.environment_context = params.environment_context.unwrap_or_default();
+        config.input_guide = params.input_guide.unwrap_or_default();
         if let Some(prompt) = params.system_prompt {
             config.system_prompt = prompt;
         }
