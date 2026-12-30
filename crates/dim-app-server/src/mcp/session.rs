@@ -2344,30 +2344,31 @@ mod offload_tests {
         .await
         .unwrap();
 
-        let stored = recorder.stored.lock().unwrap();
-        assert!(
-            stored.len() >= 3,
-            "expected multiple parts: {}",
-            stored.len()
-        );
-        let mut reconstructed = String::new();
-        for (index, (_, name, bytes)) in stored.iter().enumerate() {
-            assert!(bytes.len() <= 180, "part exceeded limit: {}", bytes.len());
-            assert_eq!(name, &format!("mcp-dump_api-p{}.txt", index + 1));
-            reconstructed.push_str(std::str::from_utf8(bytes).expect("valid UTF-8 part"));
+        {
+            let stored = recorder.stored.lock().unwrap();
+            assert!(
+                stored.len() >= 3,
+                "expected multiple parts: {}",
+                stored.len()
+            );
+            let mut reconstructed = String::new();
+            for (index, (_, name, bytes)) in stored.iter().enumerate() {
+                assert!(bytes.len() <= 180, "part exceeded limit: {}", bytes.len());
+                assert_eq!(name, &format!("mcp-dump_api-p{}.txt", index + 1));
+                reconstructed.push_str(std::str::from_utf8(bytes).expect("valid UTF-8 part"));
+            }
+            assert_eq!(reconstructed, payload);
+            let ToolContent::Blocks(blocks) = &result.content else {
+                panic!("expected blocks");
+            };
+            let ToolContentBlock::Text { text } = &blocks[0] else {
+                panic!("expected text");
+            };
+            assert!(text.contains(&format!("saved in {} parts", stored.len())));
+            assert!(text.contains("/mcp-dump_api-p1.txt"));
+            assert!(text.contains(&format!("/mcp-dump_api-p{}.txt", stored.len())));
+            assert!(!text.contains("truncated"));
         }
-        assert_eq!(reconstructed, payload);
-        let ToolContent::Blocks(blocks) = &result.content else {
-            panic!("expected blocks");
-        };
-        let ToolContentBlock::Text { text } = &blocks[0] else {
-            panic!("expected text");
-        };
-        assert!(text.contains(&format!("saved in {} parts", stored.len())));
-        assert!(text.contains("/mcp-dump_api-p1.txt"));
-        assert!(text.contains(&format!("/mcp-dump_api-p{}.txt", stored.len())));
-        assert!(!text.contains("truncated"));
-        drop(stored);
 
         let partial = Arc::new(RecordingFiles {
             stored: Mutex::new(Vec::new()),
@@ -2434,29 +2435,30 @@ mod offload_tests {
         .await
         .unwrap();
 
-        let stored = recorder.stored.lock().unwrap();
-        assert_eq!(stored.len(), 1);
-        let stored_text = std::str::from_utf8(&stored[0].2).unwrap();
-        let stored_lines: Vec<&str> = stored_text.lines().collect();
-        assert_eq!(stored_lines[0], "[mcp-offload-index]");
-        assert!(
-            stored_lines[1].starts_with("wrapped lines 4-")
-                && stored_lines[1].contains("join without newline"),
-            "{}",
-            stored_lines[1]
-        );
-        for line in &stored_lines[2..] {
+        {
+            let stored = recorder.stored.lock().unwrap();
+            assert_eq!(stored.len(), 1);
+            let stored_text = std::str::from_utf8(&stored[0].2).unwrap();
+            let stored_lines: Vec<&str> = stored_text.lines().collect();
+            assert_eq!(stored_lines[0], "[mcp-offload-index]");
             assert!(
-                line.len() <= MAX_STORED_LINE_BYTES,
-                "stored line exceeds bound: {}",
-                line.len()
+                stored_lines[1].starts_with("wrapped lines 4-")
+                    && stored_lines[1].contains("join without newline"),
+                "{}",
+                stored_lines[1]
             );
+            for line in &stored_lines[2..] {
+                assert!(
+                    line.len() <= MAX_STORED_LINE_BYTES,
+                    "stored line exceeds bound: {}",
+                    line.len()
+                );
+            }
+            assert_eq!(stored_lines[2], "HEADER");
+            assert_eq!(*stored_lines.last().unwrap(), "FOOTER");
+            let rejoined = stored_lines[3..stored_lines.len() - 1].concat();
+            assert_eq!(rejoined, long_line);
         }
-        assert_eq!(stored_lines[2], "HEADER");
-        assert_eq!(*stored_lines.last().unwrap(), "FOOTER");
-        let rejoined = stored_lines[3..stored_lines.len() - 1].concat();
-        assert_eq!(rejoined, long_line);
-        drop(stored);
 
         let mut dense_blocks = Vec::with_capacity(2000);
         for i in 1..=1000 {
