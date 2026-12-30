@@ -1862,6 +1862,26 @@ async fn plugin_tool_runs_plugin_commands() {
         listed,
         call(&mut client, "plugin.list", json!({})).await["result"]
     );
+    let services = plugin_reply(&mut client, &server, &session, "services").await;
+    assert!(
+        services["services"]["process"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "partRegistry")),
+        "{services}"
+    );
+    assert!(
+        services["workspaceTools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|name| name == "exec")),
+        "{services}"
+    );
+    let slots = plugin_reply(&mut client, &server, &session, "slots").await;
+    assert!(
+        slots
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["slot"] == "AutoReview")),
+        "{slots}"
+    );
     assert_eq!(
         item(&json!({"result": listed}), "plugin-authoring")["use"],
         "default"
@@ -1910,7 +1930,7 @@ async fn plugin_tool_runs_plugin_commands() {
         .await;
     assert_ok(&created);
     let watched = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    for command in ["list", "help"] {
+    for command in ["list", "services", "slots", "help"] {
         let (text, error) = plugin(&mut client, &server, &watched, command).await;
         assert!(!error, "{command}: {text}");
     }
@@ -6072,32 +6092,51 @@ async fn plugin_services_returns_live_scoped_catalog_tools_and_slots() {
         "{result}"
     );
     let process = result["services"]["process"].as_array().unwrap();
+    for expected in [
+        "settings",
+        "partRegistry",
+        "credentialVariables",
+        "reservedMethods",
+        "env@local",
+        "fileStorage@local",
+        "hostPlatform@local",
+    ] {
+        assert!(
+            process.iter().any(|entry| {
+                entry["name"] == expected
+                    && entry["providers"]
+                        .as_array()
+                        .is_some_and(|providers| !providers.is_empty())
+            }),
+            "missing live provider for {expected}\n{result}"
+        );
+    }
+    for excluded in [
+        "rutis/loader",
+        "rutis/sessions",
+        "sessionStore",
+        "sqliteStorage",
+        "modelHost",
+        "agentIndex",
+    ] {
+        assert!(
+            process.iter().all(|entry| entry["name"] != excluded),
+            "internal service {excluded} should not appear in plugin.services\n{result}"
+        );
+    }
+    let session_services = result["services"]["session"].as_array().unwrap();
+    assert_eq!(session_services.len(), 21, "{result}");
     assert!(
-        process.iter().any(|entry| {
-            entry["name"] == "settings"
-                && entry["providers"]
-                    .as_array()
-                    .is_some_and(|providers| !providers.is_empty())
-        }),
+        session_services.iter().any(|name| name == "toolRegistry"),
         "{result}"
     );
+    let branch_services = result["services"]["branch"].as_array().unwrap();
+    assert_eq!(branch_services.len(), 18, "{result}");
     assert!(
-        result["services"]["session"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|name| name == "toolRegistry"),
+        branch_services.iter().any(|name| name == "agentLoop"),
         "{result}"
     );
-    assert!(
-        result["services"]["branch"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|name| name == "agentLoop"),
-        "{result}"
-    );
-    let tools = result["builtinTools"].as_array().unwrap();
+    let tools = result["workspaceTools"].as_array().unwrap();
     for expected in ["read", "exec", "execute", "run_js"] {
         assert!(
             tools.iter().any(|name| name == expected),

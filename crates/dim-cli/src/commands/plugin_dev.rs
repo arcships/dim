@@ -1,10 +1,11 @@
 use crate::{Result, sanitize::safe};
 use dim_agent_capabilities::{
-    hooks::HookEvent, methods::valid_name, tool_registry::RUN_JS_NORMAL_MODE_NOTE,
+    ScopedServiceCatalog, hooks::HookEvent, methods::valid_name, parse_scoped_services,
+    tool_registry::RUN_JS_NORMAL_MODE_NOTE, workspace_tools,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 const RUNTIME_PACKAGE_JSON: &str = include_str!("../../../../runtime/package.json");
@@ -374,54 +375,20 @@ pub(crate) fn print_slots(list: &Value, json_out: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn parse_scoped_services(dts: &str) -> BTreeMap<&'static str, Vec<String>> {
-    let mut out = BTreeMap::new();
-    for (header, scope) in [
-        ("export type ProcessServices = {", "process"),
-        ("export type SessionServices = {", "session"),
-        ("export type BranchServices = {", "branch"),
-    ] {
-        let mut names = BTreeSet::new();
-        if let Some(start) = dts.find(header) {
-            for line in dts[start + header.len()..].lines() {
-                let trimmed = line.trim();
-                if trimmed == "}" {
-                    break;
-                }
-                if let Some(name) = trimmed.split(':').next().map(str::trim)
-                    && !name.is_empty()
-                    && !name.starts_with('/')
-                    && !name.starts_with('*')
-                {
-                    names.insert(name.to_owned());
-                }
-            }
-        }
-        out.insert(scope, names.into_iter().collect());
-    }
-    out
-}
-
-fn scoped_services() -> &'static BTreeMap<&'static str, Vec<String>> {
-    static SCOPED: std::sync::OnceLock<BTreeMap<&'static str, Vec<String>>> =
-        std::sync::OnceLock::new();
+fn scoped_services() -> &'static ScopedServiceCatalog {
+    static SCOPED: std::sync::OnceLock<ScopedServiceCatalog> = std::sync::OnceLock::new();
     SCOPED.get_or_init(|| parse_scoped_services(SDK_BRANCH_SERVICES_DTS))
 }
 
 fn scoped_service_scope(service: &str) -> Option<&'static str> {
     let scoped = scoped_services();
-    ["session", "branch"]
-        .into_iter()
-        .find(|scope| scoped[*scope].iter().any(|known| known == service))
-}
-
-fn builtin_tools() -> Vec<&'static str> {
-    let mut tools: BTreeSet<&'static str> = dim_agent_capabilities::workspace_tools::TOOL_NAMES
-        .into_iter()
-        .collect();
-    tools.insert("execute");
-    tools.insert("run_js");
-    tools.into_iter().collect()
+    if scoped.session.iter().any(|known| known == service) {
+        Some("session")
+    } else if scoped.branch.iter().any(|known| known == service) {
+        Some("branch")
+    } else {
+        None
+    }
 }
 
 pub(crate) fn format_services_report(payload: &Value) -> String {
@@ -478,8 +445,8 @@ pub(crate) fn format_services_report(payload: &Value) -> String {
         lines.push(format!("  {}", names.join(", ")));
     }
     lines.push(String::new());
-    lines.push("BUILTIN TOOLS:".into());
-    let tools: Vec<String> = payload["builtinTools"]
+    lines.push("WORKSPACE TOOLS:".into());
+    let tools: Vec<String> = payload["workspaceTools"]
         .as_array()
         .into_iter()
         .flatten()
@@ -573,8 +540,8 @@ struct SdkSummaryReport<'a> {
     rutis_version: &'static str,
     daemon_log_relative_path: &'static str,
     contracts: Vec<&'static str>,
-    services: &'a BTreeMap<&'static str, Vec<String>>,
-    builtin_tools: Vec<&'static str>,
+    services: &'a ScopedServiceCatalog,
+    workspace_tools: Vec<&'static str>,
 }
 
 pub(crate) fn run_sdk(params: &Value) -> Result<i32> {
@@ -610,7 +577,7 @@ pub(crate) fn run_sdk(params: &Value) -> Result<i32> {
     }
 
     let services = scoped_services();
-    let tools = builtin_tools();
+    let tools = workspace_tools::all_tool_names();
     let contracts: Vec<&'static str> = SDK_FILES.iter().map(|(path, _)| *path).collect();
     if json_out {
         let report = SdkSummaryReport {
@@ -619,7 +586,7 @@ pub(crate) fn run_sdk(params: &Value) -> Result<i32> {
             daemon_log_relative_path: "rust/daemon.log",
             contracts,
             services,
-            builtin_tools: tools,
+            workspace_tools: tools,
         };
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -631,11 +598,11 @@ pub(crate) fn run_sdk(params: &Value) -> Result<i32> {
         println!("  daemon log: $DIMCODE_HOME/rust/daemon.log");
         println!(
             "  services:   {} process, {} session, {} branch",
-            services["process"].len(),
-            services["session"].len(),
-            services["branch"].len(),
+            services.process.len(),
+            services.session.len(),
+            services.branch.len(),
         );
-        println!("  tools:      {}", tools.join(", "));
+        println!("  workspace tools: {}", tools.join(", "));
         println!("  contracts:");
         for path in contracts {
             println!("    {path}");
@@ -849,6 +816,9 @@ fn scaffold_package_json(slug: &str, rutis_version: &str) -> String {
         "type": "module",
         "dependencies": {
             "@arcships/rutis": rutis_version
+        },
+        "devDependencies": {
+            "typescript": "^5.9.3"
         }
     });
     format!("{}\n", serde_json::to_string_pretty(&package).unwrap())
@@ -865,10 +835,15 @@ fn scaffold_tsconfig_json() -> String {
             "skipLibCheck": true,
             "paths": {
                 "dimcode/plugin": ["./.dimcode/sdk/types/plugin.d.ts"],
+                "dimcode/plugin.js": ["./.dimcode/sdk/types/plugin.d.ts"],
                 "dimcode/branch-services": ["./.dimcode/sdk/types/branch-services.d.ts"],
+                "dimcode/branch-services.js": ["./.dimcode/sdk/types/branch-services.d.ts"],
                 "dimcode/ui": ["./.dimcode/sdk/types/ui.d.ts"],
+                "dimcode/ui.js": ["./.dimcode/sdk/types/ui.d.ts"],
                 "dimcode/client-protocol": ["./.dimcode/sdk/types/client-protocol.d.ts"],
-                "dimcode/acp": ["./.dimcode/sdk/types/acp.d.ts"]
+                "dimcode/client-protocol.js": ["./.dimcode/sdk/types/client-protocol.d.ts"],
+                "dimcode/acp": ["./.dimcode/sdk/types/acp.d.ts"],
+                "dimcode/acp.js": ["./.dimcode/sdk/types/acp.d.ts"]
             }
         },
         "include": ["**/*.ts"],
@@ -3006,17 +2981,12 @@ mod tests {
         );
 
         let services = parse_scoped_services(SDK_BRANCH_SERVICES_DTS);
-        assert!(
-            services["process"]
-                .iter()
-                .any(|name| name == "partRegistry")
-        );
-        assert!(
-            services["session"]
-                .iter()
-                .any(|name| name == "toolRegistry")
-        );
-        assert!(services["branch"].iter().any(|name| name == "agentLoop"));
+        assert_eq!(services.process.len(), 40);
+        assert_eq!(services.session.len(), 21);
+        assert_eq!(services.branch.len(), 18);
+        assert!(services.process.iter().any(|name| name == "partRegistry"));
+        assert!(services.session.iter().any(|name| name == "toolRegistry"));
+        assert!(services.branch.iter().any(|name| name == "agentLoop"));
 
         let rendered = format_services_report(&json!({
             "dimcodeVersion": "0.1.0-test",
@@ -3026,7 +2996,7 @@ mod tests {
                 "session": ["toolRegistry"],
                 "branch": ["agentLoop"],
             },
-            "builtinTools": ["exec", "read"],
+            "workspaceTools": ["exec", "read"],
             "replaceableSlots": [{
                 "slot": "AutoReview",
                 "active": "builtin",
@@ -3035,6 +3005,7 @@ mod tests {
             }],
         }));
         assert!(rendered.contains("settings  [Settings]"), "{rendered}");
+        assert!(rendered.contains("WORKSPACE TOOLS:"), "{rendered}");
         assert!(rendered.contains("toolRegistry"), "{rendered}");
         assert!(rendered.contains("AutoReview"), "{rendered}");
         std::fs::remove_dir_all(root).unwrap();
@@ -3089,12 +3060,29 @@ mod tests {
                     serde_json::from_slice(&std::fs::read(dir.join("package.json")).unwrap())
                         .unwrap();
                 assert_eq!(pkg["dependencies"]["@arcships/rutis"], expected_rutis);
+                assert!(
+                    pkg["devDependencies"]["typescript"]
+                        .as_str()
+                        .is_some_and(|v| !v.is_empty())
+                );
                 let tsconfig: Value =
                     serde_json::from_slice(&std::fs::read(dir.join("tsconfig.json")).unwrap())
                         .unwrap();
                 assert_eq!(
                     tsconfig["compilerOptions"]["paths"]["dimcode/plugin"][0],
                     "./.dimcode/sdk/types/plugin.d.ts"
+                );
+                assert_eq!(
+                    tsconfig["compilerOptions"]["paths"]["dimcode/branch-services.js"][0],
+                    "./.dimcode/sdk/types/branch-services.d.ts"
+                );
+                assert_eq!(
+                    tsconfig["compilerOptions"]["paths"]["dimcode/client-protocol.js"][0],
+                    "./.dimcode/sdk/types/client-protocol.d.ts"
+                );
+                assert_eq!(
+                    tsconfig["compilerOptions"]["paths"]["dimcode/acp.js"][0],
+                    "./.dimcode/sdk/types/acp.d.ts"
                 );
             } else {
                 let hooks: Value =

@@ -34,7 +34,7 @@ Four rules apply across every Dim extension:
 
 ## Developing & Debugging Plugins Without Dim's Source Repo
 
-Both **Dim itself** (inside a user session) and **third-party coding agents** (Claude Code, Codex, Cursor, etc.) can build and debug Dim plugins using only an installed `dimcode` CLI and the `dimcode` npm package—no clone of `arcships/dim` required:
+Both **Dim itself** (inside a user session) and **third-party coding agents** (Claude Code, Codex, Cursor, etc.) can build and debug Dim plugins using only an installed `dimcode` binary—no clone of `arcships/dim` or `npm install dimcode` required:
 
 1. **Read bundled guidance & exact contracts:**
    - Load the bundled `plugin-authoring` skill ([SKILL.md](runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md)) and its self-contained `references/`:
@@ -55,7 +55,7 @@ dimcode plugin list
 ```
 
 3. **Debug at runtime without source code:**
-   - Inspect live services, built-in tools, replaceable slots, and compat translation: `dimcode plugin services --json`, `dimcode plugin slots --json`, `dimcode plugin inspect <path|id> --json`, `dimcode plugin list` (inside a session, Dim can also call `plugin` tool `services` and `slots`).
+   - Inspect live services, workspace tools, replaceable slots, and compat translation: `dimcode plugin services --json`, `dimcode plugin slots --json`, `dimcode plugin inspect <path|id> --json`, `dimcode plugin list` (inside a session, Dim can also call `plugin` tool `services` and `slots`).
    - Edit and hot-reload: `dimcode plugin reload <name>`.
    - Smoke-test a single non-interactive turn: `dimcode --home /tmp/dim-dev-home --model-config /abs/path/model.json --prompt "..."`.
    - Read plugin `console.warn` / `console.error` output and daemon diagnostics in **`$DIMCODE_HOME/rust/daemon.log`**.

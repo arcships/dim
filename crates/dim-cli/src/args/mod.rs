@@ -2306,7 +2306,10 @@ impl Options {
             && !matches!(
                 &options.action,
                 Action::Plugin { method, .. }
-                    if matches!(method.as_str(), "plugin.slots" | "plugin.check")
+                    if matches!(
+                        method.as_str(),
+                        "plugin.slots" | "plugin.services" | "plugin.sdk" | "plugin.check"
+                    )
             )
         {
             return Err(
@@ -3659,6 +3662,34 @@ mod worktree_tests {
         assert!(matches!(
             check_prefix_json.action,
             Action::Plugin { ref method, .. } if method == "plugin.check"
+        ));
+
+        let services_prefix_json = parse(&["--json", "plugin", "services"]).unwrap();
+        assert!(services_prefix_json.json);
+        assert!(matches!(
+            services_prefix_json.action,
+            Action::Plugin { ref method, .. } if method == "plugin.services"
+        ));
+
+        let services_suffix_json = parse(&["plugin", "services", "--json"]).unwrap();
+        assert!(matches!(
+            services_suffix_json.action,
+            Action::Plugin { ref method, ref params }
+                if method == "plugin.services" && params["__json"] == true
+        ));
+
+        let sdk_prefix_json = parse(&["--json", "plugin", "sdk"]).unwrap();
+        assert!(sdk_prefix_json.json);
+        assert!(matches!(
+            sdk_prefix_json.action,
+            Action::Plugin { ref method, .. } if method == "plugin.sdk"
+        ));
+
+        let sdk_suffix_json = parse(&["plugin", "sdk", "--json"]).unwrap();
+        assert!(matches!(
+            sdk_suffix_json.action,
+            Action::Plugin { ref method, ref params }
+                if method == "plugin.sdk" && params["__json"] == true
         ));
 
         assert!(parse(&["--json", "plugin", "list"]).is_err());

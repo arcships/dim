@@ -219,17 +219,36 @@ fn row_value_forwards_provides_when_non_empty() {
 
 #[test]
 fn parse_scoped_services_covers_process_session_and_branch_catalogs() {
-    let scoped = parse_scoped_services(BRANCH_SERVICES_DTS);
-    assert!(scoped["process"].iter().any(|name| name == "partRegistry"));
-    assert!(scoped["process"].iter().any(|name| name == "settings"));
-    assert!(scoped["process"].iter().any(|name| name == "pluginFiles"));
-    assert!(scoped["session"].iter().any(|name| name == "toolRegistry"));
-    assert!(
-        scoped["session"]
-            .iter()
-            .any(|name| name == "sessionMethods")
-    );
-    assert!(scoped["branch"].iter().any(|name| name == "agentLoop"));
+    let scoped = dim_agent_capabilities::parse_scoped_services(BRANCH_SERVICES_DTS);
+    assert_eq!(scoped.process.len(), 40, "{:?}", scoped.process);
+    assert_eq!(scoped.session.len(), 21, "{:?}", scoped.session);
+    assert_eq!(scoped.branch.len(), 18, "{:?}", scoped.branch);
+    for expected in [
+        "partRegistry",
+        "settings",
+        "pluginFiles",
+        "credentialVariables",
+        "dimAccount",
+        "reservedMethods",
+        "collaborationMember",
+    ] {
+        assert!(
+            scoped.process.iter().any(|name| name == expected),
+            "missing process service {expected}"
+        );
+    }
+    for expected in ["toolRegistry", "sessionMethods", "timelineStore"] {
+        assert!(
+            scoped.session.iter().any(|name| name == expected),
+            "missing session service {expected}"
+        );
+    }
+    for expected in ["agentLoop", "branchLine", "shellSession"] {
+        assert!(
+            scoped.branch.iter().any(|name| name == expected),
+            "missing branch service {expected}"
+        );
+    }
     assert!(!pinned_rutis_version().is_empty());
 }
 

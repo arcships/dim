@@ -1508,37 +1508,75 @@ struct ServicesReply {
     dimcode_version: &'static str,
     rutis_version: &'static str,
     services: ScopedServicesReply,
-    builtin_tools: Vec<&'static str>,
+    workspace_tools: Vec<&'static str>,
     replaceable_slots: Vec<ReplaceableSlotEntry>,
 }
 
 impl Manager {
-    async fn services_reply(&self) -> ServicesReply {
-        let provided = self.provided_services();
-        let mut service_providers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (slot, services) in &provided {
-            for service in services {
-                service_providers
-                    .entry(service.clone())
+    fn live_service_providers(&self) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<String>) {
+        let Some(catalog) = self.state.catalog.get() else {
+            return (BTreeMap::new(), BTreeSet::new());
+        };
+        let diagnostics = self.ctx.diagnostics();
+        let plugins: BTreeMap<_, _> = diagnostics
+            .plugins
+            .iter()
+            .map(|plugin| (plugin.id, plugin))
+            .collect();
+        let owner_name = |mut id: rutis::host::PluginId| -> Option<&str> {
+            let mut seen = BTreeSet::new();
+            let mut fallback = None;
+            while seen.insert(id) {
+                let plugin = plugins.get(&id)?;
+                if let Some(row) = plugin.row.as_deref() {
+                    return Some(row.strip_prefix("plugin:").unwrap_or(row));
+                }
+                if !plugin.name.is_empty() {
+                    fallback = Some(plugin.name.as_str());
+                }
+                let Some(parent) = plugin.parent else {
+                    break;
+                };
+                id = parent;
+            }
+            fallback
+        };
+        let host_dispatch = std::any::TypeId::of::<dyn rutis_bridge::session::HostDispatch>();
+        let mut providers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut bridge_services = BTreeSet::new();
+        for binding in &diagnostics.bindings {
+            if binding.removing {
+                continue;
+            }
+            let Some(service) = catalog_service_name(catalog, &binding.key) else {
+                continue;
+            };
+            if binding.key.type_id() == host_dispatch {
+                bridge_services.insert(service.clone());
+            }
+            if let Some(owner) = owner_name(binding.provider) {
+                providers
+                    .entry(service)
                     .or_default()
-                    .insert(slot.clone());
+                    .insert(owner.to_owned());
             }
         }
-        let scoped = parse_scoped_services(BRANCH_SERVICES_DTS);
-        let session_services = scoped.get("session").cloned().unwrap_or_default();
-        let branch_services = scoped.get("branch").cloned().unwrap_or_default();
-        let session_set: BTreeSet<&str> = session_services.iter().map(String::as_str).collect();
-        let branch_set: BTreeSet<&str> = branch_services.iter().map(String::as_str).collect();
+        (providers, bridge_services)
+    }
 
-        let mut process_names: BTreeSet<String> = scoped
-            .get("process")
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        for service in service_providers.keys() {
-            if !session_set.contains(service.as_str()) && !branch_set.contains(service.as_str()) {
-                process_names.insert(service.clone());
+    async fn services_reply(&self) -> ServicesReply {
+        let (mut service_providers, bridge_services) = self.live_service_providers();
+        let scoped = dim_agent_capabilities::parse_scoped_services(BRANCH_SERVICES_DTS);
+        let session_set: BTreeSet<&str> = scoped.session.iter().map(String::as_str).collect();
+        let branch_set: BTreeSet<&str> = scoped.branch.iter().map(String::as_str).collect();
+
+        let mut process_names: BTreeSet<String> = scoped.process.into_iter().collect();
+        for service in bridge_services {
+            if !service.starts_with("rutis/")
+                && !session_set.contains(service.as_str())
+                && !branch_set.contains(service.as_str())
+            {
+                process_names.insert(service);
             }
         }
         let process_entries: Vec<ProcessServiceEntry> = process_names
@@ -1551,12 +1589,6 @@ impl Manager {
                 ProcessServiceEntry { name, providers }
             })
             .collect();
-
-        let mut builtin_tools: BTreeSet<&str> = dim_agent_capabilities::workspace_tools::TOOL_NAMES
-            .into_iter()
-            .collect();
-        builtin_tools.insert("execute");
-        builtin_tools.insert("run_js");
 
         let list = self.list().await;
         let replaceable_slots: Vec<ReplaceableSlotEntry> = list
@@ -1604,10 +1636,10 @@ impl Manager {
             rutis_version: pinned_rutis_version(),
             services: ScopedServicesReply {
                 process: process_entries,
-                session: session_services,
-                branch: branch_services,
+                session: scoped.session,
+                branch: scoped.branch,
             },
-            builtin_tools: builtin_tools.into_iter().collect(),
+            workspace_tools: dim_agent_capabilities::workspace_tools::all_tool_names(),
             replaceable_slots,
         }
     }
@@ -1627,34 +1659,6 @@ pub(super) fn pinned_rutis_version() -> &'static str {
             .expect("runtime/package.json pins @arcships/rutis")
             .to_owned()
     })
-}
-
-pub(super) fn parse_scoped_services(dts: &str) -> BTreeMap<&'static str, Vec<String>> {
-    let mut out = BTreeMap::new();
-    for (header, scope) in [
-        ("export type ProcessServices = {", "process"),
-        ("export type SessionServices = {", "session"),
-        ("export type BranchServices = {", "branch"),
-    ] {
-        let mut names = BTreeSet::new();
-        if let Some(start) = dts.find(header) {
-            for line in dts[start + header.len()..].lines() {
-                let trimmed = line.trim();
-                if trimmed == "}" {
-                    break;
-                }
-                if let Some(name) = trimmed.split(':').next().map(str::trim)
-                    && !name.is_empty()
-                    && !name.starts_with('/')
-                    && !name.starts_with('*')
-                {
-                    names.insert(name.to_owned());
-                }
-            }
-        }
-        out.insert(scope, names.into_iter().collect());
-    }
-    out
 }
 
 fn catalog_service_name(catalog: &ServiceCatalog, key: &TypeKey) -> Option<String> {

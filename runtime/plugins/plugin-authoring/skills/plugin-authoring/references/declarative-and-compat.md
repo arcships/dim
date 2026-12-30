@@ -43,11 +43,11 @@ guard-pack/
   scripts/guard.ps1    Windows hook script (invoked via commandWindows)
 ```
 
-Point `$schema` in `hooks/hooks.json` to the local package schema (built-in workspace tools are `read`, `write`, `edit`, `glob`, `grep`, `exec`, `exec_stop`, `request_resource_access`, plus `execute` in shell mode and `run_js` in codemode):
+Point `$schema` in `hooks/hooks.json` to the local SDK schema exported by `dimcode plugin init` (workspace tools are `read`, `write`, `edit`, `glob`, `grep`, `exec`, `exec_stop`, `request_resource_access`, plus `execute` in shell mode and `run_js` in codemode):
 
 ```json
 {
-  "$schema": "./node_modules/dimcode/schemas/hooks.schema.json",
+  "$schema": "../.dimcode/sdk/schemas/hooks.schema.json",
   "hooks": {
     "PreToolUse": [
       {
@@ -120,4 +120,4 @@ dimcode plugin list
 | Hook crashes or times out, yet the tool still executes | Policy | Default `onFailure` is `"continue"`. Set `"onFailure": "block"` on security guardrails (and exit `2` to block intentionally). |
 | Model sees `[truncated by Dim: hook output was <N> bytes, limit is 16384 bytes]` | Payload | `additionalContext` exceeded `16384` bytes and was truncated on a UTF-8 boundary (logged to `$DIMCODE_HOME/rust/daemon.log`). Summarize inside the script or write details to a file and return its path. |
 
-Never place secrets in hook templates or project files; keep credentials in host secret owners or environment variables. Local schemas ship at `./node_modules/dimcode/schemas/dim-plugin.schema.json` and `./node_modules/dimcode/schemas/hooks.schema.json`.
+Never place secrets in hook templates or project files; keep credentials in host secret owners or environment variables. Local schemas are exported by `dimcode plugin init` / `dimcode plugin sdk` to `.dimcode/sdk/schemas/dim-plugin.schema.json` and `.dimcode/sdk/schemas/hooks.schema.json`.

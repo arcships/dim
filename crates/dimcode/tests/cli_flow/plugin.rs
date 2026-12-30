@@ -398,7 +398,7 @@ fn plugin_sdk_runs_offline_and_exports_contracts() {
     let home = Home::new();
     let summary = home
         .command()
-        .args(["plugin", "sdk", "--json"])
+        .args(["--json", "plugin", "sdk"])
         .output()
         .unwrap();
     assert!(
@@ -422,6 +422,14 @@ fn plugin_sdk_runs_offline_and_exports_contracts() {
             .unwrap()
             .iter()
             .any(|name| name == "toolRegistry"),
+        "{parsed}"
+    );
+    assert!(
+        parsed["workspaceTools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "exec"),
         "{parsed}"
     );
     assert!(!home.0.join("rust/daemon.sock").exists());
@@ -483,7 +491,7 @@ fn plugin_services_formats_text_and_json_reports() {
             "session": ["toolRegistry", "sessionMethods"],
             "branch": ["agentLoop", "timeline"]
         },
-        "builtinTools": ["exec", "read", "run_js"],
+        "workspaceTools": ["exec", "read", "run_js"],
         "replaceableSlots": [{
             "slot": "CodeMode",
             "active": "builtin",
@@ -517,6 +525,7 @@ fn plugin_services_formats_text_and_json_reports() {
     assert!(stdout.contains("settings  [Settings]"), "{stdout}");
     assert!(stdout.contains("toolRegistry, sessionMethods"), "{stdout}");
     assert!(stdout.contains("agentLoop, timeline"), "{stdout}");
+    assert!(stdout.contains("WORKSPACE TOOLS:"), "{stdout}");
     assert!(stdout.contains("CodeMode"), "{stdout}");
     assert!(stdout.contains("codeModeSlots"), "{stdout}");
 
@@ -529,7 +538,7 @@ fn plugin_services_formats_text_and_json_reports() {
     });
     let json_out = home
         .command()
-        .args(["plugin", "services", "--json"])
+        .args(["--json", "plugin", "services"])
         .output()
         .unwrap();
     daemon.join().unwrap();

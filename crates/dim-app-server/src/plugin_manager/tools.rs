@@ -39,16 +39,6 @@ const COMMANDS: [(&str, &str, &str); 12] = [
         "Lists plugins by name: native Dim plugins (candidates, active use, off/locked, load status) and any active Codex/Claude compatibility plugins.",
     ),
     (
-        "services",
-        "services",
-        "Lists live runtime services by scope (process, session, branch), active providers, built-in tool names, replaceable slots, and exact SDK versions.",
-    ),
-    (
-        "slots",
-        "slots",
-        "Lists replaceable built-in plugin slots, active candidates, and required provides.",
-    ),
-    (
         "install",
         "install <path|git-url> [--ref R] [--id ID] [--replace SLOT] [--skill S ...] [--overwrite] [--format native|compat] [--no-enable] | install --optional <name> [--id ID] [--no-enable]",
         "Installs a native Dim plugin (dim-plugin.json) or Codex/Claude compatibility bundle (.codex-plugin/plugin.json or .claude-plugin/plugin.json) from a local directory, Git URL, GitHub owner/repo shorthand, or marketplace item@marketplace target. Format is detected automatically unless --format is specified.",
@@ -87,6 +77,16 @@ const COMMANDS: [(&str, &str, &str); 12] = [
         "config",
         "config <name> [set <key> <value>]",
         "Without set: shows the business configuration of the plugin a name uses, each Settings source it registered while running, with its user document, JSON Schema and user-only fields. A member the schema marks writeOnly (a secret) is left out of the document and its JSON Pointer listed in writeOnlySet when it holds a value. With set: replaces the top-level member <key> of that document (write <source>.<key> when the plugin has several sources) with <value>, parsed as JSON or else taken as a string; quote a value with spaces. Settings checks the schema and handles concurrent updates internally; user-only fields, and members that are or contain writeOnly ones, are changed only by the user. The plugin reads the new value when it next needs it, without a restart.",
+    ),
+    (
+        "services",
+        "services",
+        "Lists live runtime services by scope (process, session, branch), active providers, workspace tool names, replaceable slots, and exact SDK versions.",
+    ),
+    (
+        "slots",
+        "slots",
+        "Lists replaceable built-in plugin slots, active candidates, and required provides.",
     ),
     (
         "help",

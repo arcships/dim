@@ -43,7 +43,7 @@ dimcode plugin list
 
 ## Package Pinning (`package.json`)
 
-Pin `@arcships/rutis` to the exact version Dim runs (`0.26.0`, no `^` or `~`):
+Pin `@arcships/rutis` to the exact version Dim runs (`0.26.0`, no `^` or `~`). `dimcode plugin init` also adds `typescript` to `devDependencies` so `npm install && npx tsc --noEmit` works out of the box using `.dimcode/sdk/types/`:
 
 ```json
 {
@@ -55,7 +55,6 @@ Pin `@arcships/rutis` to the exact version Dim runs (`0.26.0`, no `^` or `~`):
     "@arcships/rutis": "0.26.0"
   },
   "devDependencies": {
-    "dimcode": "*",
     "typescript": "^5.9.3"
   }
 }
