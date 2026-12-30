@@ -22,7 +22,7 @@ use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis_loader::report::{EntryInfo, EntryStatus};
 use rutis_loader::{Loader, LoaderError, Patch, ServiceCatalog};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -107,8 +107,12 @@ fn decode<T: for<'de> Deserialize<'de>>(params: Value) -> Result<T, PluginError>
         .map_err(|error| PluginError::new("invalid_params", error.to_string()))
 }
 
-pub(crate) const METHODS: [&str; 7] = [
+const BRANCH_SERVICES_DTS: &str = include_str!("../../../../npm/branch-services.d.ts");
+const RUNTIME_PACKAGE_JSON: &str = include_str!("../../../../runtime/package.json");
+
+pub(crate) const METHODS: [&str; 8] = [
     "plugin.list",
+    "plugin.services",
     "plugin.install",
     "plugin.enable",
     "plugin.disable",
@@ -177,6 +181,10 @@ impl Manager {
             "plugin.list" => {
                 let Empty {} = decode(params)?;
                 Ok(self.list().await)
+            }
+            "plugin.services" => {
+                let Empty {} = decode(params)?;
+                Ok(self.services().await)
             }
             "plugin.install" => self.install(decode(params)?, &phase, cancel).await,
             "plugin.enable" => self.enable(decode(params)?).await,
@@ -1468,6 +1476,189 @@ impl Manager {
         }
         Value::Array(items)
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessServiceEntry {
+    name: String,
+    providers: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopedServicesReply {
+    process: Vec<ProcessServiceEntry>,
+    session: Vec<String>,
+    branch: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplaceableSlotEntry {
+    slot: String,
+    active: String,
+    status: String,
+    required_provides: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ServicesReply {
+    dimcode_version: &'static str,
+    rutis_version: &'static str,
+    services: ScopedServicesReply,
+    workspace_tools: Vec<&'static str>,
+    replaceable_slots: Vec<ReplaceableSlotEntry>,
+}
+
+impl Manager {
+    fn live_service_providers(&self) -> (BTreeMap<String, BTreeSet<String>>, BTreeSet<String>) {
+        let Some(catalog) = self.state.catalog.get() else {
+            return (BTreeMap::new(), BTreeSet::new());
+        };
+        let diagnostics = self.ctx.diagnostics();
+        let plugins: BTreeMap<_, _> = diagnostics
+            .plugins
+            .iter()
+            .map(|plugin| (plugin.id, plugin))
+            .collect();
+        let owner_name = |mut id: rutis::host::PluginId| -> Option<&str> {
+            let mut seen = BTreeSet::new();
+            let mut fallback = None;
+            while seen.insert(id) {
+                let plugin = plugins.get(&id)?;
+                if let Some(row) = plugin.row.as_deref() {
+                    return Some(row.strip_prefix("plugin:").unwrap_or(row));
+                }
+                if !plugin.name.is_empty() {
+                    fallback = Some(plugin.name.as_str());
+                }
+                let Some(parent) = plugin.parent else {
+                    break;
+                };
+                id = parent;
+            }
+            fallback
+        };
+        let host_dispatch = std::any::TypeId::of::<dyn rutis_bridge::session::HostDispatch>();
+        let mut providers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut bridge_services = BTreeSet::new();
+        for binding in &diagnostics.bindings {
+            if binding.removing {
+                continue;
+            }
+            let Some(service) = catalog_service_name(catalog, &binding.key) else {
+                continue;
+            };
+            if binding.key.type_id() == host_dispatch {
+                bridge_services.insert(service.clone());
+            }
+            if let Some(owner) = owner_name(binding.provider) {
+                providers
+                    .entry(service)
+                    .or_default()
+                    .insert(owner.to_owned());
+            }
+        }
+        (providers, bridge_services)
+    }
+
+    async fn services_reply(&self) -> ServicesReply {
+        let (mut service_providers, bridge_services) = self.live_service_providers();
+        let scoped = dim_agent_capabilities::parse_scoped_services(BRANCH_SERVICES_DTS);
+        let session_set: BTreeSet<&str> = scoped.session.iter().map(String::as_str).collect();
+        let branch_set: BTreeSet<&str> = scoped.branch.iter().map(String::as_str).collect();
+
+        let mut process_names: BTreeSet<String> = scoped.process.into_iter().collect();
+        for service in bridge_services {
+            if !service.starts_with("rutis/")
+                && !session_set.contains(service.as_str())
+                && !branch_set.contains(service.as_str())
+            {
+                process_names.insert(service);
+            }
+        }
+        let process_entries: Vec<ProcessServiceEntry> = process_names
+            .into_iter()
+            .map(|name| {
+                let providers: Vec<String> = service_providers
+                    .remove(&name)
+                    .map(|set| set.into_iter().collect())
+                    .unwrap_or_default();
+                ProcessServiceEntry { name, providers }
+            })
+            .collect();
+
+        let list = self.list().await;
+        let replaceable_slots: Vec<ReplaceableSlotEntry> = list
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item["locked"] != true
+                    && item["candidates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|candidate| {
+                            matches!(candidate["id"].as_str(), Some("builtin" | "default"))
+                        })
+            })
+            .filter_map(|item| {
+                let slot = item["name"].as_str()?.to_owned();
+                let active = item["use"]
+                    .as_str()
+                    .unwrap_or(if item["off"] == true { "off" } else { "-" })
+                    .to_owned();
+                let status = item["status"]
+                    .as_str()
+                    .unwrap_or(if item["off"] == true { "off" } else { "-" })
+                    .to_owned();
+                let required_provides: Vec<String> = item["provides"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                Some(ReplaceableSlotEntry {
+                    slot,
+                    active,
+                    status,
+                    required_provides,
+                })
+            })
+            .collect();
+
+        ServicesReply {
+            dimcode_version: env!("CARGO_PKG_VERSION"),
+            rutis_version: pinned_rutis_version(),
+            services: ScopedServicesReply {
+                process: process_entries,
+                session: scoped.session,
+                branch: scoped.branch,
+            },
+            workspace_tools: dim_agent_capabilities::workspace_tools::all_tool_names(),
+            replaceable_slots,
+        }
+    }
+
+    async fn services(&self) -> Value {
+        serde_json::to_value(self.services_reply().await).expect("ServicesReply serializes to JSON")
+    }
+}
+
+pub(super) fn pinned_rutis_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        let parsed: Value =
+            serde_json::from_str(RUNTIME_PACKAGE_JSON).expect("runtime/package.json is valid");
+        parsed["devDependencies"]["@arcships/rutis"]
+            .as_str()
+            .expect("runtime/package.json pins @arcships/rutis")
+            .to_owned()
+    })
 }
 
 fn catalog_service_name(catalog: &ServiceCatalog, key: &TypeKey) -> Option<String> {

@@ -175,3 +175,37 @@ impl PublicService for methods::SessionMethods {}
 impl PublicService for agent_loop::AgentLoop {}
 impl PublicService for context::preparation::ContextPreparation {}
 impl PublicService for model_provider::ModelProvider {}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ScopedServiceCatalog {
+    pub process: Vec<String>,
+    pub session: Vec<String>,
+    pub branch: Vec<String>,
+}
+
+pub fn parse_scoped_services(dts: &str) -> ScopedServiceCatalog {
+    let parse_section = |header: &str| -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        if let Some(start) = dts.find(header) {
+            for line in dts[start + header.len()..].lines() {
+                let trimmed = line.trim();
+                if trimmed == "}" {
+                    break;
+                }
+                if let Some(name) = trimmed.split(':').next().map(str::trim)
+                    && !name.is_empty()
+                    && !name.starts_with('/')
+                    && !name.starts_with('*')
+                {
+                    names.insert(name.to_owned());
+                }
+            }
+        }
+        names.into_iter().collect()
+    };
+    ScopedServiceCatalog {
+        process: parse_section("export type ProcessServices = {"),
+        session: parse_section("export type SessionServices = {"),
+        branch: parse_section("export type BranchServices = {"),
+    }
+}

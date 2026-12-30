@@ -49,7 +49,7 @@ JSON output (`dimcode plugin slots --json`):
 
 ```sh
 dimcode plugin init ./my-slot --template slot --slot <SlotName>
-cd ./my-slot && npm install && npm install -D dimcode@npm:dimcode-alpha@alpha typescript
+cd ./my-slot && npm install
 ```
 
 Provide every service listed in `requiredProvides`:
@@ -60,7 +60,7 @@ Example Session-scoped slot replacement (`dim-plugin.json` + `index.ts`):
 
 ```json
 {
-  "$schema": "./node_modules/dimcode/schemas/dim-plugin.schema.json",
+  "$schema": "./.dimcode/sdk/schemas/dim-plugin.schema.json",
   "name": "<SlotName>",
   "version": "0.1.0",
   "description": "Custom replacement for <SlotName>",

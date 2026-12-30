@@ -46,6 +46,16 @@ pub const TOOL_NAMES: [&str; 8] = [
     "exec_stop",
     REQUEST_RESOURCE_ACCESS_TOOL,
 ];
+pub const MODE_EXECUTION_TOOL_NAMES: [&str; 2] = ["execute", "run_js"];
+
+pub fn all_tool_names() -> Vec<&'static str> {
+    TOOL_NAMES
+        .into_iter()
+        .chain(MODE_EXECUTION_TOOL_NAMES)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
 const OUTPUT_METHOD: &str = "session.exec.output";
 const PAGE_OUTPUT_METHOD: &str = "session.exec.output.page";
 const FILES_NAMESPACE: &str = "session.files";

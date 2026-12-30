@@ -1,6 +1,7 @@
 use crate::{Result, sanitize::safe};
 use dim_agent_capabilities::{
-    hooks::HookEvent, methods::valid_name, tool_registry::RUN_JS_NORMAL_MODE_NOTE,
+    ScopedServiceCatalog, hooks::HookEvent, methods::valid_name, parse_scoped_services,
+    tool_registry::RUN_JS_NORMAL_MODE_NOTE, workspace_tools,
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -8,7 +9,61 @@ use std::collections::BTreeSet;
 use std::path::{Component, Path, PathBuf};
 
 const RUNTIME_PACKAGE_JSON: &str = include_str!("../../../../runtime/package.json");
-const SCHEMA_REF: &str = "./node_modules/dimcode/schemas/dim-plugin.schema.json";
+const SCHEMA_REF: &str = "./.dimcode/sdk/schemas/dim-plugin.schema.json";
+const HOOKS_SCHEMA_REF: &str = "../.dimcode/sdk/schemas/hooks.schema.json";
+const SDK_REL_DIR: &str = ".dimcode/sdk";
+const SDK_BRANCH_SERVICES_DTS: &str = include_str!("../../../../npm/branch-services.d.ts");
+const SDK_FILES: [(&str, &str); 12] = [
+    (
+        "types/plugin.d.ts",
+        include_str!("../../../../npm/plugin.d.ts"),
+    ),
+    ("types/branch-services.d.ts", SDK_BRANCH_SERVICES_DTS),
+    ("types/ui.d.ts", include_str!("../../../../npm/ui.d.ts")),
+    (
+        "types/client-protocol.d.ts",
+        include_str!("../../../../npm/client-protocol.d.ts"),
+    ),
+    ("types/acp.d.ts", include_str!("../../../../npm/acp.d.ts")),
+    (
+        "schemas/dim-plugin.schema.json",
+        include_str!("../../../../npm/schemas/dim-plugin.schema.json"),
+    ),
+    (
+        "schemas/hooks.schema.json",
+        include_str!("../../../../npm/schemas/hooks.schema.json"),
+    ),
+    (
+        "SKILL.md",
+        include_str!(
+            "../../../../runtime/plugins/plugin-authoring/skills/plugin-authoring/SKILL.md"
+        ),
+    ),
+    (
+        "references/plugin-rules.md",
+        include_str!(
+            "../../../../runtime/plugins/plugin-authoring/skills/plugin-authoring/references/plugin-rules.md"
+        ),
+    ),
+    (
+        "references/declarative-and-compat.md",
+        include_str!(
+            "../../../../runtime/plugins/plugin-authoring/skills/plugin-authoring/references/declarative-and-compat.md"
+        ),
+    ),
+    (
+        "references/runtime-plugins-and-ui.md",
+        include_str!(
+            "../../../../runtime/plugins/plugin-authoring/skills/plugin-authoring/references/runtime-plugins-and-ui.md"
+        ),
+    ),
+    (
+        "references/slot-replacement.md",
+        include_str!(
+            "../../../../runtime/plugins/plugin-authoring/skills/plugin-authoring/references/slot-replacement.md"
+        ),
+    ),
+];
 const PACK_WINDOWS_GUARD_COMMAND: &str = "powershell -NoLogo -NoProfile -NonInteractive -InputFormat None -ExecutionPolicy Bypass -EncodedCommand JABFAHIAcgBvAHIAQQBjAHQAaQBvAG4AUAByAGUAZgBlAHIAZQBuAGMAZQA9ACcAUwB0AG8AcAAnADsAJgAoAEoAbwBpAG4ALQBQAGEAdABoACAAKABKAG8AaQBuAC0AUABhAHQAaAAgACQAZQBuAHYAOgBEAEkATQBfAFAATABVAEcASQBOAF8AUgBPAE8AVAAgAHMAYwByAGkAcAB0AHMAKQAgAGcAdQBhAHIAZAAuAHAAcwAxACkAOwBpAGYAKABUAGUAcwB0AC0AUABhAHQAaAAgAHYAYQByAGkAYQBiAGwAZQA6AEwAQQBTAFQARQBYAEkAVABDAE8ARABFACkAewBlAHgAaQB0ACAAJABMAEEAUwBUAEUAWABJAFQAQwBPAEQARQB9ACAA";
 
 const MANIFEST_FIELDS: [&str; 10] = [
@@ -52,31 +107,10 @@ const SUPPORTED_CAPABILITIES: [&str; 6] = [
     "session.context.usage",
     "resources",
 ];
-const SCOPED_SERVICES: [(&str, &str); 21] = [
-    ("toolRegistry", "session"),
-    ("sessionMethods", "session"),
-    ("submitChecks", "session"),
-    ("promptSources", "session"),
-    ("guideEntries", "session"),
-    ("sessionLanguage", "session"),
-    ("uiResources", "session"),
-    ("permissionRules", "session"),
-    ("timelineTree", "session"),
-    ("sessionScope", "session"),
-    ("sessionLifecycle", "session"),
-    ("sessionEnvironments", "session"),
-    ("toolHost", "session"),
-    ("hookSources", "session"),
-    ("prompt", "branch"),
-    ("inputQueue", "branch"),
-    ("agentLoop", "branch"),
-    ("contextPreparation", "branch"),
-    ("modelProvider", "branch"),
-    ("timeline", "branch"),
-    ("timelineContext", "branch"),
-];
 
 const SLOTS_USAGE: &str = "Use plugin slots [--json]";
+const SERVICES_USAGE: &str = "Use plugin services [--json]";
+const SDK_USAGE: &str = "Use plugin sdk [--out DIR] [--force] [--json]";
 const INIT_USAGE: &str =
     "Use plugin init <dir> [--template tool|slot|ui|pack] [--slot <SLOT>] [--force]";
 const CHECK_USAGE: &str = "Use plugin check [dir] [--json]";
@@ -94,6 +128,51 @@ pub(crate) fn parse_slots(rest: Vec<String>) -> std::result::Result<(String, Val
         params.insert("__json".into(), Value::Bool(true));
     }
     Ok(("plugin.slots".into(), Value::Object(params)))
+}
+
+pub(crate) fn parse_services(rest: Vec<String>) -> std::result::Result<(String, Value), String> {
+    let mut json_out = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--json" if !json_out => json_out = true,
+            _ => return Err(SERVICES_USAGE.into()),
+        }
+    }
+    let mut params = Map::new();
+    if json_out {
+        params.insert("__json".into(), Value::Bool(true));
+    }
+    Ok(("plugin.services".into(), Value::Object(params)))
+}
+
+pub(crate) fn parse_sdk(rest: Vec<String>) -> std::result::Result<(String, Value), String> {
+    let mut out = None;
+    let mut force = false;
+    let mut json_out = false;
+    let mut iter = rest.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--out" if out.is_none() => {
+                let value = iter.next().ok_or(SDK_USAGE)?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err(SDK_USAGE.into());
+                }
+                out = Some(value);
+            }
+            "--force" if !force => force = true,
+            "--json" if !json_out => json_out = true,
+            _ => return Err(SDK_USAGE.into()),
+        }
+    }
+    let mut params = Map::new();
+    if let Some(dir) = out {
+        params.insert("out".into(), Value::String(dir));
+    }
+    params.insert("force".into(), Value::Bool(force));
+    if json_out {
+        params.insert("__json".into(), Value::Bool(true));
+    }
+    Ok(("plugin.sdk".into(), Value::Object(params)))
 }
 
 pub(crate) fn parse_init(rest: Vec<String>) -> std::result::Result<(String, Value), String> {
@@ -296,6 +375,244 @@ pub(crate) fn print_slots(list: &Value, json_out: bool) -> Result<i32> {
     Ok(0)
 }
 
+fn scoped_services() -> &'static ScopedServiceCatalog {
+    static SCOPED: std::sync::OnceLock<ScopedServiceCatalog> = std::sync::OnceLock::new();
+    SCOPED.get_or_init(|| parse_scoped_services(SDK_BRANCH_SERVICES_DTS))
+}
+
+fn scoped_service_scope(service: &str) -> Option<&'static str> {
+    let scoped = scoped_services();
+    if scoped.session.iter().any(|known| known == service) {
+        Some("session")
+    } else if scoped.branch.iter().any(|known| known == service) {
+        Some("branch")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn format_services_report(payload: &Value) -> String {
+    let mut lines = Vec::new();
+    let dim_ver = payload["dimcodeVersion"].as_str().unwrap_or("-");
+    let rutis_ver = payload["rutisVersion"].as_str().unwrap_or("-");
+    lines.push(format!(
+        "Dim {} (@arcships/rutis {})",
+        safe(dim_ver),
+        safe(rutis_ver)
+    ));
+    lines.push(String::new());
+    lines.push("PROCESS SERVICES:".into());
+    for entry in payload["services"]["process"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        if let Some(name) = entry["name"].as_str() {
+            let providers: Vec<&str> = entry["providers"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if providers.is_empty() {
+                lines.push(format!("  {}", safe(name)));
+            } else {
+                lines.push(format!(
+                    "  {}  [{}]",
+                    safe(name),
+                    providers
+                        .iter()
+                        .map(|provider| safe(provider).to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+    }
+    for (label, key) in [
+        ("SESSION SERVICES:", "session"),
+        ("BRANCH SERVICES:", "branch"),
+    ] {
+        lines.push(String::new());
+        lines.push(label.into());
+        let names: Vec<String> = payload["services"][key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|name| safe(name).to_string())
+            .collect();
+        lines.push(format!("  {}", names.join(", ")));
+    }
+    lines.push(String::new());
+    lines.push("WORKSPACE TOOLS:".into());
+    let tools: Vec<String> = payload["workspaceTools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|name| safe(name).to_string())
+        .collect();
+    lines.push(format!("  {}", tools.join(", ")));
+    let slots: Vec<SlotEntry> = payload["replaceableSlots"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let slot = item["slot"].as_str()?.to_owned();
+            let active = item["active"].as_str().unwrap_or("-").to_owned();
+            let status = item["status"].as_str().unwrap_or("-").to_owned();
+            let required_provides = item["requiredProvides"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            Some(SlotEntry {
+                replace_example: format!("dimcode plugin install <dir> --replace {slot}"),
+                slot,
+                active,
+                status,
+                required_provides,
+            })
+        })
+        .collect();
+    if !slots.is_empty() {
+        lines.push(String::new());
+        lines.push("REPLACEABLE SLOTS:".into());
+        lines.push(format_slots_table(&slots));
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn print_services(payload: &Value, json_out: bool) -> Result<i32> {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(payload)?);
+    } else {
+        println!("{}", format_services_report(payload));
+    }
+    Ok(0)
+}
+
+fn write_sdk_files(target: &Path, force: bool) -> Result<Vec<&'static str>> {
+    if target.exists() && !target.is_dir() {
+        return Err(format!("target path {:?} exists and is not a directory", target).into());
+    }
+    if !force {
+        for (relative, _) in SDK_FILES {
+            let full = target.join(relative);
+            if full.exists() {
+                return Err(format!(
+                    "SDK file {:?} already exists; pass --force to overwrite",
+                    full
+                )
+                .into());
+            }
+        }
+    }
+    std::fs::create_dir_all(target)?;
+    let mut written = Vec::with_capacity(SDK_FILES.len());
+    for (relative, content) in SDK_FILES {
+        let full = target.join(relative);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&full, content)?;
+        written.push(relative);
+    }
+    Ok(written)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SdkExportReport<'a> {
+    out: &'a str,
+    dimcode_version: &'static str,
+    rutis_version: &'static str,
+    written: Vec<&'static str>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SdkSummaryReport<'a> {
+    dimcode_version: &'static str,
+    rutis_version: &'static str,
+    daemon_log_relative_path: &'static str,
+    contracts: Vec<&'static str>,
+    services: &'a ScopedServiceCatalog,
+    workspace_tools: Vec<&'static str>,
+}
+
+pub(crate) fn run_sdk(params: &Value) -> Result<i32> {
+    let json_out = params["__json"].as_bool().unwrap_or(false);
+    let force = params["force"].as_bool().unwrap_or(false);
+    let rutis_version = pinned_rutis_version();
+    let dimcode_version = env!("CARGO_PKG_VERSION");
+
+    if let Some(display_out) = params["out"].as_str() {
+        let target = PathBuf::from(display_out);
+        let written = write_sdk_files(&target, force)?;
+        if json_out {
+            let report = SdkExportReport {
+                out: display_out,
+                dimcode_version,
+                rutis_version,
+                written,
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            println!(
+                "Exported Dim plugin SDK ({} files, dimcode {}, @arcships/rutis {}) to {}",
+                written.len(),
+                safe(dimcode_version),
+                safe(rutis_version),
+                safe(display_out),
+            );
+            for relative in written {
+                println!("  {}", safe(&join_display(display_out, relative)));
+            }
+        }
+        return Ok(0);
+    }
+
+    let services = scoped_services();
+    let tools = workspace_tools::all_tool_names();
+    let contracts: Vec<&'static str> = SDK_FILES.iter().map(|(path, _)| *path).collect();
+    if json_out {
+        let report = SdkSummaryReport {
+            dimcode_version,
+            rutis_version,
+            daemon_log_relative_path: "rust/daemon.log",
+            contracts,
+            services,
+            workspace_tools: tools,
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!(
+            "Dim plugin SDK (dimcode {}, @arcships/rutis {})",
+            safe(dimcode_version),
+            safe(rutis_version),
+        );
+        println!("  daemon log: $DIMCODE_HOME/rust/daemon.log");
+        println!(
+            "  services:   {} process, {} session, {} branch",
+            services.process.len(),
+            services.session.len(),
+            services.branch.len(),
+        );
+        println!("  workspace tools: {}", tools.join(", "));
+        println!("  contracts:");
+        for path in contracts {
+            println!("    {path}");
+        }
+        println!();
+        println!("Export locally with: dimcode plugin sdk --out ./.dimcode/sdk");
+    }
+    Ok(0)
+}
+
 pub(crate) fn pinned_rutis_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
@@ -402,7 +719,7 @@ pub(crate) fn run_init(params: &Value) -> Result<i32> {
     let files = scaffold_files(&slug, template, slot, rutis_version);
 
     std::fs::create_dir_all(&target)?;
-    let mut created = Vec::with_capacity(files.len());
+    let mut created = Vec::with_capacity(files.len() + 1);
     for (relative, content) in files {
         let full = target.join(relative);
         if let Some(parent) = full.parent() {
@@ -416,6 +733,8 @@ pub(crate) fn run_init(params: &Value) -> Result<i32> {
         }
         created.push(relative);
     }
+    write_sdk_files(&target.join(SDK_REL_DIR), true)?;
+    created.push(".dimcode/sdk/");
 
     match slot {
         Some(slot) => println!(
@@ -439,7 +758,10 @@ pub(crate) fn run_init(params: &Value) -> Result<i32> {
         println!("  2. dimcode plugin install {}", safe(display_dir));
     } else {
         println!("  1. cd {} && npm install", safe(display_dir));
-        println!("  2. dimcode plugin check {}", safe(display_dir));
+        println!(
+            "  2. npx tsc --noEmit && dimcode plugin check {}",
+            safe(display_dir)
+        );
         if let Some(slot) = slot {
             println!(
                 "  3. dimcode plugin install {} --replace {}",
@@ -453,6 +775,39 @@ pub(crate) fn run_init(params: &Value) -> Result<i32> {
     Ok(0)
 }
 
+fn scaffold_agents_md(slug: &str, template: &str, slot: Option<&str>) -> String {
+    let install_line = match slot {
+        Some(slot) => format!(
+            "DIMCODE_HOME=/tmp/dim-plugin-dev dimcode plugin install \"$PWD\" --replace {slot}"
+        ),
+        None => "DIMCODE_HOME=/tmp/dim-plugin-dev dimcode plugin install \"$PWD\"".to_owned(),
+    };
+    let check_line = if template == "pack" {
+        "dimcode plugin check . --json"
+    } else {
+        "npx tsc --noEmit && dimcode plugin check . --json"
+    };
+    format!(
+        "# {slug}\n\n\
+         This directory is a self-contained Dim plugin package. Local version-matched contracts live under `.dimcode/sdk/` (no Dim source repository is required).\n\n\
+         ## Contracts & Authoring Rules\n\n\
+         - Start here: `.dimcode/sdk/SKILL.md` and `.dimcode/sdk/references/`\n\
+         - Exact TypeScript service & UI contracts: `.dimcode/sdk/types/plugin.d.ts`, `.dimcode/sdk/types/branch-services.d.ts`, `.dimcode/sdk/types/ui.d.ts`\n\
+         - JSON Schemas: `.dimcode/sdk/schemas/dim-plugin.schema.json`, `.dimcode/sdk/schemas/hooks.schema.json`\n\
+         - Refresh local contracts after upgrading Dim: `dimcode plugin sdk --out .dimcode/sdk --force`\n\n\
+         ## Offline Check, Isolated Test & Debug Loop\n\n\
+         Never touch `~/.dimcode` during development; always set `DIMCODE_HOME`:\n\n\
+         ```sh\n\
+         {check_line}\n\
+         {install_line}\n\
+         DIMCODE_HOME=/tmp/dim-plugin-dev dimcode plugin services --json\n\
+         DIMCODE_HOME=/tmp/dim-plugin-dev dimcode plugin slots --json\n\
+         DIMCODE_HOME=/tmp/dim-plugin-dev dimcode plugin reload {slug}\n\
+         ```\n\n\
+         Read plugin `console.warn` / `console.error` output and daemon load diagnostics from `$DIMCODE_HOME/rust/daemon.log`.\n"
+    )
+}
+
 fn scaffold_package_json(slug: &str, rutis_version: &str) -> String {
     let package = json!({
         "name": slug,
@@ -461,6 +816,9 @@ fn scaffold_package_json(slug: &str, rutis_version: &str) -> String {
         "type": "module",
         "dependencies": {
             "@arcships/rutis": rutis_version
+        },
+        "devDependencies": {
+            "typescript": "^5.9.3"
         }
     });
     format!("{}\n", serde_json::to_string_pretty(&package).unwrap())
@@ -474,9 +832,22 @@ fn scaffold_tsconfig_json() -> String {
             "moduleResolution": "NodeNext",
             "strict": true,
             "noEmit": true,
-            "skipLibCheck": true
+            "skipLibCheck": true,
+            "paths": {
+                "dimcode/plugin": ["./.dimcode/sdk/types/plugin.d.ts"],
+                "dimcode/plugin.js": ["./.dimcode/sdk/types/plugin.d.ts"],
+                "dimcode/branch-services": ["./.dimcode/sdk/types/branch-services.d.ts"],
+                "dimcode/branch-services.js": ["./.dimcode/sdk/types/branch-services.d.ts"],
+                "dimcode/ui": ["./.dimcode/sdk/types/ui.d.ts"],
+                "dimcode/ui.js": ["./.dimcode/sdk/types/ui.d.ts"],
+                "dimcode/client-protocol": ["./.dimcode/sdk/types/client-protocol.d.ts"],
+                "dimcode/client-protocol.js": ["./.dimcode/sdk/types/client-protocol.d.ts"],
+                "dimcode/acp": ["./.dimcode/sdk/types/acp.d.ts"],
+                "dimcode/acp.js": ["./.dimcode/sdk/types/acp.d.ts"]
+            }
         },
-        "include": ["**/*.ts"]
+        "include": ["**/*.ts"],
+        "exclude": ["node_modules", ".dimcode"]
     });
     format!("{}\n", serde_json::to_string_pretty(&tsconfig).unwrap())
 }
@@ -522,6 +893,10 @@ export default definePlugin({{\n\
                 ("index.ts", index_ts),
                 ("package.json", scaffold_package_json(slug, rutis_version)),
                 ("tsconfig.json", scaffold_tsconfig_json()),
+                (
+                    "AGENTS.md",
+                    scaffold_agents_md(slot_name, template, Some(slot_name)),
+                ),
             ]
         }
         "ui" => {
@@ -612,6 +987,7 @@ export default definePlugin({{\n\
                 ("ui/panel.js", panel_js),
                 ("package.json", scaffold_package_json(slug, rutis_version)),
                 ("tsconfig.json", scaffold_tsconfig_json()),
+                ("AGENTS.md", scaffold_agents_md(slug, template, None)),
             ]
         }
         "pack" => {
@@ -628,6 +1004,7 @@ export default definePlugin({{\n\
                  Follow the project conventions configured by {slug}.\n"
             );
             let hooks_json = json!({
+                "$schema": HOOKS_SCHEMA_REF,
                 "hooks": {
                     "PreToolUse": [
                         {
@@ -657,6 +1034,7 @@ export default definePlugin({{\n\
                 ),
                 ("scripts/guard.sh", guard_sh),
                 ("scripts/guard.ps1", guard_ps1),
+                ("AGENTS.md", scaffold_agents_md(slug, template, None)),
             ]
         }
         _ => {
@@ -725,6 +1103,7 @@ export default definePlugin({{\n\
                 ("index.ts", index_ts),
                 ("package.json", scaffold_package_json(slug, rutis_version)),
                 ("tsconfig.json", scaffold_tsconfig_json()),
+                ("AGENTS.md", scaffold_agents_md(slug, template, None)),
             ]
         }
     }
@@ -1740,9 +2119,7 @@ fn validate_code(root: &Path, code: &SpannedValue, report: &mut CheckReport) {
                         );
                         continue;
                     };
-                    if let Some((_, scope)) =
-                        SCOPED_SERVICES.iter().find(|(known, _)| *known == service)
-                    {
+                    if let Some(scope) = scoped_service_scope(service) {
                         report.error(
                             "outside_instance_scope",
                             "dim-plugin.json",
@@ -2583,6 +2960,58 @@ mod tests {
     }
 
     #[test]
+    fn sdk_export_writes_contracts_refuses_overwrite_without_force_and_formats_services() {
+        let root = temp_dir("sdk-export");
+        let out = root.join("sdk");
+        let out_str = out.to_string_lossy().to_string();
+        assert_eq!(
+            run_sdk(&json!({ "out": out_str, "force": false, "__json": true })).unwrap(),
+            0
+        );
+        for (relative, _) in SDK_FILES {
+            assert!(out.join(relative).is_file(), "missing {relative}");
+        }
+        let conflict = run_sdk(&json!({ "out": out_str, "force": false }))
+            .unwrap_err()
+            .to_string();
+        assert!(conflict.contains("pass --force to overwrite"), "{conflict}");
+        assert_eq!(
+            run_sdk(&json!({ "out": out_str, "force": true })).unwrap(),
+            0
+        );
+
+        let services = parse_scoped_services(SDK_BRANCH_SERVICES_DTS);
+        assert_eq!(services.process.len(), 40);
+        assert_eq!(services.session.len(), 21);
+        assert_eq!(services.branch.len(), 18);
+        assert!(services.process.iter().any(|name| name == "partRegistry"));
+        assert!(services.session.iter().any(|name| name == "toolRegistry"));
+        assert!(services.branch.iter().any(|name| name == "agentLoop"));
+
+        let rendered = format_services_report(&json!({
+            "dimcodeVersion": "0.1.0-test",
+            "rutisVersion": pinned_rutis_version(),
+            "services": {
+                "process": [{ "name": "settings", "providers": ["Settings"] }],
+                "session": ["toolRegistry"],
+                "branch": ["agentLoop"],
+            },
+            "workspaceTools": ["exec", "read"],
+            "replaceableSlots": [{
+                "slot": "AutoReview",
+                "active": "builtin",
+                "status": "running",
+                "requiredProvides": [],
+            }],
+        }));
+        assert!(rendered.contains("settings  [Settings]"), "{rendered}");
+        assert!(rendered.contains("WORKSPACE TOOLS:"), "{rendered}");
+        assert!(rendered.contains("toolRegistry"), "{rendered}");
+        assert!(rendered.contains("AutoReview"), "{rendered}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn all_init_templates_pin_rutis_include_schema_and_pass_check() {
         let root = temp_dir("init-all");
         let expected_rutis = pinned_rutis_version();
@@ -2607,6 +3036,22 @@ mod tests {
                 serde_json::from_slice(&std::fs::read(dir.join("dim-plugin.json")).unwrap())
                     .unwrap();
             assert_eq!(manifest["$schema"], SCHEMA_REF, "{template}");
+            assert!(dir.join("AGENTS.md").is_file(), "{template}");
+            assert!(
+                dir.join(".dimcode/sdk/types/plugin.d.ts").is_file(),
+                "{template}"
+            );
+            assert!(
+                dir.join(".dimcode/sdk/types/branch-services.d.ts")
+                    .is_file(),
+                "{template}"
+            );
+            assert!(
+                dir.join(".dimcode/sdk/schemas/dim-plugin.schema.json")
+                    .is_file(),
+                "{template}"
+            );
+            assert!(dir.join(".dimcode/sdk/SKILL.md").is_file(), "{template}");
             if let Some(slot) = slot {
                 assert_eq!(manifest["name"], slot);
             }
@@ -2615,6 +3060,35 @@ mod tests {
                     serde_json::from_slice(&std::fs::read(dir.join("package.json")).unwrap())
                         .unwrap();
                 assert_eq!(pkg["dependencies"]["@arcships/rutis"], expected_rutis);
+                assert!(
+                    pkg["devDependencies"]["typescript"]
+                        .as_str()
+                        .is_some_and(|v| !v.is_empty())
+                );
+                let tsconfig: Value =
+                    serde_json::from_slice(&std::fs::read(dir.join("tsconfig.json")).unwrap())
+                        .unwrap();
+                assert_eq!(
+                    tsconfig["compilerOptions"]["paths"]["dimcode/plugin"][0],
+                    "./.dimcode/sdk/types/plugin.d.ts"
+                );
+                assert_eq!(
+                    tsconfig["compilerOptions"]["paths"]["dimcode/branch-services.js"][0],
+                    "./.dimcode/sdk/types/branch-services.d.ts"
+                );
+                assert_eq!(
+                    tsconfig["compilerOptions"]["paths"]["dimcode/client-protocol.js"][0],
+                    "./.dimcode/sdk/types/client-protocol.d.ts"
+                );
+                assert_eq!(
+                    tsconfig["compilerOptions"]["paths"]["dimcode/acp.js"][0],
+                    "./.dimcode/sdk/types/acp.d.ts"
+                );
+            } else {
+                let hooks: Value =
+                    serde_json::from_slice(&std::fs::read(dir.join("hooks/hooks.json")).unwrap())
+                        .unwrap();
+                assert_eq!(hooks["$schema"], HOOKS_SCHEMA_REF);
             }
             let report = check_plugin_dir(dir.to_str().unwrap());
             assert!(report.ok, "{template}: {:?}", report.errors);

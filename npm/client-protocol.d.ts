@@ -140,6 +140,8 @@ export type CreateParams = {
   appendSystemPrompt?: string
   projectInstructions?: InstructionMode
   userInstructions?: InstructionMode
+  environmentContext?: InstructionMode
+  inputGuide?: InstructionMode
   tools?: string[]
   skills?: string[]
   permissionPolicy?: PermissionPolicy
@@ -167,11 +169,13 @@ export type SubmitParams = {
   acrossBranches?: boolean
 }
 
-/** Params for `session.stop`. */
+/** Params for `session.stop`. `turnId` and `submissionId` are mutually exclusive. */
 export type StopParams = {
   sessionId: string
   branchId?: string
   reason?: string
+  turnId?: string
+  submissionId?: string
 }
 
 /** Params for `session.exec.stop`. */
@@ -827,6 +831,12 @@ export type SubmitWarning = { check: string; message: string }
 /** `warnings` is absent when no check raised one, and on protocol v1 and v2. */
 export type SubmitResult = { event: AgentEvent; warnings?: SubmitWarning[] }
 export type StopResult = { sequence: number }
+export type StopSubmissionOutcome = "refused" | "withdrawn" | "turnStopped" | "none"
+export type StopTurnResult = {
+  stopped: boolean
+  outcome?: StopSubmissionOutcome
+  sequence?: number
+}
 
 /** Decoded notifications returned by `web/src/rpc/read.ts`. */
 export type Notification =

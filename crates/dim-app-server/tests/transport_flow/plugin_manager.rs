@@ -1862,6 +1862,26 @@ async fn plugin_tool_runs_plugin_commands() {
         listed,
         call(&mut client, "plugin.list", json!({})).await["result"]
     );
+    let services = plugin_reply(&mut client, &server, &session, "services").await;
+    assert!(
+        services["services"]["process"]
+            .as_array()
+            .is_some_and(|entries| entries.iter().any(|entry| entry["name"] == "partRegistry")),
+        "{services}"
+    );
+    assert!(
+        services["workspaceTools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(|name| name == "exec")),
+        "{services}"
+    );
+    let slots = plugin_reply(&mut client, &server, &session, "slots").await;
+    assert!(
+        slots
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["slot"] == "AutoReview")),
+        "{slots}"
+    );
     assert_eq!(
         item(&json!({"result": listed}), "plugin-authoring")["use"],
         "default"
@@ -1910,7 +1930,7 @@ async fn plugin_tool_runs_plugin_commands() {
         .await;
     assert_ok(&created);
     let watched = created["result"]["sessionId"].as_str().unwrap().to_owned();
-    for command in ["list", "help"] {
+    for command in ["list", "services", "slots", "help"] {
         let (text, error) = plugin(&mut client, &server, &watched, command).await;
         assert!(!error, "{command}: {text}");
     }
@@ -6042,6 +6062,92 @@ async fn git_plugin_installed_with_replace_updates_and_still_rejects_manifest_re
     )
     .await;
     assert_eq!(app_error(&renamed), "name_changed", "{renamed}");
+
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plugin_services_returns_live_scoped_catalog_tools_and_slots() {
+    let home = home();
+    let config = config(&home);
+    let (server, _, _) = start(config).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+
+    let response = call(&mut client, "plugin.services", json!({})).await;
+    assert_ok(&response);
+    let result = &response["result"];
+    assert!(
+        result["dimcodeVersion"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "{result}"
+    );
+    assert!(
+        result["rutisVersion"]
+            .as_str()
+            .is_some_and(|v| !v.is_empty()),
+        "{result}"
+    );
+    let process = result["services"]["process"].as_array().unwrap();
+    for expected in [
+        "settings",
+        "partRegistry",
+        "credentialVariables",
+        "reservedMethods",
+        "env@local",
+        "fileStorage@local",
+        "hostPlatform@local",
+    ] {
+        assert!(
+            process.iter().any(|entry| {
+                entry["name"] == expected
+                    && entry["providers"]
+                        .as_array()
+                        .is_some_and(|providers| !providers.is_empty())
+            }),
+            "missing live provider for {expected}\n{result}"
+        );
+    }
+    for excluded in [
+        "rutis/loader",
+        "rutis/sessions",
+        "sessionStore",
+        "sqliteStorage",
+        "modelHost",
+        "agentIndex",
+    ] {
+        assert!(
+            process.iter().all(|entry| entry["name"] != excluded),
+            "internal service {excluded} should not appear in plugin.services\n{result}"
+        );
+    }
+    let session_services = result["services"]["session"].as_array().unwrap();
+    assert_eq!(session_services.len(), 21, "{result}");
+    assert!(
+        session_services.iter().any(|name| name == "toolRegistry"),
+        "{result}"
+    );
+    let branch_services = result["services"]["branch"].as_array().unwrap();
+    assert_eq!(branch_services.len(), 18, "{result}");
+    assert!(
+        branch_services.iter().any(|name| name == "agentLoop"),
+        "{result}"
+    );
+    let tools = result["workspaceTools"].as_array().unwrap();
+    for expected in ["read", "exec", "execute", "run_js"] {
+        assert!(
+            tools.iter().any(|name| name == expected),
+            "{expected}\n{result}"
+        );
+    }
+    let slots = result["replaceableSlots"].as_array().unwrap();
+    assert!(
+        slots.iter().any(|slot| slot["slot"] == "AutoReview"),
+        "{result}"
+    );
 
     drop(client);
     server.shutdown();

@@ -216,3 +216,46 @@ fn row_value_forwards_provides_when_non_empty() {
     let emitted = row_value("sample", "sample", dir, &with_provides, json!({}));
     assert_eq!(emitted.get("provides"), Some(&Value::Object(provides)));
 }
+
+#[test]
+fn parse_scoped_services_covers_process_session_and_branch_catalogs() {
+    let scoped = dim_agent_capabilities::parse_scoped_services(BRANCH_SERVICES_DTS);
+    assert_eq!(scoped.process.len(), 40, "{:?}", scoped.process);
+    assert_eq!(scoped.session.len(), 21, "{:?}", scoped.session);
+    assert_eq!(scoped.branch.len(), 18, "{:?}", scoped.branch);
+    for expected in [
+        "partRegistry",
+        "settings",
+        "pluginFiles",
+        "credentialVariables",
+        "dimAccount",
+        "reservedMethods",
+        "collaborationMember",
+    ] {
+        assert!(
+            scoped.process.iter().any(|name| name == expected),
+            "missing process service {expected}"
+        );
+    }
+    for expected in ["toolRegistry", "sessionMethods", "timelineStore"] {
+        assert!(
+            scoped.session.iter().any(|name| name == expected),
+            "missing session service {expected}"
+        );
+    }
+    for expected in ["agentLoop", "branchLine", "shellSession"] {
+        assert!(
+            scoped.branch.iter().any(|name| name == expected),
+            "missing branch service {expected}"
+        );
+    }
+    assert!(!pinned_rutis_version().is_empty());
+}
+
+#[test]
+fn plugin_tool_services_and_slots_commands_are_read_only() {
+    let services = tools::parse_for_test("services").unwrap();
+    assert!(services);
+    let slots = tools::parse_for_test("slots").unwrap();
+    assert!(slots);
+}

@@ -70,7 +70,11 @@ impl DynPlugin for PluginManagerPlugin {
                     .iter()
                     .map(|name| MethodDecl {
                         progress: matches!(*name, "plugin.install" | "plugin.update"),
-                        ..MethodDecl::new(name, *name != "plugin.list", Interruption::Report)
+                        ..MethodDecl::new(
+                            name,
+                            !matches!(*name, "plugin.list" | "plugin.services"),
+                            Interruption::Report,
+                        )
                     })
                     .collect(),
                 Arc::new(move |call, stopping, progress| {

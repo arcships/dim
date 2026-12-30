@@ -380,6 +380,7 @@ pub const WEB_MANAGEMENT_METHODS: &[&str] = &[
     "mcp.auth.cancel",
     "mcp.auth.logout",
     "plugin.list",
+    "plugin.services",
     "plugin.install",
     "plugin.enable",
     "plugin.disable",
@@ -824,6 +825,10 @@ pub struct Create {
     pub project_instructions: Option<dim_agent_runtime::InstructionMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub user_instructions: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub environment_context: Option<dim_agent_runtime::InstructionMode>,
+    #[serde(default, deserialize_with = "optional_non_null")]
+    pub input_guide: Option<dim_agent_runtime::InstructionMode>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub tools: Option<Vec<String>>,
     #[serde(default, deserialize_with = "optional_non_null")]
@@ -1334,10 +1339,22 @@ pub struct Stop {
     pub reason: Option<String>,
     #[serde(default, deserialize_with = "optional_non_null")]
     pub turn_id: Option<String>,
+    #[serde(default, deserialize_with = "optional_uuid_string")]
+    pub submission_id: Option<String>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StopSubmissionOutcome {
+    Refused,
+    Withdrawn,
+    TurnStopped,
+    None,
 }
 #[derive(Debug, Serialize)]
 pub struct StopTurnResult {
     pub stopped: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<StopSubmissionOutcome>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sequence: Option<u64>,
 }
@@ -1646,7 +1663,19 @@ pub fn decode_checked(
             }
             "session.history.detail" => Call::HistoryDetail(decode_args!(raw_params)?),
             "session.keys" => Call::Keys(decode_args!(raw_params)?),
-            "session.stop" => Call::Stop(decode_args!(raw_params)?),
+            "session.stop" => {
+                let stop: Stop = decode_args!(raw_params)?;
+                if stop.turn_id.is_some() && stop.submission_id.is_some() {
+                    return Err(invalid_param_for_connection(
+                        &method,
+                        bound_writes,
+                        Some("submissionId"),
+                        "invalid_value",
+                        "turnId and submissionId are mutually exclusive",
+                    ));
+                }
+                Call::Stop(stop)
+            }
             "session.idle" => Call::Idle(decode_args!(raw_params)?),
             "session.close" => Call::Close(decode_args!(raw_params)?),
             "session.delete" => Call::Delete(decode_args!(raw_params)?),

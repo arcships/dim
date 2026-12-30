@@ -222,8 +222,12 @@ Commands:
   plugin list                     List plugins by name, the one in use
                                   and its status
   plugin slots [--json]           List replaceable built-in and default slots
+  plugin services [--json]        List live runtime services, tools and slots
+  plugin sdk [--out DIR] [--force] [--json]
+                                  Show or export version-matched types, schemas
+                                  and authoring skill offline
   plugin init DIR [--template tool|slot|ui|pack] [--slot SLOT] [--force]
-                                  Generate a zero-build TypeScript scaffold
+                                  Generate a self-contained plugin scaffold
   plugin check [DIR] [--json]     Validate a local plugin directory offline
   plugin install PATH|GIT_URL [--ref R] [--id ID] [--replace SLOT]
                  [--overwrite] [--no-enable]
@@ -2302,7 +2306,10 @@ impl Options {
             && !matches!(
                 &options.action,
                 Action::Plugin { method, .. }
-                    if matches!(method.as_str(), "plugin.slots" | "plugin.check")
+                    if matches!(
+                        method.as_str(),
+                        "plugin.slots" | "plugin.services" | "plugin.sdk" | "plugin.check"
+                    )
             )
         {
             return Err(
@@ -3655,6 +3662,34 @@ mod worktree_tests {
         assert!(matches!(
             check_prefix_json.action,
             Action::Plugin { ref method, .. } if method == "plugin.check"
+        ));
+
+        let services_prefix_json = parse(&["--json", "plugin", "services"]).unwrap();
+        assert!(services_prefix_json.json);
+        assert!(matches!(
+            services_prefix_json.action,
+            Action::Plugin { ref method, .. } if method == "plugin.services"
+        ));
+
+        let services_suffix_json = parse(&["plugin", "services", "--json"]).unwrap();
+        assert!(matches!(
+            services_suffix_json.action,
+            Action::Plugin { ref method, ref params }
+                if method == "plugin.services" && params["__json"] == true
+        ));
+
+        let sdk_prefix_json = parse(&["--json", "plugin", "sdk"]).unwrap();
+        assert!(sdk_prefix_json.json);
+        assert!(matches!(
+            sdk_prefix_json.action,
+            Action::Plugin { ref method, .. } if method == "plugin.sdk"
+        ));
+
+        let sdk_suffix_json = parse(&["plugin", "sdk", "--json"]).unwrap();
+        assert!(matches!(
+            sdk_suffix_json.action,
+            Action::Plugin { ref method, ref params }
+                if method == "plugin.sdk" && params["__json"] == true
         ));
 
         assert!(parse(&["--json", "plugin", "list"]).is_err());

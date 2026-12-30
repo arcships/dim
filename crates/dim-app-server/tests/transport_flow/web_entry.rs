@@ -487,6 +487,7 @@ async fn web_entry_admits_token_holders_to_sessions_and_safe_management() {
         "mcp.import.apply",
         "mcp.auth.cancel",
         "plugin.list",
+        "plugin.services",
         "plugin.install",
         "skills.catalog",
         "skills.preview",

@@ -33,6 +33,7 @@ const FEATURES: &[&str] = &[
     "session.submit.requireDefault",
     "session.stop",
     "session.stop.turnId",
+    "session.stop.submissionId",
     "provider.routes.list",
     "provider.routes.set",
     "provider.routes.disable",
@@ -52,10 +53,16 @@ enum Daemon {
     CloseCommands,
     ToolRead,
     ResumeConfig,
-    V2Parity,
+    V2Parity {
+        branch_forks: bool,
+    },
     Questions,
+    ToolLive,
+    ToolLiveHoldDetach,
     V2Extensions,
+    Subagents,
     Script,
+    PendingInputs,
     HoldFirstDetach,
     Missing(&'static str),
     HoldProviders,
@@ -122,16 +129,30 @@ async fn greeted(
     let mut read = BufReader::new(read);
     let hello = read_frame(&mut read, deadline).await.unwrap();
     let mut features = FEATURES.to_vec();
+    let offered_tool_live = hello["params"]["features"].as_array().is_some_and(|list| {
+        list.iter()
+            .any(|item| item == dim_agent_types::TOOL_LIVE_FEATURE)
+    });
+    if instance != "missing-tool-live"
+        && offered_tool_live
+        && daemon != Daemon::Missing(dim_agent_types::TOOL_LIVE_FEATURE)
+    {
+        features.push(dim_agent_types::TOOL_LIVE_FEATURE);
+    }
     if matches!(
         daemon,
         Daemon::V2Close
             | Daemon::Script
+            | Daemon::PendingInputs
             | Daemon::ResumeConfig
-            | Daemon::V2Parity
+            | Daemon::V2Parity { .. }
             | Daemon::CloseCommands
             | Daemon::ToolRead
             | Daemon::Questions
+            | Daemon::ToolLive
+            | Daemon::ToolLiveHoldDetach
             | Daemon::V2Extensions
+            | Daemon::Subagents
             | Daemon::HoldFirstDetach
             | Daemon::V2Auth
             | Daemon::Answer
@@ -144,17 +165,21 @@ async fn greeted(
             features.retain(|name| *name != feature);
         }
         Daemon::Script
+        | Daemon::PendingInputs
         | Daemon::HoldFirstDetach
         | Daemon::ResumeConfig
-        | Daemon::V2Parity
+        | Daemon::V2Parity { .. }
         | Daemon::CloseCommands
         | Daemon::ToolRead
         | Daemon::Questions
-        | Daemon::V2Extensions => {
+        | Daemon::ToolLive
+        | Daemon::ToolLiveHoldDetach
+        | Daemon::V2Extensions
+        | Daemon::Subagents => {
             features.retain(|name| name.starts_with("session."));
             if matches!(
                 daemon,
-                Daemon::Script | Daemon::V2Parity | Daemon::V2Extensions
+                Daemon::Script | Daemon::V2Parity { .. } | Daemon::V2Extensions
             ) {
                 features.push(dim_agent_types::USAGE_SOURCE_FEATURE);
             }
@@ -164,9 +189,17 @@ async fn greeted(
                 "session.turn.get.inputId",
                 "session.delete",
             ]);
+            if daemon == Daemon::Subagents {
+                features.extend([
+                    "session.rename",
+                    "session.model.preview",
+                    "provider.models.query",
+                    "session.model.update",
+                ]);
+            }
             if matches!(
                 daemon,
-                Daemon::ResumeConfig | Daemon::V2Parity | Daemon::V2Extensions
+                Daemon::ResumeConfig | Daemon::V2Parity { .. } | Daemon::V2Extensions
             ) {
                 features.extend([
                     "session.permission.get",
@@ -176,9 +209,13 @@ async fn greeted(
                     "session.model.update",
                 ]);
             }
-            if daemon == Daemon::V2Parity {
+            if let Daemon::V2Parity { branch_forks } = daemon {
+                if branch_forks {
+                    features.push("session.fork.branch");
+                }
                 features.extend([
                     "session.fork",
+                    "session.branch_set_default",
                     "session.summaries",
                     "session.model.get",
                     "session.model.update.requireExpiredRoute",
@@ -190,6 +227,7 @@ async fn greeted(
             if daemon == Daemon::V2Extensions {
                 features.extend([
                     "settings.read",
+                    "session.fork",
                     "session.goal",
                     "session.rename",
                     "account.providers",
@@ -264,22 +302,27 @@ async fn start_with(
         if matches!(
             daemon,
             Daemon::Script
+                | Daemon::PendingInputs
                 | Daemon::HoldFirstDetach
                 | Daemon::ResumeConfig
-                | Daemon::V2Parity
+                | Daemon::V2Parity { .. }
                 | Daemon::CloseCommands
                 | Daemon::ToolRead
                 | Daemon::Questions
+                | Daemon::ToolLive
+                | Daemon::ToolLiveHoldDetach
                 | Daemon::V2Extensions
+                | Daemon::Subagents
         ) {
-            let mut hold_detach = daemon == Daemon::HoldFirstDetach;
+            let mut hold_detach =
+                matches!(daemon, Daemon::HoldFirstDetach | Daemon::ToolLiveHoldDetach);
             let mut lines = read.lines();
             loop {
                 tokio::select! {
                     line=lines.next_line()=>{
                         let Some(line)=line.unwrap() else{return};
                         let frame:Value=serde_json::from_str(&line).unwrap();
-                        if frame["method"]=="provider.models.query" && daemon == Daemon::ResumeConfig {
+                        if frame["method"]=="provider.models.query" && matches!(daemon, Daemon::ResumeConfig | Daemon::Subagents) {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"models":[]}})).await;
                         } else if frame["method"]=="session.permission.get" && daemon == Daemon::CloseCommands {
                             let preset = if frame["params"]["branchId"]=="child" {"full-access"} else {"read-only"};
@@ -292,13 +335,19 @@ async fn start_with(
                             let methods = [
                                 "session.context.usage",
                                 "session.goal.get",
+                                "session.goal.set",
+                                "session.goal.pause",
+                                "session.goal.resume",
+                                "session.goal.clear",
                                 "session.suggestion.request",
                                 "session.question.pending",
                                 "session.question.respond",
                                 "session.context.compact",
                             ]
-                            .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")}));
+                            .map(|name| json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")||matches!(name,"session.goal.set"|"session.goal.pause"|"session.goal.resume"|"session.goal.clear")}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::PendingInputs {
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.input.pending","mutating":false}]}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::ToolRead {
                             let methods = ["session.exec.pending", "session.tool.get"]
                                 .map(|name|json!({"name":name,"mutating":false}));
@@ -310,6 +359,19 @@ async fn start_with(
                         } else if frame["method"]=="session.methods" && daemon == Daemon::Questions {
                             let methods = ["session.question.pending", "session.question.respond"]
                                 .map(|name|json!({"name":name,"mutating":name.ends_with("respond")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && matches!(daemon, Daemon::ToolLive | Daemon::ToolLiveHoldDetach) {
+                            let methods = [
+                                "session.question.pending",
+                                "session.question.respond",
+                                dim_agent_types::TOOL_LIVE_FEATURE,
+                                "session.context.compact",
+                            ]
+                            .map(|name|json!({"name":name,"mutating":name.ends_with("respond")||name.ends_with("compact")}));
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
+                        } else if frame["method"]=="session.methods" && daemon == Daemon::Subagents {
+                            let methods = ["session.collaboration.pending"]
+                                .map(|name|json!({"name":name,"mutating":false}));
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.context.compact","mutating":true},{"name":"session.question.respond","mutating":true}]}})).await;
@@ -515,7 +577,7 @@ async fn start_with(
         drop(write);
         reader.await.expect("the fixture reader ends cleanly");
     });
-    let client = Client::connect(&ConnectionConfig {
+    let connection = ConnectionConfig {
         endpoint,
         server: Server {
             program: "unused".into(),
@@ -525,9 +587,20 @@ async fn start_with(
         client_kind: "other",
         client_name: "AcpGateway",
         protocol_version: 3,
-    })
-    .await
-    .unwrap();
+    };
+    let client = if v2 {
+        Client::connect_with_features(
+            &connection,
+            &[
+                dim_agent_types::USAGE_SOURCE_FEATURE,
+                dim_agent_types::TOOL_LIVE_FEATURE,
+            ],
+        )
+        .await
+        .unwrap()
+    } else {
+        Client::connect(&connection).await.unwrap()
+    };
     let (peer, transport) = tokio::io::duplex(buffer_size);
     let (reader, writer) = tokio::io::split(transport);
     let (gateway, finished) = AcpGateway::new(
