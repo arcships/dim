@@ -30,7 +30,7 @@ const GEMINI_IMAGE_FORMATS: [&str; 5] = [
     "image/heif",
 ];
 
-const XAI_IMAGE_FORMATS: [&str; 2] = ["image/png", "image/jpeg"];
+const XAI_IMAGE_FORMATS: [&str; 3] = ["image/png", "image/jpeg", "image/webp"];
 
 pub(crate) const REQUEST_IMAGE_FORMATS: [&str; 4] =
     ["image/png", "image/jpeg", "image/webp", "image/gif"];
@@ -552,15 +552,6 @@ fn scale_image_inner<R: BufRead + Seek>(
                     .map_err(|error| decode_refusal(kind, stored, error))?;
                 first_frame(kind, stored, decoder.into_frames())?
             };
-            if let Some(unchanged_image) = unchanged(
-                &mut source,
-                kind,
-                stored,
-                Orientation::NoTransforms,
-                animated,
-            )? {
-                return Ok(unchanged_image);
-            }
             drop(source);
             if cancel.is_cancelled() {
                 return Err(ImageRefusal::Cancelled);
@@ -574,7 +565,7 @@ fn scale_image_inner<R: BufRead + Seek>(
             let mut decoder = image::codecs::webp::WebPDecoder::new(&mut source)
                 .map_err(|error| invalid(kind, error))?;
             let stored = size(decoder.dimensions());
-            guard(stored)?;
+            guard(kind, stored)?;
             let orientation = decoder
                 .orientation()
                 .map_err(|error| decode_refusal(kind, stored, error))?;
@@ -594,7 +585,7 @@ fn scale_image_inner<R: BufRead + Seek>(
                 return reencoded(kind, stored, orientation, image, animated);
             }
             drop(decoder);
-            if let Some(image) = unchanged(&mut source, kind, stored, orientation, false)? {
+            if let Some(image) = unchanged(&mut source, kind, stored, orientation)? {
                 return Ok(image);
             }
             if cancel.is_cancelled() {
@@ -618,7 +609,7 @@ fn scale_image_inner<R: BufRead + Seek>(
         _ => {
             rewind(&mut source, kind)?;
             let (stored, orientation) = read_header(&mut source, kind)?;
-            if let Some(image) = unchanged(&mut source, kind, stored, orientation, false)? {
+            if let Some(image) = unchanged(&mut source, kind, stored, orientation)? {
                 return Ok(image);
             }
             if cancel.is_cancelled() {
@@ -689,7 +680,7 @@ pub fn decode_refusal(
 #[cfg(feature = "media")]
 pub fn scale_pixels(image: DynamicImage) -> Result<ScaledImage, ImageRefusal> {
     let stored = size(image.dimensions());
-    guard(stored)?;
+    guard(ImageKind::Png, stored)?;
     reencoded(
         ImageKind::Png,
         stored,
@@ -730,7 +721,7 @@ fn read_header<R: BufRead + Seek>(
             .map_err(|error| decode_refusal(kind, stored, error))?;
         (stored, orientation)
     };
-    guard(stored)?;
+    guard(kind, stored)?;
     Ok((stored, orientation))
 }
 
@@ -791,13 +782,11 @@ fn unchanged<R: BufRead + Seek>(
     kind: ImageKind,
     stored: ImageSize,
     orientation: Orientation,
-    animated: bool,
 ) -> Result<Option<ScaledImage>, ImageRefusal> {
     let length = source
         .seek(SeekFrom::End(0))
         .map_err(|error| invalid(kind, error))?;
-    let fits = !animated
-        && orientation == Orientation::NoTransforms
+    let fits = orientation == Orientation::NoTransforms
         && stored.width <= MAX_EDGE
         && stored.height <= MAX_EDGE
         && fits_base64(length);
@@ -820,7 +809,7 @@ fn unchanged<R: BufRead + Seek>(
         original: stored,
         sent: stored,
         scaled: false,
-        animated,
+        animated: false,
     }))
 }
 
@@ -836,7 +825,7 @@ fn reencoded(
     if orientation != Orientation::NoTransforms {
         fitted.apply_orientation(orientation);
     }
-    let (bytes, media_type, sent) = encode(fitted, kind)?;
+    let (bytes, media_type, sent) = encode(fitted, kind, animated)?;
     Ok(ScaledImage {
         bytes,
         media_type,
@@ -883,8 +872,9 @@ fn rewind<R: Seek>(source: &mut R, kind: ImageKind) -> Result<(), ImageRefusal> 
 fn encode(
     mut fitted: DynamicImage,
     kind: ImageKind,
+    animated: bool,
 ) -> Result<(Vec<u8>, &'static str, ImageSize), ImageRefusal> {
-    if kind == ImageKind::Png {
+    if kind == ImageKind::Png || (kind == ImageKind::Gif && !animated) {
         let encoded = png(&fitted).map_err(|error| invalid(kind, error))?;
         if fits_base64(encoded.len() as u64) {
             return Ok((encoded, "image/png", size(fitted.dimensions())));
@@ -947,7 +937,13 @@ fn flatten_rgba(rgba: &image::RgbaImage) -> RgbImage {
 }
 
 #[cfg(feature = "media")]
-fn guard(stored: ImageSize) -> Result<(), ImageRefusal> {
+fn guard(kind: ImageKind, stored: ImageSize) -> Result<(), ImageRefusal> {
+    if stored.width == 0 || stored.height == 0 {
+        return Err(ImageRefusal::Invalid {
+            kind,
+            reason: "the image dimensions are zero".into(),
+        });
+    }
     if stored.pixels() > MAX_PIXELS {
         return Err(ImageRefusal::TooManyPixels(stored));
     }
@@ -1251,5 +1247,95 @@ mod tests {
             .unwrap();
         drop(second_permit);
         assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[cfg(feature = "media")]
+    fn still_gif(image: image::RgbaImage) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(&mut bytes, 30);
+            encoder.encode_frame(image::Frame::new(image)).unwrap();
+        }
+        bytes
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn still_gif_converts_to_png_preserving_dimensions_and_transparency() {
+        let source = image::RgbaImage::from_fn(20, 10, |x, _| {
+            if x < 10 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([255, 0, 0, 255])
+            }
+        });
+        let scaled = scale_image(Cursor::new(still_gif(source))).unwrap();
+        assert_eq!(scaled.kind, ImageKind::Gif);
+        assert_eq!(scaled.media_type, "image/png");
+        assert_eq!(
+            scaled.original,
+            ImageSize {
+                width: 20,
+                height: 10
+            }
+        );
+        assert_eq!(scaled.sent, scaled.original);
+        assert!(scaled.scaled);
+        assert!(!scaled.animated);
+        assert_eq!(sniff(&scaled.bytes), Some(Sniffed::Image(ImageKind::Png)));
+        let decoded = image::load_from_memory(&scaled.bytes).unwrap().to_rgba8();
+        assert_eq!(decoded.dimensions(), (20, 10));
+        assert_eq!(decoded.get_pixel(0, 0)[3], 0);
+        assert_eq!(*decoded.get_pixel(15, 5), image::Rgba([255, 0, 0, 255]));
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn oversized_still_gif_tries_png_first_and_falls_back_to_jpeg_over_limit() {
+        let wide = image::RgbaImage::from_fn(2100, 100, |x, _| {
+            if x < 1050 {
+                image::Rgba([0, 0, 0, 0])
+            } else {
+                image::Rgba([0, 128, 255, 255])
+            }
+        });
+        let wide_scaled = scale_image(Cursor::new(still_gif(wide))).unwrap();
+        assert_eq!(wide_scaled.kind, ImageKind::Gif);
+        assert_eq!(wide_scaled.media_type, "image/png");
+        assert_eq!(wide_scaled.sent.width, MAX_EDGE);
+        assert!(!wide_scaled.animated);
+        let wide_decoded = image::load_from_memory(&wide_scaled.bytes)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(wide_decoded.get_pixel(0, 0)[3], 0);
+
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let noisy_image = image::RgbaImage::from_fn(1600, 1600, |_, _| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            image::Rgba([state as u8, (state >> 8) as u8, (state >> 16) as u8, 255])
+        });
+        let noisy = still_gif(noisy_image);
+        let noisy_scaled = scale_image(Cursor::new(&noisy)).unwrap();
+        assert_eq!(noisy_scaled.kind, ImageKind::Gif);
+        assert_eq!(noisy_scaled.media_type, "image/jpeg");
+        assert!(!noisy_scaled.animated);
+        assert!(fits_base64(noisy_scaled.bytes.len() as u64));
+        assert_eq!(
+            sniff(&noisy_scaled.bytes),
+            Some(Sniffed::Image(ImageKind::Jpeg))
+        );
+    }
+
+    #[cfg(feature = "media")]
+    #[test]
+    fn animated_gif_keeps_first_frame_as_jpeg() {
+        let scaled = scale_image(Cursor::new(animated_small_gif())).unwrap();
+        assert_eq!(scaled.kind, ImageKind::Gif);
+        assert_eq!(scaled.media_type, "image/jpeg");
+        assert!(scaled.scaled);
+        assert!(scaled.animated);
+        assert_eq!(sniff(&scaled.bytes), Some(Sniffed::Image(ImageKind::Jpeg)));
     }
 }

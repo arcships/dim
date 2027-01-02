@@ -216,7 +216,15 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
     let gif = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\
         \x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
     std::fs::write(home.work().join("pixel.gif"), gif).unwrap();
-    let reference = format!("img:{}", &format!("{:x}", Sha256::digest(gif))[..16]);
+    let expected = dim_agent_capabilities::file_storage::images::scale_image(std::io::Cursor::new(
+        gif.as_slice(),
+    ))
+    .unwrap();
+    assert_eq!(expected.media_type, "image/png");
+    let reference = format!(
+        "img:{}",
+        &format!("{:x}", Sha256::digest(&expected.bytes))[..16]
+    );
     let cases = [
         (true, ToolMode::Normal, false),
         (true, ToolMode::Codemode, false),
@@ -309,7 +317,7 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
             panic!("{blocks:?}")
         };
         assert_eq!(source.source_type, ImageSourceType::File);
-        assert_eq!(source.media_type, "image/gif");
+        assert_eq!(source.media_type, "image/png");
         assert!(source.data.is_none());
         if mode == ToolMode::Codemode {
             let child = result(Some(&outer.call_id));
@@ -330,7 +338,7 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
             )
             .await
             .unwrap();
-        assert_eq!(bytes, gif);
+        assert_eq!(bytes, expected.bytes);
         // The driver sees the routed request after the timeline records the file reference.
         let request = model.requests.lock().unwrap().last().unwrap().clone();
         let delivered = request
@@ -354,7 +362,10 @@ async fn codemode_preserves_the_session_file_and_routes_its_image_like_read() {
             let ToolContentBlock::Image { source } = &delivered[1] else {
                 panic!("{delivered:?}")
             };
-            assert_eq!(STANDARD.decode(source.data.as_ref().unwrap()).unwrap(), gif);
+            assert_eq!(
+                STANDARD.decode(source.data.as_ref().unwrap()).unwrap(),
+                expected.bytes
+            );
         } else {
             assert!(delivered.iter().all(|block| block.text().is_some()));
             assert_eq!(delivered[1].text(), Some(reference.as_str()));

@@ -3151,7 +3151,7 @@ fn exec_images_preserve_format_bytes_order_and_invoking_directory() {
             (image::ImageFormat::Png, "image/png"),
             (image::ImageFormat::Jpeg, "image/jpeg"),
             (image::ImageFormat::WebP, "image/webp"),
-            (image::ImageFormat::Gif, "image/gif"),
+            (image::ImageFormat::Gif, "image/png"),
         ]
         .into_iter()
         .enumerate()
@@ -3159,7 +3159,16 @@ fn exec_images_preserve_format_bytes_order_and_invoking_directory() {
             let bytes = image_fixture(format, 1, if index == 0 { MAX_EDGE } else { 1 });
             let path = format!("image {index}.txt");
             fs::write(home.0.join(&path), &bytes).unwrap();
-            images.push(json!({"type":"image","source":{"type":"base64","mediaType":media_type,"data":STANDARD.encode(bytes)}}));
+            let sent = if format == image::ImageFormat::Gif {
+                dim_agent_capabilities::file_storage::images::scale_image(std::io::Cursor::new(
+                    &bytes,
+                ))
+                .unwrap()
+                .bytes
+            } else {
+                bytes
+            };
+            images.push(json!({"type":"image","source":{"type":"base64","mediaType":media_type,"data":STANDARD.encode(sent)}}));
             paths.push(path);
         }
         if source == "symlink" {

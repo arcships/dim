@@ -271,6 +271,10 @@ fn interactive_file_groups_reject_atomically_and_marker_removal_releases_capacit
     fs::write(home.0.join("one.png"), &png).unwrap();
     let gif = image_fixture(image::ImageFormat::Gif, 1, 1);
     fs::write(home.0.join("two.gif"), &gif).unwrap();
+    let converted_gif =
+        dim_agent_capabilities::file_storage::images::scale_image(std::io::Cursor::new(&gif))
+            .unwrap()
+            .bytes;
     let daemon = home.daemon(move |wire| {
         wire.start(false);
         let submit = wire.read("session.submit");
@@ -280,15 +284,11 @@ fn interactive_file_groups_reject_atomically_and_marker_removal_releases_capacit
         wire.reply(&idle, json!({"sequence":25}));
         let expected: Vec<_> = (0..20)
             .map(|index| {
-                let (source, bytes) = import_image(
-                    wire,
-                    if index == 19 {
-                        "image/gif"
-                    } else {
-                        "image/png"
-                    },
+                let (source, bytes) = import_image(wire, "image/png");
+                assert_eq!(
+                    bytes,
+                    if index == 19 { &converted_gif } else { &png }.clone()
                 );
-                assert_eq!(bytes, if index == 19 { &gif } else { &png }.clone());
                 json!({"type":"image","source":source})
             })
             .collect();
@@ -314,7 +314,7 @@ fn interactive_file_groups_reject_atomically_and_marker_removal_releases_capacit
     terminal.until("at most 20 images");
     terminal.raw(b"\x7f");
     terminal.paste("two.gif");
-    terminal.until("[Image 20: two.gif]");
+    terminal.until("[Image 20: two.gif · image/gif → image/png]");
     terminal.write(b"\n");
     terminal.editor();
     terminal.write(b"/exit\n");

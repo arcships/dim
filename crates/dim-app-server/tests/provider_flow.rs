@@ -6543,6 +6543,10 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
         media_type: "image/png".into(),
         ..gif.clone()
     };
+    let webp = dim_agent_types::ImageSource {
+        media_type: "image/webp".into(),
+        ..gif.clone()
+    };
     let mut request = ModelRequest::new(
         "xai",
         "grok-4.7",
@@ -6553,6 +6557,7 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
                     source: gif.clone(),
                 },
                 dim_agent_types::MessagePart::Image { source: png },
+                dim_agent_types::MessagePart::Image { source: webp },
             ]),
             response_output: None,
         }],
@@ -6588,6 +6593,7 @@ async fn the_builtin_xai_route_takes_only_the_native_xai_image_formats() {
             .expect("the xai request reaches the endpoint");
         let wire = sent.body.to_string();
         assert!(wire.contains("image/png"), "the PNG stays pixels: {wire}");
+        assert!(wire.contains("image/webp"), "the WebP stays pixels: {wire}");
         assert!(
             !wire.contains("image/gif"),
             "no GIF reaches the wire: {wire}"
