@@ -3,7 +3,56 @@ use agent_client_protocol::{Error, v1::schema as acp};
 use dim_agent_types::{GoalRead, GoalViewStatus};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use tokio_util::sync::CancellationToken;
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct Skill {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
+pub(crate) async fn read_skills(
+    rpc: &Rpc,
+    generation: u64,
+    id: &str,
+    branch: &str,
+) -> Result<Vec<Skill>, Error> {
+    #[derive(Deserialize)]
+    struct Reply {
+        skills: Vec<Row>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        #[serde(flatten)]
+        skill: Skill,
+        #[serde(default = "always_true")]
+        user_invocable: bool,
+    }
+    fn always_true() -> bool {
+        true
+    }
+    let params = crate::gateway::encode_native(crate::gateway::Target {
+        session_id: id,
+        branch_id: branch,
+    })?;
+    let reply: Reply =
+        serde_json::from_value(rpc.call_at(generation, "session.skills", params).await?)
+            .map_err(|_| Error::internal_error())?;
+    let mut seen = HashSet::new();
+    Ok(reply
+        .skills
+        .into_iter()
+        .filter(|r| {
+            r.user_invocable
+                && dim_agent_types::skill_token::names_a_token(&r.skill.name)
+                && seen.insert(r.skill.name.clone())
+        })
+        .map(|r| r.skill)
+        .collect())
+}
 
 const GOAL_USAGE: &str =
     "Usage: /goal [OBJECTIVE | set OBJECTIVE | edit OBJECTIVE | pause | resume | clear]";
@@ -22,8 +71,8 @@ pub(crate) fn parse_text(text: &str) -> Option<(&str, &str)> {
     matches!(name, "/compact" | "/usage" | "/goal" | "/loop").then(|| (&name[1..], words.trim()))
 }
 
-pub(crate) fn available(config: &Config) -> Vec<acp::AvailableCommand> {
-    commands(config, |name, description, hint| {
+pub(crate) fn available(config: &Config, skills: &[Skill]) -> Vec<acp::AvailableCommand> {
+    commands(config, skills, |name, description, hint| {
         let mut command = acp::AvailableCommand::new(name, description);
         if let Some(hint) = hint {
             command = command.input(acp::AvailableCommandInput::Unstructured(
@@ -36,16 +85,21 @@ pub(crate) fn available(config: &Config) -> Vec<acp::AvailableCommand> {
 
 pub(crate) fn v2_commands(
     config: &Config,
+    skills: &[Skill],
 ) -> Vec<agent_client_protocol::v2::schema::AvailableCommand> {
     use agent_client_protocol::v2::schema as v2;
-    commands(config, |name, description, hint| {
+    commands(config, skills, |name, description, hint| {
         v2::AvailableCommand::Command(v2::Command::new(name, description).input(
             hint.map(|hint| v2::AvailableCommandInput::Text(v2::TextCommandInput::new(hint))),
         ))
     })
 }
 
-fn commands<T>(config: &Config, command: impl Fn(&str, &str, Option<&str>) -> T) -> Vec<T> {
+fn commands<T>(
+    config: &Config,
+    skills: &[Skill],
+    command: impl Fn(&str, &str, Option<&str>) -> T,
+) -> Vec<T> {
     let mut commands = Vec::new();
     for (name, description, hint, methods) in [
         (
@@ -96,6 +150,10 @@ fn commands<T>(config: &Config, command: impl Fn(&str, &str, Option<&str>) -> T)
             None,
         ));
     }
+    for skill in skills {
+        let name = format!("skill:{}", skill.name);
+        commands.push(command(&name, &skill.description, Some("[PROMPT]")));
+    }
     commands
 }
 
@@ -117,7 +175,7 @@ pub(crate) async fn run(
     if cancelled.is_cancelled() {
         return Err(Error::request_cancelled());
     }
-    if !available(config).iter().any(|command| command.name == name) {
+    if !available(config, &[]).iter().any(|c| c.name == name) {
         return Ok(Some(format!(
             "/{name} is unavailable for this session's selected provider or native capabilities."
         )));

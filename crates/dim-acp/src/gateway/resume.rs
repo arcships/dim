@@ -3392,6 +3392,7 @@ impl Gateway {
         }
         self.goal_settle(&id, None)?;
         self.usage(&id);
+        self.skills_refresh(&id);
         if !post_fork || branch_moved {
             self.rate_limits_refresh(&id);
         }
@@ -4207,7 +4208,10 @@ impl Gateway {
                     )
             }),
         };
-        let commands = crate::commands::v2_commands(&s.config);
+        let commands = crate::commands::v2_commands(
+            &s.config,
+            active_skills(&self.rpc, &self.skills, &id, &s.projection.branch),
+        );
         s.v2.available_commands = commands.clone();
         s.v2.directories = pending
             .has_directories
@@ -4234,6 +4238,7 @@ impl Gateway {
         pending.reply.respond(response)?;
         self.goal_settle(&id, None)?;
         self.usage(&id);
+        self.skills_refresh(&id);
         self.rate_limits_refresh(&id);
         for request in requests {
             self.spawn(request);
@@ -4468,7 +4473,10 @@ impl Gateway {
                     scope.resume(tree, &session.projection.branch, session.projection.through);
                     session.usage_scope = Some(scope);
                 }
-                let commands = crate::commands::v2_commands(&session.config);
+                let commands = crate::commands::v2_commands(
+                    &session.config,
+                    active_skills(&self.rpc, &self.skills, &id, &session.projection.branch),
+                );
                 session.v2.adopt_progress(&session.projection);
                 session.v2.bind_view(&session.projection.branch);
                 session.v2.available_commands = commands.clone();

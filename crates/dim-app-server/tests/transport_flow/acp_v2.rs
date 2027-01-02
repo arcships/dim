@@ -5,6 +5,8 @@ use tokio::sync::oneshot;
 
 #[path = "acp_v2/directories.rs"]
 mod directories;
+#[path = "acp_v2/skills.rs"]
+mod skills;
 #[path = "acp_v2/tool_live.rs"]
 mod tool_live;
 #[path = "acp_v2/usage.rs"]
