@@ -3650,13 +3650,8 @@ impl ProviderService {
             let (Some(sessions), Some(session_id)) = (&self.sessions, use_.session_id()) else {
                 return Err(chatgpt_requires_client_session());
             };
-            let (origin, _) = sessions
-                .creation_record(session_id)
-                .await
-                .map_err(failure)?;
-            if origin != crate::protocol::SessionOrigin::Client {
-                return Err(chatgpt_requires_client_session());
-            }
+            self.admit_chatgpt_session(sessions, session_id, cancel)
+                .await?;
         }
         let mut catalog = self
             .catalog_target(provider_id.to_owned(), model_id.to_owned(), None, cancel)
@@ -3721,6 +3716,39 @@ impl ProviderService {
             protocol,
             realtime,
         })
+    }
+
+    async fn admit_chatgpt_session(
+        &self,
+        sessions: &crate::storage::SessionStore,
+        session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), HostError> {
+        let mut current = session_id.to_owned();
+        let mut visited = HashSet::new();
+        loop {
+            self.check(cancel)?;
+            let (origin, parent) = sessions.creation_record(&current).await.map_err(failure)?;
+            match origin {
+                crate::protocol::SessionOrigin::Client | crate::protocol::SessionOrigin::Acp => {
+                    return Ok(());
+                }
+                crate::protocol::SessionOrigin::Internal => {
+                    let Some(parent) = parent else {
+                        return Err(chatgpt_requires_client_session());
+                    };
+                    if parent == current || visited.contains(&parent) {
+                        return Err(chatgpt_requires_client_session());
+                    }
+                    visited.insert(current);
+                    current = parent;
+                }
+                crate::protocol::SessionOrigin::Automation
+                | crate::protocol::SessionOrigin::Unknown => {
+                    return Err(chatgpt_requires_client_session());
+                }
+            }
+        }
     }
 }
 

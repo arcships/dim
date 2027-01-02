@@ -917,12 +917,16 @@ pub struct ManagedProvidersPlugin {
         Key<dim_agent_capabilities::file_storage::FileStorage>,
         usize,
     )>,
+    #[cfg(feature = "testing")]
+    chatgpt_api_base: Option<url::Url>,
 }
 impl ManagedProvidersPlugin {
     pub fn new(account: Option<Key<crate::methods::ManagementMethods>>) -> Self {
         Self {
             account,
             native_accounts: None,
+            #[cfg(feature = "testing")]
+            chatgpt_api_base: None,
         }
     }
     pub(crate) fn with_native_accounts(
@@ -931,6 +935,11 @@ impl ManagedProvidersPlugin {
         root: usize,
     ) -> Self {
         self.native_accounts = Some((files, root));
+        self
+    }
+    #[cfg(feature = "testing")]
+    pub(crate) fn with_chatgpt_api_base(mut self, api: Option<url::Url>) -> Self {
+        self.chatgpt_api_base = api;
         self
     }
 }
@@ -955,6 +964,11 @@ impl DynPlugin for ManagedProvidersPlugin {
                             std::io::Error::other(ManagedProviderError::from(error).message).into(),
                         ))
                     })?;
+                    #[cfg(feature = "testing")]
+                    let owner = match &self.chatgpt_api_base {
+                        Some(api) => owner.with_api_base(api.clone()),
+                        None => owner,
+                    };
                     Some((
                         NEXT_BINDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                         owner,

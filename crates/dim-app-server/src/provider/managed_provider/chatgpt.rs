@@ -336,6 +336,14 @@ impl ChatGpt {
         }))
     }
 
+    #[cfg(feature = "testing")]
+    pub(super) fn with_api_base(mut self: Arc<Self>, api: Url) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("exclusive ChatGpt during setup")
+            .api = api;
+        self
+    }
+
     pub(super) async fn close(&self) {
         {
             let _admission = self.admission.lock().unwrap();
