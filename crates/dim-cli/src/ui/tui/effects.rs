@@ -567,13 +567,23 @@ impl App {
                     label,
                 });
             }
-            Effect::SaveModelShortlist(shortlist) => {
-                if let Some(error) = crate::ui::config::save_model_shortlist(&self.home, &shortlist)
-                {
-                    self.set_notice(tf(
-                        "Model shortlist not saved: {error}",
-                        &[("error", &error)],
-                    ));
+            Effect::UpdateModelShortlist(change) => {
+                match crate::ui::config::update_model_shortlist(&self.home, &change) {
+                    Ok(committed) => {
+                        let follow_up = match &mut self.prompt {
+                            Some(Prompt::Models(panel)) => {
+                                panel.apply_shortlist(committed, &change)
+                            }
+                            _ => Effect::None,
+                        };
+                        self.apply_effect(follow_up);
+                    }
+                    Err(error) => {
+                        self.set_notice(tf(
+                            "Model shortlist not saved: {error}",
+                            &[("error", &error)],
+                        ));
+                    }
                 }
             }
             Effect::SetEffort { model, value } => {

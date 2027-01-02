@@ -11,32 +11,45 @@ pub(crate) fn read(home: &Path, key: &str) -> Option<Value> {
 }
 
 pub(crate) fn write(home: &Path, key: &str, value: Value) -> Option<String> {
-    let file = path(home);
-    atomic::update(&file, None, |current| {
-        let mut config = match stored(current, &file)? {
-            Some(config) => config,
-            None => serde_json::json!({}),
-        };
-        config[key] = value;
-        Ok(Some(text(config)?))
-    })
-    .err()
-    .map(|error| error.to_string())
+    update(home, key, |_| Ok((Some(value), ()))).err()
 }
 
 pub(crate) fn remove(home: &Path, key: &str) -> Option<String> {
+    update(home, key, |_| Ok((None, ()))).err()
+}
+
+pub(crate) fn update<T>(
+    home: &Path,
+    key: &str,
+    transform: impl FnOnce(Option<Value>) -> std::io::Result<(Option<Value>, T)>,
+) -> Result<T, String> {
     let file = path(home);
+    let mut output = None;
     atomic::update(&file, None, |current| {
-        let Some(mut config) = stored(current, &file)? else {
-            return Ok(None);
-        };
-        if let Some(map) = config.as_object_mut() {
-            map.remove(key);
+        let existing = stored(current, &file)?;
+        let value = existing
+            .as_ref()
+            .and_then(|config| config.get(key))
+            .cloned();
+        let (next, result) = transform(value)?;
+        output = Some(result);
+        match (existing, next) {
+            (None, None) => Ok(None),
+            (Some(mut config), None) => {
+                if let Some(map) = config.as_object_mut() {
+                    map.remove(key);
+                }
+                Ok(Some(text(config)?))
+            }
+            (existing, Some(value)) => {
+                let mut config = existing.unwrap_or_else(|| serde_json::json!({}));
+                config[key] = value;
+                Ok(Some(text(config)?))
+            }
         }
-        Ok(Some(text(config)?))
     })
-    .err()
-    .map(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    Ok(output.expect("atomic update ran transform"))
 }
 
 fn stored(current: Option<&[u8]>, file: &Path) -> std::io::Result<Option<Value>> {

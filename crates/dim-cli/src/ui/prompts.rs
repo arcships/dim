@@ -225,7 +225,7 @@ pub enum Effect {
         reasoning_effort: Option<String>,
         label: String,
     },
-    SaveModelShortlist(Vec<dim_agent_types::ModelId>),
+    UpdateModelShortlist(crate::ui::config::ModelShortlistChange),
     SetEffort {
         model: String,
         value: String,

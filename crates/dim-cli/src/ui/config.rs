@@ -3,7 +3,7 @@ use std::path::Path;
 use dim_agent_types::ModelId;
 use serde_json::Value;
 
-pub(crate) use crate::client::configure::config::{read, remove, write};
+pub(crate) use crate::client::configure::config::{read, remove, update, write};
 
 const TERMINAL_MODE_KEY: &str = "tuiMode";
 
@@ -40,20 +40,52 @@ pub fn saved_permission(home: &Path) -> Option<String> {
 
 const MODEL_SHORTLIST_KEY: &str = "tuiModelShortlist";
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelShortlistChange {
+    Add(ModelId),
+    Remove(ModelId),
+}
+
 pub fn saved_model_shortlist(home: &Path) -> Vec<ModelId> {
     read(home, MODEL_SHORTLIST_KEY)
         .map(parse_model_shortlist)
         .unwrap_or_default()
 }
 
-pub fn save_model_shortlist(home: &Path, shortlist: &[ModelId]) -> Option<String> {
-    let normalized = normalize_model_shortlist(shortlist.iter().cloned());
-    if normalized.is_empty() {
-        return remove(home, MODEL_SHORTLIST_KEY);
-    }
-    match serde_json::to_value(&normalized) {
-        Ok(value) => write(home, MODEL_SHORTLIST_KEY, value),
-        Err(error) => Some(error.to_string()),
+pub fn update_model_shortlist(
+    home: &Path,
+    change: &ModelShortlistChange,
+) -> Result<Vec<ModelId>, String> {
+    update(home, MODEL_SHORTLIST_KEY, |current| {
+        let mut shortlist = current.map(parse_model_shortlist).unwrap_or_default();
+        apply_model_shortlist_change(&mut shortlist, change);
+        let next = if shortlist.is_empty() {
+            None
+        } else {
+            Some(
+                serde_json::to_value(&shortlist)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?,
+            )
+        };
+        Ok((next, shortlist))
+    })
+}
+
+fn apply_model_shortlist_change(shortlist: &mut Vec<ModelId>, change: &ModelShortlistChange) {
+    match change {
+        ModelShortlistChange::Add(target) => {
+            if !target.provider_id.trim().is_empty()
+                && !target.model_id.trim().is_empty()
+                && !contains_model_shortlist(shortlist, &target.provider_id, &target.model_id)
+            {
+                shortlist.push(target.clone());
+            }
+        }
+        ModelShortlistChange::Remove(target) => {
+            shortlist.retain(|entry| {
+                !(entry.provider_id == target.provider_id && entry.model_id == target.model_id)
+            });
+        }
     }
 }
 
@@ -72,18 +104,6 @@ pub fn contains_model_shortlist(shortlist: &[ModelId], provider_id: &str, model_
     shortlist
         .iter()
         .any(|entry| entry.provider_id == provider_id && entry.model_id == model_id)
-}
-
-pub fn toggle_model_shortlist(shortlist: &mut Vec<ModelId>, target: ModelId) -> bool {
-    if let Some(index) = shortlist.iter().position(|entry| {
-        entry.provider_id == target.provider_id && entry.model_id == target.model_id
-    }) {
-        shortlist.remove(index);
-        false
-    } else {
-        shortlist.push(target);
-        true
-    }
 }
 
 pub fn resolve_model_shortlist<'a, T>(
@@ -128,22 +148,102 @@ mod tests {
     }
 
     #[test]
-    fn model_shortlist_round_trips_preserving_order_and_removing_when_empty() {
+    fn model_shortlist_updates_round_trip_preserving_order_and_removing_when_empty() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
         assert_eq!(saved_model_shortlist(home), Vec::new());
 
-        let expected = vec![
-            pair("openrouter", "gpt-5"),
-            pair("openai", "gpt-5"),
-            pair("anthropic", "claude-sonnet-4"),
-        ];
-        assert_eq!(save_model_shortlist(home, &expected), None);
-        assert_eq!(saved_model_shortlist(home), expected);
+        let first = pair("openrouter", "gpt-5");
+        let second = pair("openai", "gpt-5");
+        let third = pair("anthropic", "claude-sonnet-4");
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Add(first.clone())),
+            Ok(vec![first.clone()])
+        );
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Add(second.clone())),
+            Ok(vec![first.clone(), second.clone()])
+        );
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Add(third.clone())),
+            Ok(vec![first.clone(), second.clone(), third.clone()])
+        );
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Add(first.clone())),
+            Ok(vec![first.clone(), second.clone(), third.clone()]),
+            "adding an already shortlisted pair is idempotent and keeps its order"
+        );
+        assert_eq!(
+            saved_model_shortlist(home),
+            vec![first.clone(), second.clone(), third.clone()]
+        );
 
-        assert_eq!(save_model_shortlist(home, &[]), None);
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Remove(second.clone())),
+            Ok(vec![first.clone(), third.clone()])
+        );
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Remove(second)),
+            Ok(vec![first.clone(), third.clone()]),
+            "removing an absent pair leaves other entries intact"
+        );
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Remove(first)),
+            Ok(vec![third.clone()])
+        );
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Remove(third)),
+            Ok(Vec::new())
+        );
         assert_eq!(saved_model_shortlist(home), Vec::new());
         assert_eq!(read(home, MODEL_SHORTLIST_KEY), None);
+    }
+
+    #[test]
+    fn concurrent_shortlist_updates_preserve_distinct_additions_and_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Add(pair("seed", "keep"))),
+            Ok(vec![pair("seed", "keep")])
+        );
+        assert_eq!(
+            update_model_shortlist(home, &ModelShortlistChange::Add(pair("seed", "drop"))),
+            Ok(vec![pair("seed", "keep"), pair("seed", "drop")])
+        );
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                update_model_shortlist(home, &ModelShortlistChange::Remove(pair("seed", "drop")))
+                    .unwrap();
+            });
+            for idx in 0..6 {
+                scope.spawn(move || {
+                    update_model_shortlist(
+                        home,
+                        &ModelShortlistChange::Add(pair("provider", &format!("model-{idx}"))),
+                    )
+                    .unwrap();
+                });
+            }
+        });
+
+        let saved = saved_model_shortlist(home);
+        assert!(
+            contains_model_shortlist(&saved, "seed", "keep"),
+            "{saved:?}"
+        );
+        assert!(
+            !contains_model_shortlist(&saved, "seed", "drop"),
+            "{saved:?}"
+        );
+        for idx in 0..6 {
+            assert!(
+                contains_model_shortlist(&saved, "provider", &format!("model-{idx}")),
+                "{saved:?}"
+            );
+        }
+        assert_eq!(saved.len(), 7, "{saved:?}");
     }
 
     #[test]
@@ -171,28 +271,12 @@ mod tests {
     }
 
     #[test]
-    fn toggle_and_resolve_keep_order_distinct_providers_and_unavailable_entries() {
-        let mut shortlist = Vec::new();
-        assert!(toggle_model_shortlist(
-            &mut shortlist,
-            pair("openrouter", "gpt-5")
-        ));
-        assert!(toggle_model_shortlist(
-            &mut shortlist,
-            pair("openai", "gpt-5")
-        ));
-        assert!(toggle_model_shortlist(
-            &mut shortlist,
-            pair("anthropic", "sonnet")
-        ));
-        assert_eq!(
-            shortlist,
-            vec![
-                pair("openrouter", "gpt-5"),
-                pair("openai", "gpt-5"),
-                pair("anthropic", "sonnet"),
-            ]
-        );
+    fn resolve_keeps_order_distinct_providers_and_unavailable_entries() {
+        let shortlist = vec![
+            pair("openrouter", "gpt-5"),
+            pair("openai", "gpt-5"),
+            pair("anthropic", "sonnet"),
+        ];
 
         let partial_catalog = vec![
             ("anthropic", "sonnet", "Anthropic Sonnet"),
@@ -221,15 +305,6 @@ mod tests {
         assert_eq!(
             resolved.iter().map(|item| item.2).collect::<Vec<_>>(),
             vec!["OpenRouter GPT-5", "OpenAI GPT-5", "Anthropic Sonnet"]
-        );
-
-        assert!(!toggle_model_shortlist(
-            &mut shortlist,
-            pair("openai", "gpt-5")
-        ));
-        assert_eq!(
-            shortlist,
-            vec![pair("openrouter", "gpt-5"), pair("anthropic", "sonnet")]
         );
     }
 }
