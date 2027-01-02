@@ -894,19 +894,33 @@ pub struct Env {
 
 impl Env {
     pub async fn start() -> Self {
-        Self::start_inner(None, None, None, false).await
+        Self::start_inner(None, None, None, false, false).await
     }
 
     pub async fn start_controllable() -> Self {
-        Self::start_inner(None, None, None, true).await
+        Self::start_inner(None, None, None, true, false).await
     }
 
     pub async fn start_refusing() -> Self {
-        Self::start_inner(Some(Arc::new(RefusingStore::default())), None, None, false).await
+        Self::start_inner(
+            Some(Arc::new(RefusingStore::default())),
+            None,
+            None,
+            false,
+            false,
+        )
+        .await
     }
 
     pub async fn start_gated() -> Self {
-        Self::start_inner(None, Some(Arc::new(GatedStore::default())), None, false).await
+        Self::start_inner(
+            None,
+            Some(Arc::new(GatedStore::default())),
+            None,
+            false,
+            false,
+        )
+        .await
     }
 
     pub fn refusing(&self) -> &RefusingStore {
@@ -922,7 +936,11 @@ impl Env {
     }
 
     pub async fn start_store(store: Arc<dyn TimelineStore>) -> Self {
-        Self::start_inner(None, None, Some(store), false).await
+        Self::start_inner(None, None, Some(store), false, false).await
+    }
+
+    pub async fn start_store_on_demand(store: Arc<dyn TimelineStore>) -> Self {
+        Self::start_inner(None, None, Some(store), false, true).await
     }
 
     async fn start_inner(
@@ -930,6 +948,7 @@ impl Env {
         gated: Option<Arc<GatedStore>>,
         store: Option<Arc<dyn TimelineStore>>,
         controllable_loop: bool,
+        on_demand_branches: bool,
     ) -> Self {
         let home = home();
         let probe = Arc::new(Probe::default());
@@ -950,15 +969,20 @@ impl Env {
             .require_feature(Feature::new("PromptGuide").session("PromptGuide", |names| {
                 Ok(Box::new(PromptGuidePlugin::new(names)?))
             }))
-            .require_feature(
-                Feature::new("TimelineTree")
+            .require_feature({
+                let feature = Feature::new("TimelineTree")
                     .session("TimelineTree", |names| {
                         Ok(Box::new(TimelineTreePlugin::new(names)?))
                     })
                     .branch("TreeTimeline", |names| {
                         Ok(Box::new(TreeTimelinePlugin::new(names)?))
-                    }),
-            )
+                    });
+                if on_demand_branches {
+                    feature.timeline_recoverable_branches()
+                } else {
+                    feature
+                }
+            })
             .require_part(dim_goal::SESSION_PART)
             .require_part(dim_goal::BRANCH_PART);
         let session_probe = probe.clone();
@@ -968,24 +992,41 @@ impl Env {
             }),
         );
         let branch_probe = probe.clone();
-        builder.require_feature(
-            Feature::new("GoalProbeBranch").branch("GoalProbeBranch", move |names| {
+        builder.require_feature({
+            let feature = Feature::new("GoalProbeBranch").branch("GoalProbeBranch", move |names| {
                 Ok(Box::new(ProbeBranch::new(names, branch_probe.clone())?))
-            }),
-        );
+            });
+            if on_demand_branches {
+                feature.timeline_recoverable_branches()
+            } else {
+                feature
+            }
+        });
         if controllable_loop {
             let loop_probe = probe.clone();
-            builder.require_feature(Feature::new("GoalLoop").branch("GoalLoop", move |names| {
-                Ok(Box::new(ControllableLoopStub::new(
-                    names,
-                    loop_probe.clone(),
-                )?))
-            }));
+            builder.require_feature({
+                let feature = Feature::new("GoalLoop").branch("GoalLoop", move |names| {
+                    Ok(Box::new(ControllableLoopStub::new(
+                        names,
+                        loop_probe.clone(),
+                    )?))
+                });
+                if on_demand_branches {
+                    feature.timeline_recoverable_branches()
+                } else {
+                    feature
+                }
+            });
         } else {
-            builder.require_feature(
-                Feature::new("GoalLoop")
-                    .branch("GoalLoop", |names| Ok(Box::new(LoopStub::new(names)?))),
-            );
+            builder.require_feature({
+                let feature = Feature::new("GoalLoop")
+                    .branch("GoalLoop", |names| Ok(Box::new(LoopStub::new(names)?)));
+                if on_demand_branches {
+                    feature.timeline_recoverable_branches()
+                } else {
+                    feature
+                }
+            });
         }
         defaults::tool_host(
             &mut builder,

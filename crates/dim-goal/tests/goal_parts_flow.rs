@@ -1,4 +1,5 @@
 use crate::support;
+use dim_agent_capabilities::timeline_tree::TreeTestExt;
 use dim_agent_runtime::{LineCall, RouteError, SessionLines};
 
 use dim_agent_types::{BranchSource, EventKind, InputBlock, InputMode, ToolContent, ToolResult};
@@ -1950,5 +1951,592 @@ async fn an_in_use_failure_keeps_its_owner_answer_on_both_paths() {
         "the tool states the owner's in-use message: {}",
         tool_text(&reported)
     );
+    env.close_failed().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pause_closing_stops_ending_evaluators_when_session_closes() {
+    let env = Env::start().await;
+    let line = env
+        .open_branch(
+            "main",
+            "line work",
+            BranchSource::User {
+                operation_id: "test".into(),
+            },
+        )
+        .await;
+    env.goal(
+        "set",
+        json!({ "branchId": &line, "objective": "finish", "judge": "evaluator" }),
+    )
+    .await
+    .unwrap();
+    let set = env.wait_for(&line, r#"op="set""#).await;
+    env.dispatched(&line, set.sequence).await;
+    let evaluator = env
+        .open_branch(
+            &line,
+            "check the result",
+            BranchSource::Host {
+                operation_id: format!("goal:evaluate:{}", set.sequence),
+            },
+        )
+        .await;
+    env.dispatched(&line, env.timeline(&line).committed()).await;
+
+    let mut held = dim_agent_capabilities::timeline_tree::testing::hold_end_record(
+        env.session_id(),
+        &evaluator,
+    );
+    let tree = env.probe.commands("main");
+    {
+        let restart = env.restart_goal();
+        tokio::pin!(restart);
+        {
+            let arrived = held.arrived();
+            tokio::pin!(arrived);
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::select! {
+                    _ = &mut arrived => {}
+                    _ = &mut restart => panic!("restart finished before pause_closing reached evaluator end"),
+                }
+            })
+            .await
+            .expect("pause_closing starts ending its evaluator");
+        }
+
+        let closing_session = env.session.close();
+        tokio::pin!(closing_session);
+        let wait_closing = async {
+            while !matches!(
+                tree.end(
+                    "main".into(),
+                    BranchSource::Host {
+                        operation_id: "probe".into(),
+                    },
+                    None,
+                )
+                .await,
+                Err(dim_agent_runtime::AgentError::Closed(_))
+            ) {
+                tokio::task::yield_now().await;
+            }
+            tokio::task::yield_now().await;
+            held.release();
+        };
+        let ((), result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(wait_closing, closing_session, restart)
+        })
+        .await
+        .expect("session close finishes cleanly while pause_closing is ending its evaluator");
+        result.unwrap();
+    }
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_failure_while_closing_an_evaluator_is_still_reported() {
+    let store = std::sync::Arc::new(FailingStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let line = env
+        .open_branch(
+            "main",
+            "line work",
+            BranchSource::User {
+                operation_id: "test".into(),
+            },
+        )
+        .await;
+    env.goal(
+        "set",
+        json!({ "branchId": &line, "objective": "finish", "judge": "evaluator" }),
+    )
+    .await
+    .unwrap();
+    let set = env.wait_for(&line, r#"op="set""#).await;
+    env.dispatched(&line, set.sequence).await;
+    let evaluator = env
+        .open_branch(
+            &line,
+            "check the result",
+            BranchSource::Host {
+                operation_id: format!("goal:evaluate:{}", set.sequence),
+            },
+        )
+        .await;
+    env.dispatched(&line, env.timeline(&line).committed()).await;
+    env.timeline(&evaluator)
+        .published(env.timeline(&evaluator).committed())
+        .await
+        .unwrap();
+
+    let mut held = dim_agent_capabilities::timeline_tree::testing::hold_end_record(
+        env.session_id(),
+        &evaluator,
+    );
+    let closing_line = env.session.line(&line).unwrap().close();
+    tokio::time::timeout(std::time::Duration::from_secs(10), held.arrived())
+        .await
+        .expect("pause_closing reaches evaluator end record");
+
+    store.fail_next_append(dim_agent_runtime::AgentError::Storage(
+        "fixture evaluator end failure".into(),
+    ));
+    held.release();
+
+    let line_error = closing_line
+        .await
+        .expect_err("a real storage failure while closing the evaluator must surface");
+    assert!(
+        line_error
+            .to_string()
+            .contains("fixture evaluator end failure"),
+        "expected the injected storage failure, got {line_error:?}"
+    );
+    env.close_failed().await;
+}
+
+#[derive(Debug)]
+struct QueryFailureRelease {
+    wake: Option<tokio::sync::oneshot::Sender<()>>,
+    error: dim_agent_runtime::AgentError,
+}
+
+struct QueryFailureHold {
+    branch: String,
+    kind: String,
+    anchor: Option<u64>,
+    field: Option<String>,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<QueryFailureRelease>,
+}
+
+#[derive(Default)]
+struct QueryRaceStore {
+    memory: dim_agent_runtime::MemoryTimelineStore,
+    hold: std::sync::Mutex<Option<QueryFailureHold>>,
+    immediate_error: std::sync::Mutex<Option<(String, String, dim_agent_runtime::AgentError)>>,
+}
+
+impl QueryRaceStore {
+    fn fail_query(&self, branch: &str, kind: &str, error: dim_agent_runtime::AgentError) {
+        *self.immediate_error.lock().unwrap() = Some((branch.to_owned(), kind.to_owned(), error));
+    }
+
+    fn hold_query(
+        &self,
+        branch: &str,
+        kind: &str,
+        anchor: Option<u64>,
+        field: Option<&str>,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<QueryFailureRelease>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.hold.lock().unwrap() = Some(QueryFailureHold {
+            branch: branch.to_owned(),
+            kind: kind.to_owned(),
+            anchor,
+            field: field.map(str::to_owned),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        (entered_rx, release_tx)
+    }
+}
+
+fn filter_has_kind(filter: Option<&dim_agent_runtime::QueryFilter>, target: &str) -> bool {
+    use dim_agent_runtime::{QueryComparison, QueryFilter, QueryOperand};
+    match filter {
+        Some(QueryFilter::Compare {
+            left: QueryOperand::Field { path },
+            comparison: QueryComparison::Eq,
+            right: QueryOperand::Value { value },
+        }) if path == "kind" => value.as_str() == Some(target),
+        Some(QueryFilter::In {
+            value: QueryOperand::Field { path },
+            values,
+        }) if path == "kind" => values.iter().any(|value| value.as_str() == Some(target)),
+        Some(QueryFilter::And { conditions }) | Some(QueryFilter::Or { conditions }) => conditions
+            .iter()
+            .any(|condition| filter_has_kind(Some(condition), target)),
+        _ => false,
+    }
+}
+
+fn select_has_field(select: &dim_agent_runtime::QuerySelect, target: &str) -> bool {
+    match select {
+        dim_agent_runtime::QuerySelect::Fields { fields } => {
+            fields.iter().any(|field| field == target)
+        }
+        _ => false,
+    }
+}
+
+impl dim_agent_runtime::TimelineStore for QueryRaceStore {
+    fn query<'a>(
+        &'a self,
+        scope: &'a dim_agent_runtime::TimelineReadScope,
+        query: &'a dim_agent_runtime::QuerySpec,
+        page: Option<&'a dim_agent_runtime::QueryPage>,
+    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<dim_agent_runtime::QueryResult>>
+    {
+        let immediate = {
+            let mut slot = self.immediate_error.lock().unwrap();
+            if slot.as_ref().is_some_and(|(branch, kind, _)| {
+                branch == &scope.key.branch_id && filter_has_kind(query.filter.as_ref(), kind)
+            }) {
+                slot.take().map(|(_, _, error)| error)
+            } else {
+                None
+            }
+        };
+        if let Some(error) = immediate {
+            return Box::pin(async move { Err(error) });
+        }
+        let held = {
+            let mut slot = self.hold.lock().unwrap();
+            let matched = slot.as_ref().is_some_and(|hold| {
+                hold.branch == scope.key.branch_id
+                    && filter_has_kind(query.filter.as_ref(), &hold.kind)
+                    && hold.anchor.is_none_or(|anchor| {
+                        scope.segments.len() == 1
+                            && scope.segments[0].from == anchor
+                            && scope.segments[0].through == anchor
+                    })
+                    && hold
+                        .field
+                        .as_deref()
+                        .is_none_or(|field| select_has_field(&query.select, field))
+            });
+            if matched { slot.take() } else { None }
+        };
+        if let Some(hold) = held {
+            return Box::pin(async move {
+                let _ = hold.entered.send(());
+                let QueryFailureRelease { wake, error } =
+                    hold.release.await.expect("hold released");
+                if let Some(wake) = wake {
+                    let _ = wake.send(());
+                }
+                Err(error)
+            });
+        }
+        self.memory.query(scope, query, page)
+    }
+
+    fn create_session<'a>(
+        &'a self,
+        session_id: &'a str,
+        config: &'a dim_agent_runtime::SessionConfig,
+    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.create_session(session_id, config)
+    }
+
+    fn rollback_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.rollback_session(session_id)
+    }
+
+    fn release_session<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.release_session(session_id)
+    }
+
+    fn session_config<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> dim_agent_runtime::BoxFuture<
+        'a,
+        dim_agent_runtime::Result<Option<dim_agent_runtime::SessionConfig>>,
+    > {
+        self.memory.session_config(session_id)
+    }
+
+    fn branches<'a>(
+        &'a self,
+        session_id: &'a str,
+    ) -> dim_agent_runtime::BoxFuture<
+        'a,
+        dim_agent_runtime::Result<Vec<dim_agent_runtime::StoredBranch>>,
+    > {
+        self.memory.branches(session_id)
+    }
+
+    fn head<'a>(
+        &'a self,
+        key: &'a dim_agent_runtime::TimelineKey,
+    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<u64>> {
+        self.memory.head(key)
+    }
+
+    fn append(
+        &self,
+        key: dim_agent_runtime::TimelineKey,
+        events: Vec<dim_agent_runtime::StoredEvent>,
+        publish: dim_agent_runtime::PublishCallback,
+    ) -> dim_agent_runtime::Result<()> {
+        self.memory.append(key, events, publish)
+    }
+
+    fn batch_end<'a>(
+        &'a self,
+        key: &'a dim_agent_runtime::TimelineKey,
+        sequence: u64,
+    ) -> dim_agent_runtime::BoxFuture<'a, dim_agent_runtime::Result<()>> {
+        self.memory.batch_end(key, sequence)
+    }
+
+    fn trace<'a>(
+        &'a self,
+        key: &'a dim_agent_runtime::TimelineKey,
+        sequence: u64,
+    ) -> dim_agent_runtime::BoxFuture<
+        'a,
+        dim_agent_runtime::Result<Option<dim_agent_runtime::TimelineTrace>>,
+    > {
+        self.memory.trace(key, sequence)
+    }
+}
+
+#[tokio::test]
+async fn rebuild_preserves_storage_failure_when_session_closes() {
+    let store = std::sync::Arc::new(QueryRaceStore::default());
+    let env = Env::start_store_on_demand(
+        store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>
+    )
+    .await;
+    let mut seed = env.seed_new("rebuild-storage-close").await;
+    let set = seed.append(
+        "main",
+        message(
+            vec![raw(&texts::set("main", "ship it"), None, false)],
+            InputMode::Queue,
+        ),
+    );
+    seed.append(
+        "main",
+        goal_state(
+            Some("ship it"),
+            json!({"kind": "paused", "text": "user"}),
+            true,
+        ),
+    );
+    let create = seed.append(
+        "main",
+        EventKind::BranchCreate(dim_agent_types::BranchCreateData {
+            replace: false,
+            creation_key: None,
+            at: dim_agent_types::BranchCreateAt::Sequence {
+                sequence: set.sequence,
+            },
+            source: BranchSource::Host {
+                operation_id: format!("goal:evaluate:{}", set.sequence),
+            },
+            branch: "eval".into(),
+            prompt: "check the result".into(),
+            title: None,
+        }),
+    );
+    seed.append(
+        "eval",
+        EventKind::BranchStart(dim_agent_types::BranchStartData {
+            parent: Some("main".into()),
+            create_event: Some(create.sequence),
+        }),
+    );
+    let eval_input = seed.append(
+        "eval",
+        message(vec![raw("check the result", None, false)], InputMode::Queue),
+    );
+    seed.append(
+        "eval",
+        EventKind::InputConsumed(dim_agent_types::InputConsumedData {
+            input_id: eval_input.id.clone(),
+        }),
+    );
+    seed.finish().await;
+
+    let (entered_rx, release_tx) = store.hold_query(
+        "main",
+        "branch/create",
+        Some(create.sequence),
+        Some("data.prompt"),
+    );
+    let env = env.restore_seeded("rebuild-storage-close").await;
+    tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx)
+        .await
+        .expect("rebuild resumes dormant evaluator and reads branch/create")
+        .expect("creation query hold arrived");
+    assert!(
+        !env.has_branch("eval"),
+        "evaluator must be restored dormant before rebuild resumes it"
+    );
+
+    let dispatcher = env.dispatcher("main");
+    let session = env.session.clone();
+    let (close_ready_tx, close_ready_rx) = tokio::sync::oneshot::channel();
+    let (start_close_tx, start_close_rx) = tokio::sync::oneshot::channel();
+    let close_task = tokio::spawn(async move {
+        let _ = close_ready_tx.send(());
+        start_close_rx.await.expect("close signal");
+        session.close().await
+    });
+    close_ready_rx.await.expect("close task parked");
+
+    release_tx
+        .send(QueryFailureRelease {
+            wake: Some(start_close_tx),
+            error: dim_agent_runtime::AgentError::Storage("fixture creation read failure".into()),
+        })
+        .expect("release creation query");
+
+    let close_error = tokio::time::timeout(std::time::Duration::from_secs(10), close_task)
+        .await
+        .expect("session close finishes")
+        .expect("close task joins")
+        .expect_err("ready storage failure must surface through session.close()");
+    assert!(
+        close_error
+            .to_string()
+            .contains("fixture creation read failure"),
+        "expected storage failure from session.close(), got {close_error:?}"
+    );
+    let dispatch_error = dispatcher
+        .dispatch()
+        .failure
+        .expect("ready storage failure must be recorded on main's Dispatcher");
+    assert!(
+        dispatch_error
+            .to_string()
+            .contains("fixture creation read failure"),
+        "expected storage failure on Dispatcher, got {dispatch_error:?}"
+    );
+    env.close_failed().await;
+}
+
+#[tokio::test]
+async fn pause_closing_preserves_storage_failure_when_session_closes() {
+    let store = std::sync::Arc::new(QueryRaceStore::default());
+    let env =
+        Env::start_store(store.clone() as std::sync::Arc<dyn dim_agent_runtime::TimelineStore>)
+            .await;
+    let line = env
+        .open_branch(
+            "main",
+            "line work",
+            BranchSource::User {
+                operation_id: "test".into(),
+            },
+        )
+        .await;
+    env.goal(
+        "set",
+        json!({ "branchId": &line, "objective": "finish", "judge": "evaluator" }),
+    )
+    .await
+    .unwrap();
+    let set = env.wait_for(&line, r#"op="set""#).await;
+    env.dispatcher(&line).reached(set.sequence).await.unwrap();
+    let evaluator = env
+        .open_branch(
+            &line,
+            "check the result",
+            BranchSource::Host {
+                operation_id: format!("goal:evaluate:{}", set.sequence),
+            },
+        )
+        .await;
+    let committed = env.timeline(&line).committed();
+    env.dispatcher(&line).reached(committed).await.unwrap();
+    env.timeline(&evaluator)
+        .published(env.timeline(&evaluator).committed())
+        .await
+        .unwrap();
+
+    store.fail_query(
+        &evaluator,
+        "step/tool-result",
+        dim_agent_runtime::AgentError::Storage("first evaluator delivery failure".into()),
+    );
+    let first_error = env
+        .probe
+        .commands("main")
+        .line_end_with_final(
+            evaluator.clone(),
+            BranchSource::User {
+                operation_id: "seed-undelivered".into(),
+            },
+            Some("done".into()),
+        )
+        .await
+        .expect_err("first final delivery fails so evaluator becomes undelivered");
+    assert!(
+        first_error
+            .to_string()
+            .contains("first evaluator delivery failure"),
+        "expected first delivery failure, got {first_error:?}"
+    );
+
+    let (entered_rx, release_tx) = store.hold_query(&evaluator, "step/tool-result", None, None);
+    let session = env.session.clone();
+    let (close_ready_tx, close_ready_rx) = tokio::sync::oneshot::channel();
+    let (start_close_tx, start_close_rx) = tokio::sync::oneshot::channel();
+    let close_task = tokio::spawn(async move {
+        let _ = close_ready_tx.send(());
+        start_close_rx.await.expect("close signal");
+        session.close().await
+    });
+    close_ready_rx.await.expect("close task parked");
+
+    let part = env.branch_part(&line);
+    let dispose = part.dispose();
+    tokio::pin!(dispose);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::select! {
+            arrived = entered_rx => arrived.expect("retry_undelivered hold arrived"),
+            result = &mut dispose => {
+                panic!(
+                    "dispose finished before pause_closing retried undelivered evaluator: {result:?}"
+                );
+            }
+        }
+    })
+    .await
+    .expect("pause_closing retries undelivered evaluator");
+
+    release_tx
+        .send(QueryFailureRelease {
+            wake: Some(start_close_tx),
+            error: dim_agent_runtime::AgentError::Storage(
+                "fixture pause_closing storage failure".into(),
+            ),
+        })
+        .expect("release retry_undelivered query");
+
+    let (dispose_result, close_result) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(dispose, close_task)
+        })
+        .await
+        .expect("dispose and session close finish");
+    let dispose_error = dispose_result
+        .expect_err("ready storage failure in pause_closing must surface on Goal unload");
+    assert!(
+        dispose_error
+            .to_string()
+            .contains("fixture pause_closing storage failure"),
+        "expected pause_closing storage failure on unload, got {dispose_error:?}"
+    );
+    let _ = close_result.expect("close task joins");
     env.close_failed().await;
 }

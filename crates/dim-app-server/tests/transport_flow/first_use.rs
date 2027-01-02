@@ -179,6 +179,59 @@ async fn reload_paused_goal_finishes_its_evaluator() {
     server.join().await.unwrap();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_during_reloaded_evaluator_end_finishes_cleanly() {
+    let store = Store::new();
+    let (id, _) = create_stored(&store).await;
+    let paused = ExtensionEvent::new(
+        "goal",
+        "state",
+        json!({
+            "schema":"goal-state/v1", "operation":"pause", "objective":"finish",
+            "state":{"kind":"paused","text":"user"}, "judge":"evaluator","input_id":null
+        }),
+    )
+    .unwrap();
+    seed(
+        store.database(),
+        &id,
+        2,
+        vec![("paused", EventKind::Extension(paused))],
+    )
+    .await;
+    let mut held =
+        dim_agent_capabilities::timeline_tree::testing::hold_end_record(&id, "evaluator");
+    let (server, agent) = launch(&store).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let loaded = agent.get_session(&id).unwrap();
+    let tree = dim_agent_capabilities::timeline_tree::session_tree(&loaded).unwrap();
+    assert!(loaded.line("paused").is_ok());
+    settled("reloaded evaluator reaches end record", held.arrived()).await;
+    drop(client);
+    server.shutdown();
+    settled("session starts closing", loaded.closing()).await;
+    settled("tree begins closing", async {
+        while !matches!(
+            tree.end(
+                "main".into(),
+                BranchSource::Host {
+                    operation_id: "probe".into(),
+                },
+                None,
+            )
+            .await,
+            Err(dim_agent_runtime::AgentError::Closed(_))
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    tokio::task::yield_now().await;
+    held.release();
+    server.join().await.unwrap();
+}
+
 async fn launch(store: &Store) -> (RunningServer, dim_agent_runtime::Agent) {
     launch_with(
         Arc::new(MockTools),
