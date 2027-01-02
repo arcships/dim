@@ -163,11 +163,7 @@ impl ShellCommand {
     pub(crate) fn tail(&self) -> crate::host_platform::command::OutputTail {
         let (tail, total_bytes, truncated) = {
             let state = self.state.lock().unwrap();
-            (
-                state.tail.clone(),
-                state.bytes,
-                state.omitted > 0 || state.bytes > state.tail.len() as u64,
-            )
+            (state.tail.clone(), state.bytes, state.omitted > 0)
         };
         let sanitized = super::output::sanitize(&tail);
         let text = tail_lines(&sanitized, super::output::OUTPUT_PREVIEW_MAX_LINES);
