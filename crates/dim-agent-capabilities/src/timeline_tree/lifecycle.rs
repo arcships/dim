@@ -1751,9 +1751,7 @@ impl TimelineTree {
             }
             tokio::select! {
                 _ = notified => {}
-                _ = self.cancel.cancelled() => {
-                    return Err(AgentError::Closed("TimelineTree".into()));
-                }
+                _ = self.cancel.cancelled() => {}
             }
         }
     }
@@ -2241,9 +2239,7 @@ impl TimelineTree {
             }
             tokio::select! {
                 _ = notified => {}
-                _ = self.cancel.cancelled() => {
-                    return Err(AgentError::Closed("TimelineTree".into()));
-                }
+                _ = self.cancel.cancelled() => {}
             }
         }
     }

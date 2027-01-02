@@ -993,16 +993,29 @@ impl Owner {
                 {
                     continue;
                 }
+                if previous.stopped()
+                    || previous.scope.phase() >= dim_agent_runtime::SessionPhase::Closing
+                {
+                    return;
+                }
                 let end = previous
                     .tree
                     .end(info.id, BranchSource::Host { operation_id }, None);
                 let result = tokio::select! {
+                    biased;
                     result = end => result,
                     _ = previous.stop.cancelled() => return,
+                    _ = previous.session.closing() => return,
                 };
                 if let Err(error) = result
                     && !matches!(error, AgentError::BranchEnded(_))
                 {
+                    if matches!(error, AgentError::Closed(_) | AgentError::Cancelled(_))
+                        && (previous.stopped()
+                            || previous.scope.phase() >= dim_agent_runtime::SessionPhase::Closing)
+                    {
+                        return;
+                    }
                     previous.dispatcher.fail(error.into());
                     return;
                 }
@@ -1166,18 +1179,25 @@ impl Owner {
             if self.scope.phase() >= dim_agent_runtime::SessionPhase::Closing {
                 break;
             }
-            match self
-                .tree
-                .end(
-                    branch,
-                    BranchSource::Host {
-                        operation_id: "goal:closing".into(),
-                    },
-                    None,
-                )
-                .await
-            {
+            let end = self.tree.end(
+                branch,
+                BranchSource::Host {
+                    operation_id: "goal:closing".into(),
+                },
+                None,
+            );
+            let result = tokio::select! {
+                biased;
+                result = end => result,
+                _ = self.session.closing() => break,
+            };
+            match result {
                 Ok(()) | Err(AgentError::BranchEnded(_)) => (),
+                Err(AgentError::Closed(_) | AgentError::Cancelled(_))
+                    if self.scope.phase() >= dim_agent_runtime::SessionPhase::Closing =>
+                {
+                    break;
+                }
                 Err(error) => return Err(error),
             }
         }
