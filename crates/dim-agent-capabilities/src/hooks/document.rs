@@ -373,6 +373,7 @@ pub struct HookHandler {
     pub event: HookEvent,
     pub source: HookSourceId,
     pub timeout: Duration,
+    pub(crate) explicit_timeout: bool,
     pub on_failure: OnFailure,
     pub asynchronous: bool,
     pub execution: HookExecution,
@@ -495,6 +496,7 @@ pub fn handlers(
                         .timeout
                         .map(Duration::from_secs)
                         .unwrap_or_else(|| event.default_timeout()),
+                    explicit_timeout: setting.timeout.is_some(),
                     on_failure: setting.on_failure.unwrap_or_default(),
                     asynchronous: setting.r#async,
                     execution: HookExecution::Command {
@@ -558,6 +560,7 @@ pub(crate) fn callback_handlers(
             event,
             source: source_id,
             timeout,
+            explicit_timeout: registration.timeout_ms.is_some(),
             on_failure: registration.on_failure,
             asynchronous: false,
             execution: HookExecution::Callback {

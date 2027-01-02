@@ -22,8 +22,8 @@ use crate::{
 use dim_agent_runtime::{
     AgentError, BranchLifecycle, BranchPhase, CAPABILITY_RELOADING, Dispatcher, Line, LoopPhase,
     LoopSnapshot, Names, QueryComparison, QueryFilter, QueryOperand, QueryOutput, QueryPage,
-    QueryPick, QuerySelect, QuerySpec, QueryValue, Result, StateCell, Timeline, TimelineQuery,
-    TimelineQueryScope,
+    QueryPick, QuerySelect, QuerySpec, QueryValue, Registration, Registrations, Result, StateCell,
+    Timeline, TimelineQuery, TimelineQueryScope,
 };
 use dim_agent_types::*;
 use futures_util::FutureExt;
@@ -73,6 +73,8 @@ struct Turn {
     opener: Option<String>,
     opened_at: Option<u64>,
     request: Option<Request>,
+    pending_request_id: Option<String>,
+    gate: Option<Arc<CancellationToken>>,
     ending: bool,
     branch_ended: bool,
     interrupted: Option<String>,
@@ -93,6 +95,8 @@ impl Turn {
             turn_settled: Arc::new(AtomicBool::new(false)),
             opened_at: None,
             request: None,
+            pending_request_id: None,
+            gate: None,
             ending: false,
             branch_ended: false,
             interrupted: None,
@@ -380,6 +384,21 @@ async fn stop_released(
     Ok(SubmissionStopOutcome::TurnStopped { sequence })
 }
 
+pub(crate) type ModelGateFuture = BoxFuture<'static, ()>;
+pub(crate) type ModelGate = Arc<dyn Fn() -> Option<ModelGateFuture> + Send + Sync>;
+
+pub(crate) fn register_model_gate(
+    agent_loop: &AgentLoop,
+    ctx: &Ctx,
+    name: String,
+    gate: ModelGate,
+) -> rutis::Result<()> {
+    match &agent_loop.0 {
+        LoopDriver::Native(native) => native.gates.register(ctx, name, gate).map(|_| ()),
+        LoopDriver::External(_) => Ok(()),
+    }
+}
+
 struct NativeAgentLoop {
     turn: Mutex<Option<Turn>>,
     compaction: Mutex<CompactionSlot>,
@@ -390,6 +409,7 @@ struct NativeAgentLoop {
     ending: AtomicBool,
     pending: Mutex<Vec<Applied>>,
     claimed: Mutex<HashSet<String>>,
+    gates: Arc<Registrations<ModelGate>>,
     prepare: Arc<PrepareModelHost>,
     binding: Arc<ToolBinding>,
     prompt: Arc<crate::prompt::Prompt>,
@@ -525,10 +545,12 @@ fn start_prepared(
         .into(),
         EventDraft::from(EventKind::InputMessage(input)).with_id(input_id.clone()),
     ];
+    let mut claimed_ids = Vec::new();
     for pending in owner.pending.lock().unwrap().iter() {
         if pending.mode != InputMode::Append {
             return Ok(None);
         }
+        claimed_ids.push(pending.id.clone());
         events.push(
             EventKind::InputConsumed(InputConsumedData {
                 input_id: pending.id.clone(),
@@ -536,14 +558,19 @@ fn start_prepared(
             .into(),
         );
     }
-    events.extend([
-        EventKind::InputConsumed(InputConsumedData { input_id }).into(),
-        EventKind::ModelStart(ModelStartData {
-            turn_id: turn_id.clone(),
-            request_id: request_id.clone(),
-        })
-        .into(),
-    ]);
+    claimed_ids.push(input_id.clone());
+    events.push(EventKind::InputConsumed(InputConsumedData { input_id }).into());
+    let gated =
+        owner.branch_lifecycle.phase() == BranchPhase::Loading || owner.pending_gate().is_some();
+    if !gated {
+        events.push(
+            EventKind::ModelStart(ModelStartData {
+                turn_id: turn_id.clone(),
+                request_id: request_id.clone(),
+            })
+            .into(),
+        );
+    }
     let Some(reservation) = crate::model_provider::TurnReservation::acquire(&provider) else {
         return Ok(None);
     };
@@ -558,7 +585,12 @@ fn start_prepared(
     let mut turn = Turn::opening(turn_id);
     turn.opener = Some(opener);
     turn.host_config = host_config;
-    turn.request = Some(Request::preparing(request_id, None, None));
+    if gated {
+        owner.claimed.lock().unwrap().extend(claimed_ids);
+        turn.pending_request_id = Some(request_id);
+    } else {
+        turn.request = Some(Request::preparing(request_id, None, None));
+    }
     *slot = Some(turn);
     Ok(Some(dim_agent_runtime::InputWrite {
         event: events[1].clone(),
@@ -965,8 +997,104 @@ impl NativeAgentLoop {
                 self.start_step(&mut compaction, Some(turn.id.clone()), at);
                 return Ok(());
             }
+            drop(compaction);
+            if turn.gate.is_some() {
+                turn.request = None;
+                if chain.is_some() {
+                    turn.deferred = chain;
+                }
+                return Ok(());
+            }
+            let wait = if self.branch_lifecycle.phase() == BranchPhase::Loading {
+                let lifecycle = self.branch_lifecycle.clone();
+                Some((
+                    None,
+                    Box::pin(async move {
+                        let _ = lifecycle.activated().await;
+                    }) as ModelGateFuture,
+                ))
+            } else {
+                self.pending_gate()
+                    .map(|(registration, wait)| (Some(registration), wait))
+            };
+            if let Some((registration, wait)) = wait {
+                if turn.window_failure.is_none() {
+                    for event in self.claim_inputs(u64::MAX, None) {
+                        self.timeline.append(event)?;
+                    }
+                }
+                turn.request = None;
+                turn.deferred = chain;
+                let cancel = Arc::new(self.lifecycle.child_token());
+                turn.gate = Some(cancel.clone());
+                self.start_gate_wait(turn.id.clone(), at, registration, wait, cancel);
+                return Ok(());
+            }
         }
         self.start_request(turn, source, chain)
+    }
+    fn pending_gate(&self) -> Option<(Arc<Registration<ModelGate>>, ModelGateFuture)> {
+        self.gates.all().into_iter().find_map(|registration| {
+            let wait = (registration.value)()?;
+            Some((registration, wait))
+        })
+    }
+    fn start_gate_wait(
+        self: &Arc<Self>,
+        turn_id: String,
+        at: u64,
+        registration: Option<Arc<Registration<ModelGate>>>,
+        wait: ModelGateFuture,
+        cancel: Arc<CancellationToken>,
+    ) {
+        let owner = self.clone();
+        self.tasks.spawn(async move {
+            let result = AssertUnwindSafe(async {
+                let withdrawn = async {
+                    match &registration {
+                        Some(registration) => gate_withdrawn(&owner.gates, registration).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Ok(()),
+                    _ = wait => {}
+                    _ = withdrawn => {}
+                }
+                if cancel.is_cancelled() || owner.branch_lifecycle.phase() != BranchPhase::Active {
+                    return Ok(());
+                }
+                let mut slot = owner.turn.lock().unwrap();
+                if cancel.is_cancelled() || owner.branch_lifecycle.phase() != BranchPhase::Active {
+                    return Ok(());
+                }
+                let Some(turn) = slot.as_mut().filter(|turn| {
+                    turn.id == turn_id
+                        && !turn.ending
+                        && turn.request.is_none()
+                        && turn
+                            .gate
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(active, &cancel))
+                }) else {
+                    return Ok(());
+                };
+                turn.gate = None;
+                let deferred = turn.deferred.take();
+                let at = at.max(owner.timeline.sequence());
+                owner.next_model(turn, None, deferred, at)
+            })
+            .catch_unwind()
+            .await
+            .map_err(|panic| AgentError::fault("Loop", dim_agent_runtime::panic_message(panic)))
+            .and_then(|result| result);
+            if let Err(error) = result
+                && !owner.lifecycle.is_cancelled()
+            {
+                owner.dispatcher.fail(error.into());
+            }
+        });
     }
     fn cancel_compaction(
         &self,
@@ -1216,7 +1344,10 @@ impl NativeAgentLoop {
             None if turn.window_failure.is_some() => Vec::new(),
             None => self.claim_inputs(u64::MAX, None),
         };
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = turn
+            .pending_request_id
+            .take()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         events.push(
             EventKind::ModelStart(ModelStartData {
                 turn_id: turn.id.clone(),
@@ -1661,6 +1792,8 @@ impl NativeAgentLoop {
                             .expect("turn sequences are unsigned integers"),
                     ),
                     request: None,
+                    pending_request_id: None,
+                    gate: None,
                     ending: false,
                     branch_ended: false,
                     interrupted: None,
@@ -2287,11 +2420,13 @@ impl NativeAgentLoop {
                 if let Some(turn) = slot.as_mut() {
                     turn.interrupted.get_or_insert_with(|| data.reason.clone());
                     turn.interrupt_sequence = turn.interrupt_sequence.max(Some(event.sequence));
-                    if (named || recovering)
+                    if let Some(gate) = turn.gate.take() {
+                        gate.cancel();
+                    }
+                    if ((named && !recovering) || !self.compaction.lock().unwrap().running())
                         && turn.opened_at.is_some()
                         && turn.request.is_none()
                         && !turn.ending
-                        && (!recovering || !self.compaction.lock().unwrap().running())
                     {
                         self.end(
                             turn,
@@ -2847,6 +2982,7 @@ impl DynPlugin for LoopPlugin {
                 ending: AtomicBool::new(false),
                 pending: Mutex::new(Vec::new()),
                 claimed: Mutex::new(HashSet::new()),
+                gates: Arc::new(Registrations::default()),
                 prepare,
                 binding,
                 prompt: ctx.require_at(&self.prompt)?,
@@ -2917,6 +3053,30 @@ impl DynPlugin for LoopPlugin {
             )?;
             Ok(Effect::Done)
         })
+    }
+}
+
+fn is_current_gate(
+    gates: &Registrations<ModelGate>,
+    registration: &Arc<Registration<ModelGate>>,
+) -> bool {
+    gates
+        .get(&registration.name)
+        .is_some_and(|current| Arc::ptr_eq(&current, registration))
+}
+
+async fn gate_withdrawn(
+    gates: &Registrations<ModelGate>,
+    registration: &Arc<Registration<ModelGate>>,
+) {
+    let mut changes = gates.changes();
+    loop {
+        if !is_current_gate(gates, registration) {
+            return;
+        }
+        if changes.changed().await.is_err() {
+            return;
+        }
     }
 }
 
