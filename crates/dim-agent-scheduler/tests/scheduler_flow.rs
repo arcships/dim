@@ -6,6 +6,7 @@ mod lifecycle_flow;
 mod loop_flow;
 mod management_flow;
 mod notifications_flow;
+mod outcome_flow;
 mod plugin_file_transactions;
 mod recovery_flow;
 mod retention_flow;

@@ -960,6 +960,37 @@ export type HistoryPage = {
   events: import('./plugin.js').BranchEvent[]
 }
 
+export type InputResultRequest = {
+  sessionId: string
+  branchId: string
+  inputId: string
+}
+
+export type TurnOutcome =
+  | { status: "completed"; reason: string }
+  | { status: "failed"; error: string }
+  | { status: "cancelled"; reason: string }
+
+export type ModelFailureKind =
+  | "network"
+  | "rate_limited"
+  | "server_error"
+  | "malformed_response"
+  | "auth_rejected"
+  | "quota_exhausted"
+  | "not_found"
+  | "context_too_long"
+  | "content_filtered"
+  | "invalid_request"
+  | "output_limit"
+  | "unknown"
+
+export type InputResultReply =
+  | { state: "queued"; inputId: string }
+  | { state: "withdrawn"; inputId: string; at: number | bigint }
+  | { state: "running"; inputId: string; turnId: string }
+  | { state: "ended"; inputId: string; turnId: string; at: number | bigint; outcome: TurnOutcome; failureKind?: ModelFailureKind | null }
+
 export type CallRequest = {
   sessionId: string
   lineId?: string | null
@@ -983,6 +1014,8 @@ export interface Sessions {
   defaultBranchId(request: SessionRequest): Promise<DefaultBranchReply>
   /** @throws {SessionsErrorThrown} */
   history(request: HistoryRequest): Promise<HistoryPage>
+  /** @throws {SessionsErrorThrown} */
+  inputResult(request: InputResultRequest): Promise<InputResultReply>
 }
 
 export type OutputLimits = {
@@ -1484,20 +1517,6 @@ export type ToolProgress = {
   name: string
   arguments: string
 }
-
-export type ModelFailureKind =
-  | "network"
-  | "rate_limited"
-  | "server_error"
-  | "malformed_response"
-  | "auth_rejected"
-  | "quota_exhausted"
-  | "not_found"
-  | "context_too_long"
-  | "content_filtered"
-  | "invalid_request"
-  | "output_limit"
-  | "unknown"
 
 export type RetryProgress = {
   attempt: number
@@ -3296,7 +3315,16 @@ export type ReportTo = {
   branch_id: string
 }
 
-export type Delivery = {
+export type RunOutcomeStatus = "pending" | "completed" | "failed" | "stopped" | "time_limit" | "interrupted"
+
+export type RunOutcome = {
+  status: RunOutcomeStatus
+  turn_id?: string | null
+  finished_at?: string | null
+  reason_code?: string | null
+}
+
+export type RunView = {
   run_id: string
   job_id: string
   window: string
@@ -3315,12 +3343,13 @@ export type Delivery = {
   attempts?: number | null
   released?: boolean
   job_revision?: number | bigint | null
+  outcome?: RunOutcome | null
 }
 
 export type JobListItem = {
   next_window?: string | null
   schedule_error?: string | null
-  last_run?: Delivery | null
+  last_run?: RunView | null
 } & JobView
 
 export type JobListReply = {
@@ -3383,13 +3412,34 @@ export type SetEnabledRequest = {
   enabled: boolean
 }
 
+export type Delivery = {
+  run_id: string
+  job_id: string
+  window: string
+  state: DeliveryState
+  deadline_at?: string | null
+  session_id?: string | null
+  branch_id?: string | null
+  session_origin?: "launch" | "reuse" | null
+  policy?: import('./plugin.js').PermissionPolicy | null
+  input_event_id?: string | null
+  submission_id: string
+  report_to?: ReportTo | null
+  created_at: string
+  ended_at?: string | null
+  detail: string
+  attempts?: number | null
+  released?: boolean
+  job_revision?: number | bigint | null
+}
+
 export type JobHistoryRequest = {
   jobId: string
   limit?: number | null
 }
 
 export type JobHistoryReply = {
-  runs: Delivery[]
+  runs: RunView[]
 }
 
 export interface ScheduleJobs {
@@ -5357,11 +5407,6 @@ export type ExecStartedData = {
 export type TurnStartData = {
   turn_id: string
 }
-
-export type TurnOutcome =
-  | { status: "completed"; reason: string }
-  | { status: "failed"; error: string }
-  | { status: "cancelled"; reason: string }
 
 export type TurnEndData = {
   turn_id: string

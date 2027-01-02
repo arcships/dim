@@ -2233,7 +2233,7 @@ impl NativeAgentLoop {
                     }
                     _ => {
                         if let Some(turn) = slot.as_mut().filter(|turn| turn.opened_at.is_none()) {
-                            turn.interrupted = Some("timeline closed".into());
+                            turn.interrupted = Some(dim_agent_runtime::TIMELINE_CLOSED.into());
                             turn.interrupt_sequence = Some(event.sequence);
                         }
                     }
@@ -2355,7 +2355,7 @@ impl NativeAgentLoop {
                             None,
                             sequence,
                             event.sequence,
-                            "timeline closed".into(),
+                            dim_agent_runtime::TIMELINE_CLOSED.into(),
                         );
                     }
                     self.start_step(&mut compaction, None, event.sequence);
@@ -2420,7 +2420,7 @@ impl NativeAgentLoop {
                 if let Some(reason) = stop.or_else(|| {
                     self.ending
                         .load(Ordering::Acquire)
-                        .then(|| "timeline closed".into())
+                        .then(|| dim_agent_runtime::TIMELINE_CLOSED.into())
                 }) {
                     self.cancel_compaction(
                         &mut compaction,

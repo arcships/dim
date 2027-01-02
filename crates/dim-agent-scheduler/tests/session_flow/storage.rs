@@ -1046,6 +1046,10 @@ async fn expired_launch(path: &Path, client: &mut Client) -> (String, Value) {
         )
         .await
         .unwrap();
+    let run = run_where(client, job, run["run_id"].as_str().unwrap(), |item| {
+        item["outcome"]["status"] == "completed"
+    })
+    .await;
     retention(path, passes + 1).await;
     advance(
         path,

@@ -5,7 +5,7 @@ use crate::{
         Caller, JobHistoryReply, JobHistoryRequest, JobListItem, JobListRequest, JobRequest,
         JobWriteRequest, ScheduleJobs, SetEnabledRequest, Shared,
     },
-    runs::{Delivery, SchedulerError},
+    runs::{Delivery, RunView, SchedulerError},
 };
 use dim_agent_capabilities::{
     host::{HostFuture, ToolExecutionContext},
@@ -476,7 +476,13 @@ fn truncate(text: &str, limit: usize) -> &str {
     &text[..end]
 }
 
-fn run_preview(run: &Delivery) -> Delivery {
+fn delivery_preview(run: &Delivery) -> Delivery {
+    let mut preview = run.clone();
+    preview.detail = truncate(&preview.detail, DETAIL_PREVIEW_BYTES).to_owned();
+    preview
+}
+
+fn run_preview(run: &RunView) -> RunView {
     let mut preview = run.clone();
     preview.detail = truncate(&preview.detail, DETAIL_PREVIEW_BYTES).to_owned();
     preview
@@ -523,7 +529,7 @@ struct JobListPreviewItem {
     next_window: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schedule_error: Option<String>,
-    last_run: Option<Delivery>,
+    last_run: Option<RunView>,
 }
 
 #[derive(Serialize)]
@@ -668,7 +674,7 @@ impl ScheduleTool {
                         job_id: job_id(&request)?,
                     })
                     .await?;
-                Ok((text(&run_preview(&run)), encode(&run)))
+                Ok((text(&delivery_preview(&run)), encode(&run)))
             }
             ToolAction::History => {
                 let reply = self

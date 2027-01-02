@@ -56,6 +56,7 @@ impl<T: Clone + Send + Sync + 'static> CloseOnce<T> {
     }
 }
 pub const CAPABILITY_RELOADING: &str = "capability reloading";
+pub const TIMELINE_CLOSED: &str = "timeline closed";
 
 pub type CancelledFn = Arc<
     dyn Fn() -> rutis::host::BoxFuture<'static, std::result::Result<(), rutis::Error>>

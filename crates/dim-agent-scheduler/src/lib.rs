@@ -1,8 +1,10 @@
+mod branch;
 mod clock;
 mod document;
 mod engine;
 mod loops;
 mod methods;
+mod outcome;
 mod runs;
 mod session;
 mod storage;
@@ -13,6 +15,7 @@ pub mod testing;
 use dim_agent_runtime::{AgentBuilder, Names};
 use rutis::host::DynPlugin;
 
+pub use branch::SchedulerBranch;
 pub use document::{DisabledReason, JobView, Origin, Schedule, ScheduleDocument, Target};
 pub use loops::{LOOPS_FILE, Loop, LoopState, Loops};
 pub use methods::{
@@ -20,7 +23,10 @@ pub use methods::{
     JobListRequest, JobReply, JobRequest, JobWriteRequest, ScheduleJobs, SchedulerPlugin,
     SetEnabledRequest, TargetInput,
 };
-pub use runs::{Delivery, DeliveryState, RUNS_FILE, ReportTo, SchedulerError, SessionOrigin};
+pub use runs::{
+    Delivery, DeliveryState, RUNS_FILE, ReportTo, RunOutcome, RunOutcomeStatus, RunView,
+    SchedulerError, SessionOrigin,
+};
 pub use session::SchedulerSession;
 
 pub fn install(builder: &mut AgentBuilder) {

@@ -262,6 +262,75 @@ pub struct ReportTo {
     pub branch_id: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcomeStatus {
+    Pending,
+    Completed,
+    Failed,
+    Stopped,
+    TimeLimit,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunOutcome {
+    pub status: RunOutcomeStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+impl RunOutcome {
+    pub fn pending() -> Self {
+        Self {
+            status: RunOutcomeStatus::Pending,
+            turn_id: None,
+            finished_at: None,
+            reason_code: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunView {
+    pub run_id: String,
+    pub job_id: String,
+    pub window: String,
+    pub state: DeliveryState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_origin: Option<SessionOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<PermissionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_event_id: Option<String>,
+    pub submission_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_to: Option<ReportTo>,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<String>,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+    #[serde(default, skip_serializing_if = "omitted_when_false")]
+    pub released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<RunOutcome>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
@@ -301,6 +370,30 @@ fn omitted_when_false(value: &bool) -> bool {
 }
 
 impl Delivery {
+    pub fn reported(&self, outcome: Option<RunOutcome>) -> RunView {
+        RunView {
+            run_id: self.run_id.clone(),
+            job_id: self.job_id.clone(),
+            window: self.window.clone(),
+            state: self.state,
+            deadline_at: self.deadline_at.clone(),
+            session_id: self.session_id.clone(),
+            branch_id: self.branch_id.clone(),
+            session_origin: self.session_origin,
+            policy: self.policy.clone(),
+            input_event_id: self.input_event_id.clone(),
+            submission_id: self.submission_id.clone(),
+            report_to: self.report_to.clone(),
+            created_at: self.created_at.clone(),
+            ended_at: self.ended_at.clone(),
+            detail: self.detail.clone(),
+            attempts: self.attempts,
+            released: self.released,
+            job_revision: self.job_revision,
+            outcome,
+        }
+    }
+
     pub fn has_stop_timer(&self) -> bool {
         self.written_here() && self.deadline_at.is_some() && self.session_id.is_some()
     }

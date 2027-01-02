@@ -5,7 +5,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "re
 import { RpcError } from "../rpc/client"
 import { ROOT_BRANCH_ID, type PermissionPreset } from "../rpc/protocol"
 import { readScheduledDelete, readScheduledHistory, readScheduledJob, readScheduledJobs, readScheduledRun, readScheduledSave,
-  type InputMode, type JobInput, type Schedule, type ScheduledJob, type ScheduledRun, type Target } from "../rpc/scheduler"
+  type InputMode, type JobInput, type RunOutcome, type Schedule, type ScheduledJob, type ScheduledRun, type Target } from "../rpc/scheduler"
 import { useUiStore } from "../stores/ui"
 import { browserTimeZone, SchedulePlan, ScheduleSelect, type ScheduleText } from "./schedule-plan"
 import { connection, errorMessage, readOnline, readWorkspaces, sessions, useDirtyGuard, useStoreValue } from "./stores"
@@ -16,6 +16,14 @@ const readLastCwd = () => sessions.byId.get(useUiStore().lastSessionId ?? "")?.c
 const rejectedWrites = ["schedule_conflict", "schedule_invalid", "schedule_not_found", "unknown_method", "service_reloading", "service_unavailable", "invalid_params"]
 const timestamp = (value?: string) => value ? new Date(value).toLocaleString(appLocale.value, { dateStyle: "medium", timeStyle: "short" }) : "—"
 const workspaceOf = (target: Target) => target.kind === "launch" ? target.cwd : ""
+
+function outcomeLabel(outcome: RunOutcome) {
+  return outcome.reason_code ? `${outcome.status} (${outcome.reason_code})` : outcome.status
+}
+
+function runSummary(run: ScheduledRun) {
+  return run.outcome ? `${run.state} · ${outcomeLabel(run.outcome)}` : run.state
+}
 
 function scheduleLabel(schedule: Schedule, text: ScheduleText) {
   if ("every_minutes" in schedule) return text(schedule.every_minutes === 1 ? "Every minute" : `Every ${schedule.every_minutes} minutes`, `每隔 ${schedule.every_minutes} 分钟`)
@@ -277,7 +285,7 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
         {filtered?.map((job) => <section className="rw-settings-card" key={job.id}>
           <Button size="sm" variant="tertiary" onPress={() => open(path(jobPath(job.id)))}>{job.name}</Button>
           <JobSummary job={job} text={text} />
-          <p>{text("Last result", "最近结果")} · {job.last_run ? `${job.last_run.state} · ${timestamp(job.last_run.ended_at ?? job.last_run.created_at)}` : text("Not run yet", "尚未运行")}</p>
+          <p>{text("Last result", "最近结果")} · {job.last_run ? `${runSummary(job.last_run)} · ${timestamp(job.last_run.outcome?.finished_at ?? job.last_run.ended_at ?? job.last_run.created_at)}` : text("Not run yet", "尚未运行")}</p>
           {controls(job)}
         </section>)}
         {filtered?.length === 0 && <p>{jobs?.length ? text("No matching tasks.", "没有匹配的任务。") : text("No scheduled tasks yet.", "还没有定时任务。")}</p>}
@@ -314,11 +322,13 @@ export function ScheduledSettings({ page, text, open, openSession, onDirty }: {
           {runs.map((run) => <section className="rw-settings-card" key={run.run_id}>
             <h2>{run.state} · <time dateTime={run.created_at}>{timestamp(run.created_at)}</time></h2>
             {run.detail && <p>{run.detail}</p>}
+            {run.outcome && <p>{text("Outcome", "结果")} · {outcomeLabel(run.outcome)}{run.outcome.finished_at ? ` · ${timestamp(run.outcome.finished_at)}` : ""}</p>}
             {run.ended_at && <p>{text("Ended", "结束")} · {timestamp(run.ended_at)}</p>}
             <Disclosure>
               <Disclosure.Heading><Disclosure.Trigger className="inline-flex items-center gap-1">{text("Run details", "运行详情")}<Disclosure.Indicator /></Disclosure.Trigger></Disclosure.Heading>
               <Disclosure.Content><Disclosure.Body>
                 <code>{run.run_id}</code>
+                {run.outcome?.turn_id && <p><code>{run.outcome.turn_id}</code></p>}
                 {run.policy && <pre>{JSON.stringify(run.policy, null, 2)}</pre>}
               </Disclosure.Body></Disclosure.Content>
             </Disclosure>

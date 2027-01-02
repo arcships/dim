@@ -2,7 +2,7 @@ use crate::{
     document::{Job, Schedule, Target, canonical_instant},
     methods::{Shared, read_document, window_after},
     runs,
-    runs::{Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
+    runs::{Delivery, DeliveryState, RunOutcome, SchedulerError, SessionOrigin, stamp},
 };
 use dim_agent_capabilities::{
     CallRequest, LaunchOrigin, LaunchRequest, SessionRequest, Sessions, SessionsError,
@@ -25,6 +25,7 @@ const RETAINED_TERMINAL_RUNS: usize = 100;
 pub(crate) const LOOKUP_BOUND: u32 = 5;
 const LOOKUP_BUDGET_EXHAUSTED: &str = "lookup_budget_exhausted";
 pub(crate) const PREVIOUS_DELIVERY_UNSETTLED: &str = "previous_delivery_unsettled";
+pub(crate) const STOP_TIME_REASON: &str = "scheduled run reached its stop time";
 
 pub(crate) const UNLOADING: &str = "service_reloading";
 
@@ -204,7 +205,7 @@ async fn record(
                 }
             };
         if let Some(run) = &run {
-            shared.notify_run(run);
+            shared.notify_run(run, None);
             if run.state == DeliveryState::Delivering {
                 if shared.store.shared && run.session_id.is_none() {
                     shared.owned.lock().unwrap().insert(run.run_id.clone());
@@ -461,7 +462,7 @@ async fn finish(
     })
     .await?;
     if let Some(run) = settled {
-        shared.notify_run(&run);
+        shared.notify_run(&run, None);
         shared.deliveries.settle(&run.run_id).await;
         shared.spawn(prune(shared.clone()));
     }
@@ -667,6 +668,14 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
             })
             .await?;
     }
+    let current = shared.store.state().await;
+    let live: HashSet<&str> = current.runs.iter().map(|run| run.run_id.as_str()).collect();
+    shared
+        .owed
+        .lock()
+        .unwrap()
+        .runs
+        .retain(|id, _| live.contains(id.as_str()));
     Ok(deleted.len() != deletions.len())
 }
 
@@ -719,7 +728,7 @@ async fn stop_at(shared: Arc<Shared>, run_id: String, session_id: String, deadli
                     &session_id,
                     DEFAULT_BRANCH_ID,
                     "stop",
-                    vec![Value::String("scheduled run reached its stop time".into())],
+                    vec![Value::String(STOP_TIME_REASON.into())],
                 )
                 .await
                 {
@@ -937,7 +946,7 @@ async fn lookup_once(shared: &Arc<Shared>, run_id: &str) -> Result<(), Scheduler
             Ok(())
         }
         LookupStep::Exhausted(settled) => {
-            shared.notify_run(&settled);
+            shared.notify_run(&settled, None);
             shared.deliveries.settle(run_id).await;
             shared.spawn(prune(shared.clone()));
             Ok(())
@@ -1023,7 +1032,9 @@ async fn settle_delivered(
     })
     .await?;
     if let Some(run) = settled {
-        shared.notify_run(&run);
+        let pending = RunOutcome::pending();
+        shared.notify_run(&run, Some(&pending));
+        crate::outcome::owe_run(shared, run);
         shared.deliveries.settle(run_id).await;
         shared.spawn(prune(shared.clone()));
     }
@@ -1053,7 +1064,7 @@ async fn settle_lost(
     })
     .await?;
     if let Some(run) = settled {
-        shared.notify_run(&run);
+        shared.notify_run(&run, None);
         shared.deliveries.settle(run_id).await;
         shared.spawn(prune(shared.clone()));
     }

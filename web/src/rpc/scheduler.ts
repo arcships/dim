@@ -12,9 +12,16 @@ export type Target =
   | { kind: "launch"; cwd: string; agent_id?: string; policy?: PermissionPreset; max_run_minutes: number }
 /** Why the owner disabled a job (Scheduler A.3). */
 export type DisabledReason = { code: string; at: string }
+export type RunOutcomeStatus = "pending" | "completed" | "failed" | "stopped" | "time_limit" | "interrupted"
+export type RunOutcome = {
+  status: RunOutcomeStatus
+  turn_id?: string
+  finished_at?: string
+  reason_code?: string
+}
 export type ScheduledRun = {
   run_id: string; job_id: string; state: string; created_at: string; ended_at?: string
-  detail: string; session_id?: string; policy?: PermissionPolicy
+  detail: string; session_id?: string; policy?: PermissionPolicy; outcome?: RunOutcome
 }
 export type ScheduledJob = {
   id: string; name: string; prompt: string; schedule: Schedule; target: Target; enabled: boolean
@@ -68,9 +75,27 @@ function schedule(value: unknown): Schedule {
   if ("at" in v) return { at: string(v.at) }
   return { cron: string(v.cron), ...(v.tz == null ? {} : { tz: string(v.tz) }) }
 }
+function runOutcomeStatus(value: unknown): RunOutcomeStatus {
+  if (value === "pending" || value === "completed" || value === "failed" || value === "stopped" || value === "time_limit" || value === "interrupted") return value
+  throw new ProtocolError("Invalid Scheduler run outcome status")
+}
+function runOutcome(value: unknown): RunOutcome {
+  const v = object(value)
+  return {
+    status: runOutcomeStatus(v.status),
+    turn_id: optional(v.turn_id, string),
+    finished_at: optional(v.finished_at, string),
+    reason_code: optional(v.reason_code, string),
+  }
+}
 export function readScheduledRun(value: unknown): ScheduledRun {
   const v = object(value)
-  return { run_id: string(v.run_id), job_id: string(v.job_id), state: string(v.state), created_at: string(v.created_at), ended_at: optional(v.ended_at, string), detail: v.detail === undefined || v.detail === null ? "" : string(v.detail), session_id: optional(v.session_id, string), policy: optional(v.policy, policy) }
+  return {
+    run_id: string(v.run_id), job_id: string(v.job_id), state: string(v.state), created_at: string(v.created_at),
+    ended_at: optional(v.ended_at, string), detail: v.detail === undefined || v.detail === null ? "" : string(v.detail),
+    session_id: optional(v.session_id, string), policy: optional(v.policy, policy),
+    outcome: optional(v.outcome, runOutcome),
+  }
 }
 function job(value: unknown): ScheduledJob {
   const v = object(value)

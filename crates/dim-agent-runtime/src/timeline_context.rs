@@ -917,7 +917,7 @@ impl BranchRuntime {
             } else {
                 this.timeline.thaw();
                 guarded("timeline.stop", async {
-                    this.stop_inner("timeline closed".into(), InterruptScope::Branch, None)
+                    this.stop_inner(TIMELINE_CLOSED.into(), InterruptScope::Branch, None)
                         .await
                 })
                 .await

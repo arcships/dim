@@ -198,6 +198,15 @@ pub struct DisabledReason {
     pub at: String,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct RunOutcome {
+    pub status: String,
+    #[serde(default)]
+    pub finished_at: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Run {
     pub state: String,
@@ -206,18 +215,31 @@ pub struct Run {
     pub ended_at: Option<String>,
     #[serde(default)]
     pub detail: String,
+    #[serde(default)]
+    pub outcome: Option<RunOutcome>,
 }
 
 impl Run {
     pub fn instant(&self) -> &str {
-        self.ended_at.as_deref().unwrap_or(&self.created_at)
+        self.outcome
+            .as_ref()
+            .and_then(|outcome| outcome.finished_at.as_deref())
+            .or(self.ended_at.as_deref())
+            .unwrap_or(&self.created_at)
     }
 
     pub fn outcome(&self) -> String {
-        if self.detail.is_empty() {
+        let base = if self.detail.is_empty() {
             self.state.clone()
         } else {
             format!("{} ({})", self.state, self.detail)
+        };
+        match &self.outcome {
+            Some(outcome) => match &outcome.reason_code {
+                Some(code) if !code.is_empty() => format!("{base} / {} ({code})", outcome.status),
+                _ => format!("{base} / {}", outcome.status),
+            },
+            None => base,
         }
     }
 }
@@ -609,4 +631,82 @@ fn create(cwd: &str) -> Value {
         "prompt": "Summarize what changed in this workspace today.",
         "target": {"kind": "launch", "cwd": cwd, "max_run_minutes": 60},
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_outcome_and_instant_format_legacy_and_settled_runs() {
+        let legacy: Run = serde_json::from_value(json!({
+            "state": "delivered",
+            "created_at": "2026-01-01T00:00:00.000Z",
+            "ended_at": "2026-01-01T00:00:01.000Z",
+            "detail": ""
+        }))
+        .unwrap();
+        assert_eq!(legacy.outcome(), "delivered");
+        assert_eq!(legacy.instant(), "2026-01-01T00:00:01.000Z");
+
+        let failed: Run = serde_json::from_value(json!({
+            "state": "delivered",
+            "created_at": "2026-01-01T00:00:00.000Z",
+            "ended_at": "2026-01-01T00:00:01.000Z",
+            "detail": "",
+            "outcome": {
+                "status": "failed",
+                "turn_id": "turn-1",
+                "finished_at": "2026-01-01T00:00:09.000Z",
+                "reason_code": "quota_exhausted"
+            }
+        }))
+        .unwrap();
+        assert_eq!(failed.outcome(), "delivered / failed (quota_exhausted)");
+        assert_eq!(failed.instant(), "2026-01-01T00:00:09.000Z");
+
+        let interrupted: Run = serde_json::from_value(json!({
+            "state": "delivered",
+            "created_at": "2026-01-01T00:00:00.000Z",
+            "ended_at": "2026-01-01T00:00:01.000Z",
+            "detail": "",
+            "outcome": {
+                "status": "interrupted",
+                "turn_id": "turn-2",
+                "finished_at": "2026-01-01T00:00:08.000Z"
+            }
+        }))
+        .unwrap();
+        assert_eq!(interrupted.outcome(), "delivered / interrupted");
+        assert_eq!(interrupted.instant(), "2026-01-01T00:00:08.000Z");
+
+        let pending: Run = serde_json::from_value(json!({
+            "state": "delivered",
+            "created_at": "2026-01-01T00:00:00.000Z",
+            "ended_at": "2026-01-01T00:00:01.000Z",
+            "detail": "",
+            "outcome": {"status": "pending"}
+        }))
+        .unwrap();
+        assert_eq!(pending.outcome(), "delivered / pending");
+        assert_eq!(pending.instant(), "2026-01-01T00:00:01.000Z");
+
+        let output_limit: Run = serde_json::from_value(json!({
+            "state": "delivered",
+            "created_at": "2026-01-01T00:00:00.000Z",
+            "ended_at": "2026-01-01T00:00:01.000Z",
+            "detail": "",
+            "outcome": {
+                "status": "completed",
+                "turn_id": "turn-3",
+                "finished_at": "2026-01-01T00:00:10.000Z",
+                "reason_code": "output_limit"
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            output_limit.outcome(),
+            "delivered / completed (output_limit)"
+        );
+    }
 }

@@ -17,17 +17,40 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
+pub enum ScriptOutcome {
+    Tools(Vec<ToolCall>),
+    MaxTokens,
+    Fail(Option<ModelFailureKind>, String),
+}
+
 #[derive(Default)]
 pub struct Script {
-    batches: Mutex<VecDeque<Vec<ToolCall>>>,
+    batches: Mutex<VecDeque<ScriptOutcome>>,
     requests: Mutex<Vec<Arc<ModelRequest>>>,
     held: Mutex<Option<String>>,
     release: tokio::sync::Notify,
+    entered: tokio::sync::Notify,
 }
 
 impl Script {
     pub fn push(&self, calls: Vec<ToolCall>) {
-        self.batches.lock().unwrap().push_back(calls);
+        self.batches
+            .lock()
+            .unwrap()
+            .push_back(ScriptOutcome::Tools(calls));
+    }
+    pub fn push_max_tokens(&self) {
+        self.batches
+            .lock()
+            .unwrap()
+            .push_back(ScriptOutcome::MaxTokens);
+    }
+    pub fn push_failure(&self, kind: Option<ModelFailureKind>, message: impl Into<String>) {
+        self.batches
+            .lock()
+            .unwrap()
+            .push_back(ScriptOutcome::Fail(kind, message.into()));
     }
     pub fn texts(&self) -> String {
         self.requests
@@ -47,6 +70,19 @@ impl Script {
         *self.held.lock().unwrap() = None;
         self.release.notify_waiters();
     }
+    pub async fn wait_for_request(&self, marker: &str) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let notified = self.entered.notified();
+                if self.texts().contains(marker) {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for model request containing {marker}"));
+    }
 }
 
 impl ModelDriver for Script {
@@ -59,6 +95,7 @@ impl ModelDriver for Script {
         Box::pin(async move {
             let rendered = format!("{request:?}");
             self.requests.lock().unwrap().push(request);
+            self.entered.notify_waiters();
             loop {
                 let released = self.release.notified();
                 let held = self
@@ -72,7 +109,7 @@ impl ModelDriver for Script {
                 }
                 tokio::select! {
                     _ = released => {}
-                    _ = cancel.cancelled() => break,
+                    _ = cancel.cancelled() => return Err(HostError::Cancelled("cancelled".into())),
                 }
             }
             let id = format!("m{}", self.count());
@@ -80,7 +117,7 @@ impl ModelDriver for Script {
                 message_id: id.clone(),
             })];
             let reason = match self.batches.lock().unwrap().pop_front() {
-                Some(calls) => {
+                Some(ScriptOutcome::Tools(calls)) => {
                     for call in calls {
                         chunks.push(Ok(ModelChunk::ToolStart {
                             id: call.id.clone(),
@@ -89,6 +126,36 @@ impl ModelDriver for Script {
                         chunks.push(Ok(ModelChunk::ToolUse(call)));
                     }
                     ModelStopReason::ToolUse
+                }
+                Some(ScriptOutcome::MaxTokens) => {
+                    chunks.push(Ok(ModelChunk::Text("partial".into())));
+                    chunks.push(Ok(ModelChunk::TextEnd));
+                    ModelStopReason::MaxTokens
+                }
+                Some(ScriptOutcome::Fail(kind, message)) => {
+                    return Err(match kind {
+                        Some(kind) => HostError::Failed {
+                            message: message.clone(),
+                            budget: None,
+                            kind: HostErrorKind::Other,
+                            model: Some(Box::new(ModelFailureFacts {
+                                http_rejection: false,
+                                kind,
+                                reason: Some(message),
+                                status: None,
+                                provider_code: None,
+                                request_id: None,
+                                cause: Vec::new(),
+                                retry_after: None,
+                                attempts: 1,
+                                waited: Duration::ZERO,
+                                retry_after_stop: None,
+                                retry_forbidden: true,
+                            })),
+                            presentation: None,
+                        },
+                        None => HostError::failed(message),
+                    });
                 }
                 None => {
                     chunks.push(Ok(ModelChunk::Text("done".into())));
