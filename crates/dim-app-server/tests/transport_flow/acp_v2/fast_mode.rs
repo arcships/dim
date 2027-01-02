@@ -504,6 +504,41 @@ async fn fast_mode_end_to_end_v1_select_and_boolean_toggles_session_config_and_m
         let req_on = prompt_v1(&mut peer, &seen, &sid, "v1 turn one", !boolean_cap).await;
         assert_eq!(req_on["service_tier"], "priority", "{req_on}");
 
+        let override_off_value = if boolean_cap {
+            json!(false)
+        } else {
+            json!("off")
+        };
+        let override_off = peer
+            .ok(
+                "session/new",
+                json!({
+                    "cwd": cwd,
+                    "mcpServers": [],
+                    "_meta": {"lody": {"sessionConfig": {
+                        "version": 1,
+                        "modelId": "fast-default-on",
+                        "configOptionValues": {"fast": override_off_value}
+                    }}}
+                }),
+            )
+            .await;
+        if !boolean_cap {
+            assert_no_boolean_type(&override_off);
+        }
+        let override_id = override_off["sessionId"].as_str().unwrap().to_owned();
+        let override_fast = find_option(&override_off["configOptions"], "id", "fast").unwrap();
+        assert_eq!(override_fast["currentValue"], override_off_value);
+        let override_req = prompt_v1(
+            &mut peer,
+            &seen,
+            &override_id,
+            "v1 override off",
+            !boolean_cap,
+        )
+        .await;
+        assert_eq!(override_req["service_tier"], "default", "{override_req}");
+
         let set_off = if boolean_cap {
             json!({"sessionId": sid, "configId": "fast", "type": "boolean", "value": false})
         } else {

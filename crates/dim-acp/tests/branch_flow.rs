@@ -2989,17 +2989,8 @@ async fn reply_unbounded(reader: &mut (impl AsyncBufReadExt + Unpin), id: u64) -
     }
 }
 
-async fn config_update_unbounded(reader: &mut (impl AsyncBufReadExt + Unpin)) -> Value {
-    loop {
-        let frame = read_unbounded(reader).await.expect("the peer stays open");
-        if frame["params"]["update"]["sessionUpdate"] == json!("config_option_update") {
-            return frame;
-        }
-    }
-}
-
 #[tokio::test(start_paused = true)]
-async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error() {
+async fn new_session_sets_fast_after_create_without_precheck_and_fails_when_unconfirmed() {
     for protocol in [1u32, 2u32] {
         let home = tempfile::tempdir_in("/tmp").unwrap();
         let endpoint = home.path().join("daemon.sock");
@@ -3012,7 +3003,12 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
         std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
         let daemon_cwd = cwd.clone();
         let (hang_seen_tx, hang_seen_rx) = oneshot::channel::<()>();
-        let (late_event_tx, late_event_rx) = oneshot::channel::<()>();
+        let (late_hang_seen_tx, late_hang_seen_rx) = oneshot::channel::<()>();
+        let (release_late_reply_tx, release_late_reply_rx) = oneshot::channel::<()>();
+        let (late_reply_sent_tx, late_reply_sent_rx) = oneshot::channel::<()>();
+        let (s2_detached_tx, s2_detached_rx) = oneshot::channel::<()>();
+        let (s3_detached_tx, s3_detached_rx) = oneshot::channel::<()>();
+        let (s4_detached_tx, s4_detached_rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let (read, mut write) = stream.into_split();
@@ -3025,18 +3021,31 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
                 "fixture",
                 "fast-model",
                 Value::Null,
-                json!({"supported":true,"options":["default","priority"]}),
+                json!({"supported":true,"default":"priority","options":["default","priority"]}),
             );
             let mut created_count = 0usize;
-            let mut current_tier: std::collections::HashMap<String, String> = Default::default();
+            let mut current_tier: std::collections::HashMap<String, Option<String>> =
+                Default::default();
+            let mut update_calls: std::collections::HashMap<String, usize> = Default::default();
             let mut hang_seen_tx = Some(hang_seen_tx);
-            let mut late_event_rx = Some(late_event_rx);
+            let mut late_hang_seen_tx = Some(late_hang_seen_tx);
+            let mut release_late_reply_rx = Some(release_late_reply_rx);
+            let mut late_reply_sent_tx = Some(late_reply_sent_tx);
+            let mut held_late_update: Option<(Value, String)> = None;
+            let mut s2_detached_tx = Some(s2_detached_tx);
+            let mut s3_detached_tx = Some(s3_detached_tx);
+            let mut s4_detached_tx = Some(s4_detached_tx);
             loop {
-                let request = if let Some(rx) = late_event_rx.as_mut() {
+                let request = if let Some(rx) = release_late_reply_rx.as_mut() {
                     tokio::select! {
                         Ok(()) = rx => {
-                            late_event_rx = None;
-                            send(&mut write, json!({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":"s-3","branchId":"main","event":{"id":"cfg-late","sequence":2,"create_at":1,"type":"context","name":"configured","data":{"provider_id":"fixture","model_id":"fast-model","capability_snapshot":fast_snap,"model_preferences":{"serviceTier":"priority"}}}}})).await;
+                            release_late_reply_rx = None;
+                            let (late_id, late_tier) = held_late_update.take().unwrap();
+                            current_tier.insert("s-4".to_owned(), Some(late_tier));
+                            send(&mut write, json!({"jsonrpc":"2.0","id":late_id,"result":{"model":{"providerId":"fixture","modelId":"fast-model"},"outcome":"adopted"}})).await;
+                            if let Some(tx) = late_reply_sent_tx.take() {
+                                let _ = tx.send(());
+                            }
                             continue;
                         }
                         req = read_unbounded(&mut read) => match req {
@@ -3055,6 +3064,12 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
                 match method.as_str() {
                     "session.model.preview" | "provider.selection" => {
                         panic!("fast-only session/new must not precheck with {method}: {request}");
+                    }
+                    "session.submit" => {
+                        panic!("must not submit prompt for failed session/new: {request}");
+                    }
+                    "session.delete" => {
+                        panic!("must not delete created session on fast update failure: {request}");
                     }
                     "provider.models.query" => {
                         assert!(
@@ -3078,7 +3093,7 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
                         );
                         created_count += 1;
                         let sid = format!("s-{created_count}");
-                        current_tier.insert(sid.clone(), "default".to_owned());
+                        current_tier.insert(sid.clone(), None);
                         send(
                             &mut write,
                             json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":sid}}),
@@ -3087,17 +3102,17 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
                     }
                     "session.attach" => {
                         let sid = request["params"]["sessionId"].as_str().unwrap();
-                        let tier = current_tier
-                            .get(sid)
-                            .map(String::as_str)
-                            .unwrap_or("default");
-                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"sequence":1,"cwd":daemon_cwd,"model":{"providerId":"fixture","modelId":"fast-model"},"capabilitySnapshot":fast_snap,"modelPreferences":{"serviceTier":tier},"defaultBranch":{"branchId":"main","sequence":1}}})).await;
+                        let mut result = json!({"sequence":1,"cwd":daemon_cwd,"model":{"providerId":"fixture","modelId":"fast-model"},"capabilitySnapshot":fast_snap,"defaultBranch":{"branchId":"main","sequence":1}});
+                        if let Some(Some(tier)) = current_tier.get(sid) {
+                            result["modelPreferences"] = json!({"serviceTier":tier});
+                        }
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":result})).await;
                     }
                     "session.branches" => {
                         send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":1}]}})).await;
                     }
                     "session.history" => {
-                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"events":[],"through":1,"nextBefore":null,"nextAfter":1}})).await;
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"events":[],"through":1,"nextBefore":null,"nextAfter":1,"done":true}})).await;
                     }
                     "session.methods" => {
                         send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"methods":[{"name":"session.model.update","mutating":true}]}})).await;
@@ -3105,10 +3120,28 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
                     "session.turn.get" => {
                         send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":1,"turn":null,"output":null}})).await;
                     }
+                    "session.additional_directories.set" => {
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                    }
+                    "session.list" => {
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":[
+                            {"sessionId":"s-4","cwd":daemon_cwd,"createdAt":1,"updatedAt":1,"attachedClients":1,"branches":{"defaultBranchId":"main","count":1}}
+                        ]})).await;
+                    }
+                    "session.stop" => {
+                        send(
+                            &mut write,
+                            json!({"jsonrpc":"2.0","id":id,"result":{"stopped":false}}),
+                        )
+                        .await;
+                    }
+                    "session.idle" => {
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                    }
                     "session.model.update" => {
                         let sid = request["params"]["sessionId"].as_str().unwrap().to_owned();
                         assert_ne!(
-                            sid, "s-4",
+                            sid, "s-5",
                             "ordinary session/new without fast must not call session.model.update"
                         );
                         let tier = request["params"]
@@ -3116,32 +3149,78 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
                             .and_then(Value::as_str)
                             .unwrap()
                             .to_owned();
+                        let attempt = update_calls.entry(sid.clone()).or_default();
+                        *attempt += 1;
                         match sid.as_str() {
                             "s-1" => {
-                                current_tier.insert(sid, tier);
+                                assert_eq!(*attempt, 1);
+                                assert_eq!(tier, "default");
+                                current_tier.insert(sid, Some(tier));
                                 send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"model":{"providerId":"fixture","modelId":"fast-model"},"outcome":"adopted"}})).await;
                             }
                             "s-2" => {
-                                send(&mut write, json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"temporary failure"}})).await;
+                                assert_eq!(*attempt, 1, "must not retry failed fast update");
+                                assert_eq!(tier, "default");
+                                send(&mut write, json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"tier update rejected","data":{"appError":"provider_failed"}}})).await;
                             }
                             "s-3" => {
+                                assert_eq!(*attempt, 1, "must not retry timed out fast update");
+                                assert_eq!(tier, "default");
                                 if let Some(tx) = hang_seen_tx.take() {
                                     let _ = tx.send(());
                                 }
+                            }
+                            "s-4" if *attempt == 1 => {
+                                assert_eq!(tier, "default");
+                                held_late_update = Some((id, tier));
+                                if let Some(tx) = late_hang_seen_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            "s-4" => {
+                                assert_eq!(tier, "default");
+                                assert_eq!(
+                                    current_tier.get("s-4").and_then(Option::as_deref),
+                                    Some("default")
+                                );
+                                send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"model":{"providerId":"fixture","modelId":"fast-model"},"outcome":"unchanged"}})).await;
                             }
                             other => panic!("unexpected session.model.update for {other}"),
                         }
                     }
                     "session.model.get" => {
                         let sid = request["params"]["sessionId"].as_str().unwrap();
-                        let tier = current_tier
-                            .get(sid)
-                            .map(String::as_str)
-                            .unwrap_or("default");
-                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":2,"configuration":{"model":{"providerId":"fixture","modelId":"fast-model"},"capabilitySnapshot":fast_snap,"modelPreferences":{"serviceTier":tier}}}})).await;
+                        let through = request["params"]
+                            .get("through")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(2);
+                        let mut config = json!({"model":{"providerId":"fixture","modelId":"fast-model"},"capabilitySnapshot":fast_snap});
+                        if let Some(Some(tier)) = current_tier.get(sid) {
+                            config["modelPreferences"] = json!({"serviceTier":tier});
+                        }
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":through,"configuration":config}})).await;
                     }
                     "session.detach" => {
+                        let sid = request["params"]["sessionId"].as_str().unwrap();
                         send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                        match sid {
+                            "s-2" => {
+                                if let Some(tx) = s2_detached_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            "s-3" => {
+                                if let Some(tx) = s3_detached_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            "s-4" => {
+                                if let Some(tx) = s4_detached_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     other => panic!("unexpected {other}: {request}"),
                 }
@@ -3190,11 +3269,25 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
         .await;
         assert!(reply_unbounded(&mut read, 1).await["error"].is_null());
 
-        let new_with_fast = || {
+        let new_with_fast_off = || {
             if protocol == 2 {
-                json!({"cwd":cwd,"configOptions":[{"configId":"fast","type":"boolean","value":true}]})
+                json!({"cwd":cwd,"configOptions":[{"configId":"fast","type":"boolean","value":false}]})
             } else {
-                json!({"cwd":cwd,"mcpServers":[],"_meta":{"lody":{"sessionConfig":{"version":1,"configOptionValues":{"fast":true}}}}})
+                json!({"cwd":cwd,"mcpServers":[],"_meta":{"lody":{"sessionConfig":{"version":1,"configOptionValues":{"fast":false}}}}})
+            }
+        };
+        let resume_plain = |sid: &str| {
+            if protocol == 2 {
+                json!({"sessionId":sid,"cwd":cwd})
+            } else {
+                json!({"sessionId":sid,"cwd":cwd,"mcpServers":[]})
+            }
+        };
+        let resume_with_fast_off = |sid: &str| {
+            if protocol == 2 {
+                json!({"sessionId":sid,"cwd":cwd,"configOptions":[{"configId":"fast","type":"boolean","value":false}]})
+            } else {
+                json!({"sessionId":sid,"cwd":cwd,"mcpServers":[],"_meta":{"lody":{"sessionConfig":{"version":1,"configOptionValues":{"fast":false}}}}})
             }
         };
         let fast_value = |frame: &Value| -> Value {
@@ -3222,47 +3315,171 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
 
         send(
             &mut write,
-            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":new_with_fast()}),
+            json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":new_with_fast_off()}),
         )
         .await;
         let ok_set = reply_unbounded(&mut read, 2).await;
         assert!(ok_set["error"].is_null(), "v{protocol}: {ok_set}");
-        assert_eq!(fast_value(&ok_set), on_val, "v{protocol}: {ok_set}");
+        assert_eq!(fast_value(&ok_set), off_val, "v{protocol}: {ok_set}");
 
         send(
             &mut write,
-            json!({"jsonrpc":"2.0","id":3,"method":"session/new","params":new_with_fast()}),
+            json!({"jsonrpc":"2.0","id":3,"method":"session/new","params":new_with_fast_off()}),
         )
         .await;
         let failed_set = reply_unbounded(&mut read, 3).await;
-        assert!(failed_set["error"].is_null(), "v{protocol}: {failed_set}");
         assert_eq!(
-            fast_value(&failed_set),
-            off_val,
+            failed_set["error"]["code"],
+            json!(-32602),
             "v{protocol}: {failed_set}"
+        );
+        assert_eq!(
+            failed_set["error"]["message"],
+            json!("tier update rejected"),
+            "v{protocol}: {failed_set}"
+        );
+        assert_eq!(
+            failed_set["error"]["data"],
+            json!({"code":"native_error","nativeAppError":"provider_failed","sessionId":"s-2"}),
+            "v{protocol}: {failed_set}"
+        );
+        send(
+            &mut write,
+            json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":"s-2","prompt":[{"type":"text","text":"must not run"}]}}),
+        )
+        .await;
+        let prompt_rejected = reply_unbounded(&mut read, 4).await;
+        assert!(
+            prompt_rejected["error"].is_object(),
+            "v{protocol}: {prompt_rejected}"
+        );
+        s2_detached_rx.await.unwrap();
+        send(
+            &mut write,
+            json!({"jsonrpc":"2.0","id":5,"method":"session/resume","params":resume_plain("s-2")}),
+        )
+        .await;
+        let reopened_s2 = reply_unbounded(&mut read, 5).await;
+        assert!(reopened_s2["error"].is_null(), "v{protocol}: {reopened_s2}");
+        assert_eq!(
+            fast_value(&reopened_s2),
+            on_val,
+            "v{protocol}: {reopened_s2}"
         );
 
         send(
             &mut write,
-            json!({"jsonrpc":"2.0","id":4,"method":"session/new","params":new_with_fast()}),
+            json!({"jsonrpc":"2.0","id":6,"method":"session/new","params":new_with_fast_off()}),
         )
         .await;
         hang_seen_rx.await.unwrap();
         tokio::time::advance(Duration::from_secs(31)).await;
-        let timed_out_set = reply_unbounded(&mut read, 4).await;
-        assert!(
-            timed_out_set["error"].is_null(),
+        let timed_out_set = reply_unbounded(&mut read, 6).await;
+        assert_eq!(
+            timed_out_set["error"]["code"],
+            json!(-32001),
             "v{protocol}: {timed_out_set}"
         );
         assert_eq!(
-            fast_value(&timed_out_set),
-            off_val,
+            timed_out_set["error"]["message"],
+            json!("Timed out waiting for fast mode confirmation"),
             "v{protocol}: {timed_out_set}"
         );
+        assert_eq!(
+            timed_out_set["error"]["data"],
+            json!({"sessionId":"s-3"}),
+            "v{protocol}: {timed_out_set}"
+        );
+        send(
+            &mut write,
+            json!({"jsonrpc":"2.0","id":7,"method":"session/prompt","params":{"sessionId":"s-3","prompt":[{"type":"text","text":"must not run"}]}}),
+        )
+        .await;
+        let prompt_timed_out = reply_unbounded(&mut read, 7).await;
+        assert!(
+            prompt_timed_out["error"].is_object(),
+            "v{protocol}: {prompt_timed_out}"
+        );
+        s3_detached_rx.await.unwrap();
 
-        late_event_tx.send(()).unwrap();
-        let corrected = config_update_unbounded(&mut read).await;
-        assert_eq!(fast_value(&corrected), on_val, "v{protocol}: {corrected}");
+        send(
+            &mut write,
+            json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":new_with_fast_off()}),
+        )
+        .await;
+        late_hang_seen_rx.await.unwrap();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        let late_timed_out = reply_unbounded(&mut read, 8).await;
+        assert_eq!(
+            late_timed_out["error"]["code"],
+            json!(-32001),
+            "v{protocol}: {late_timed_out}"
+        );
+        assert_eq!(
+            late_timed_out["error"]["message"],
+            json!("Timed out waiting for fast mode confirmation"),
+            "v{protocol}: {late_timed_out}"
+        );
+        assert_eq!(
+            late_timed_out["error"]["data"],
+            json!({"sessionId":"s-4"}),
+            "v{protocol}: {late_timed_out}"
+        );
+        send(
+            &mut write,
+            json!({"jsonrpc":"2.0","id":9,"method":"session/prompt","params":{"sessionId":"s-4","prompt":[{"type":"text","text":"must not run"}]}}),
+        )
+        .await;
+        let prompt_late = reply_unbounded(&mut read, 9).await;
+        assert!(
+            prompt_late["error"].is_object(),
+            "v{protocol}: {prompt_late}"
+        );
+        s4_detached_rx.await.unwrap();
+
+        release_late_reply_tx.send(()).unwrap();
+        late_reply_sent_rx.await.unwrap();
+
+        send(
+            &mut write,
+            json!({"jsonrpc":"2.0","id":10,"method":"session/resume","params":resume_plain("s-4")}),
+        )
+        .await;
+        let reopened_plain = reply_unbounded(&mut read, 10).await;
+        assert!(
+            reopened_plain["error"].is_null(),
+            "v{protocol}: {reopened_plain}"
+        );
+        assert_eq!(
+            fast_value(&reopened_plain),
+            off_val,
+            "v{protocol}: {reopened_plain}"
+        );
+
+        if protocol == 2 {
+            send(
+                &mut write,
+                json!({"jsonrpc":"2.0","id":11,"method":"session/close","params":{"sessionId":"s-4"}}),
+            )
+            .await;
+            let closed = reply_unbounded(&mut read, 11).await;
+            assert!(closed["error"].is_null(), "v{protocol}: {closed}");
+        }
+        send(
+            &mut write,
+            json!({"jsonrpc":"2.0","id":12,"method":"session/resume","params":resume_with_fast_off("s-4")}),
+        )
+        .await;
+        let reopened_fast = reply_unbounded(&mut read, 12).await;
+        assert!(
+            reopened_fast["error"].is_null(),
+            "v{protocol}: {reopened_fast}"
+        );
+        assert_eq!(
+            fast_value(&reopened_fast),
+            off_val,
+            "v{protocol}: {reopened_fast}"
+        );
 
         let plain_new = if protocol == 2 {
             json!({"cwd":cwd})
@@ -3271,12 +3488,12 @@ async fn new_session_sets_fast_after_create_without_precheck_or_failing_on_error
         };
         send(
             &mut write,
-            json!({"jsonrpc":"2.0","id":5,"method":"session/new","params":plain_new}),
+            json!({"jsonrpc":"2.0","id":13,"method":"session/new","params":plain_new}),
         )
         .await;
-        let plain = reply_unbounded(&mut read, 5).await;
+        let plain = reply_unbounded(&mut read, 13).await;
         assert!(plain["error"].is_null(), "v{protocol}: {plain}");
-        assert_eq!(fast_value(&plain), off_val, "v{protocol}: {plain}");
+        assert_eq!(fast_value(&plain), on_val, "v{protocol}: {plain}");
 
         drop(read);
         let _ = write.shutdown().await;
@@ -4071,7 +4288,17 @@ async fn v1_reopen_with_fast_during_new_returns_busy_while_plain_reopen_coalesce
 
     release_update_tx.send(()).unwrap();
     let created = reply(&mut read, 2).await;
-    assert!(created["error"].is_null(), "{created}");
+    assert_eq!(created["error"]["code"], json!(-32001), "{created}");
+    assert_eq!(
+        created["error"]["message"],
+        json!("tier update failed"),
+        "{created}"
+    );
+    assert_eq!(
+        created["error"]["data"]["sessionId"],
+        json!("fast-new"),
+        "{created}"
+    );
     let fast_val = |msg: &Value| {
         msg["result"]["configOptions"]
             .as_array()
@@ -4081,7 +4308,6 @@ async fn v1_reopen_with_fast_during_new_returns_busy_while_plain_reopen_coalesce
             .unwrap()["currentValue"]
             .clone()
     };
-    assert_eq!(fast_val(&created), json!("on"), "{created}");
 
     send(
         &mut write,

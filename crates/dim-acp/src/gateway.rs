@@ -551,6 +551,31 @@ impl ExpectedConfig {
     }
 }
 
+const INITIAL_FAST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn with_session_id(mut error: Error, id: &str) -> Error {
+    if let Some(Value::Object(data)) = &mut error.data {
+        data.insert("sessionId".into(), json!(id));
+    } else {
+        error.data = Some(json!({"sessionId": id}));
+    }
+    error
+}
+
+fn is_unattached_native_error(error: &Error) -> bool {
+    error.data.as_ref().is_some_and(|data| {
+        matches!(
+            data["nativeAppError"].as_str(),
+            Some(
+                "session_config_mismatch"
+                    | "provider_route_conflict"
+                    | "provider_route_unavailable"
+                    | "provider_route_disabled"
+            )
+        )
+    })
+}
+
 pub(super) fn session_config_mismatch(field: &str) -> Error {
     Error::new(-32602, format!("Session configuration differs: {field}"))
         .data(json!({"code":"native_error","nativeAppError":"session_config_mismatch"}))
@@ -1933,20 +1958,44 @@ impl Gateway {
                 {
                     if matches!(kind, Preparation::New) {
                         let value = crate::config::ConfigValue::Boolean(expected);
-                        if let Ok(updated) = resume::step(prepared.config.clone().set(
-                            &rpc,
-                            &id,
-                            &prepared.branch,
-                            "fast",
-                            &value,
-                            crate::config::ConfigFormat::V2,
-                        ))
+                        let updated = match tokio::time::timeout(
+                            INITIAL_FAST_TIMEOUT,
+                            prepared.config.set(
+                                &rpc,
+                                &id,
+                                &prepared.branch,
+                                "fast",
+                                &value,
+                                crate::config::ConfigFormat::V2,
+                            ),
+                        )
                         .await
                         {
-                            prepared.config = updated.config;
-                            if let Some(through) = updated.model_through {
-                                prepared.model_through = prepared.model_through.max(through);
+                            Ok(Ok(updated)) => updated,
+                            Ok(Err(error)) => {
+                                if is_unattached_native_error(&error) {
+                                    let _ = rpc
+                                        .call(
+                                            "session.detach",
+                                            encode_native(SessionId { session_id: &id })?,
+                                        )
+                                        .await;
+                                }
+                                return Err(with_session_id(error, &id));
                             }
+                            Err(_) => {
+                                return Err(with_session_id(
+                                    Error::new(
+                                        -32001,
+                                        "Timed out waiting for fast mode confirmation",
+                                    ),
+                                    &id,
+                                ));
+                            }
+                        };
+                        prepared.config = updated.config;
+                        if let Some(through) = updated.model_through {
+                            prepared.model_through = prepared.model_through.max(through);
                         }
                     } else {
                         if !has_previous {
@@ -4448,11 +4497,7 @@ impl Gateway {
                         if loading.mcp_added {
                             let released = self.mcp.release(&id);
                             self.tasks.spawn(released);
-                            if let Some(Value::Object(data)) = &mut error.data {
-                                data.insert("sessionId".into(), json!(id));
-                            } else {
-                                error.data = Some(json!({"sessionId":id}));
-                            }
+                            error = with_session_id(error, &id);
                         }
                         if let Some(mut previous) = loading.previous {
                             previous.goal.owner = preparation;
@@ -4461,17 +4506,7 @@ impl Gateway {
                             self.apply_live_set(&id, loading.live);
                             self.goal_read(&id, None)?;
                         } else if error.code != agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
-                            && !error.data.as_ref().is_some_and(|data| {
-                                matches!(
-                                    data["nativeAppError"].as_str(),
-                                    Some(
-                                        "session_config_mismatch"
-                                            | "provider_route_conflict"
-                                            | "provider_route_unavailable"
-                                            | "provider_route_disabled"
-                                    )
-                                )
-                            })
+                            && !is_unattached_native_error(&error)
                         {
                             let rpc = self.rpc.clone();
                             let detached = id.clone();
