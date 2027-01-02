@@ -2442,7 +2442,6 @@ async fn delivering_48_runs_during_held_turn_checks_only_new_run_and_notifies_al
     }
 
     let delivery_queries = outcome_queries(&jobs);
-    eprintln!("DELIVER 48 runs during held turn: {delivery_queries} inputResult queries");
     assert!(
         delivery_queries <= 48 * 2,
         "delivering 48 runs during a held turn must check only the new run, got {delivery_queries} queries"
@@ -2579,6 +2578,166 @@ async fn branch_check_rechecks_when_turn_ends_during_pending_lookup_and_emits_on
     assert!(
         duplicate.is_err(),
         "rechecked branch pass must emit only one settled notification: {duplicate:?}"
+    );
+
+    drop(watcher);
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prune_after_snapshot_keeps_newly_delivered_owed_run_and_notifies_once() {
+    let home = home();
+    let script = Arc::new(Script::default());
+    script.hold("hold-prune-race");
+    let server = start(home.path(), script.clone()).await;
+    retention(home.path(), 0).await;
+
+    let mut watcher = connect(&server).await;
+    let mut client = connect(&server).await;
+    let jobs = server
+        .service::<dim_agent_scheduler::ScheduleJobs>()
+        .unwrap();
+    watcher
+        .typed::<Value>("schedule.subscribe", json!({}))
+        .await
+        .unwrap();
+
+    let sid_first = create_session_with(&mut client, home.path(), &["schedule"], true).await;
+    let sid_second = create_session_with(&mut client, home.path(), &["schedule"], true).await;
+    let live_first = server.agent().unwrap().get_session(&sid_first).unwrap();
+    let live_second = server.agent().unwrap().get_session(&sid_second).unwrap();
+
+    let job_first = save_session_job(
+        &mut client,
+        "prune-first",
+        &sid_first,
+        "main",
+        "queue",
+        "hold-prune-race-1",
+    )
+    .await;
+    let job_second = save_session_job(
+        &mut client,
+        "prune-second",
+        &sid_second,
+        "main",
+        "queue",
+        "hold-prune-race-2",
+    )
+    .await;
+    let dummy_job = save_session_job(
+        &mut client,
+        "prune-trigger",
+        &sid_first,
+        "main",
+        "queue",
+        "unused",
+    )
+    .await;
+
+    let before_first = signals(home.path()).retention();
+    let first_run = run_now(&mut client, &job_first).await;
+    script.wait_for_request("hold-prune-race-1").await;
+    loop {
+        let notice = next_schedule_changed(&mut watcher).await;
+        if notice["kind"] == "run"
+            && notice["run_id"] == first_run
+            && notice["state"] == "delivered"
+        {
+            assert_eq!(notice["outcome"]["status"], "pending", "{notice}");
+            break;
+        }
+    }
+    wait_outcome_checks_idle(&jobs).await;
+    retention(home.path(), before_first + 1).await;
+
+    let hold = holds(home.path()).hold_next_owed_prune();
+    let entered = hold.read.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let before_delete_prune = signals(home.path()).retention();
+    client
+        .typed::<Value>("schedule.delete", json!({"job_id": dummy_job}))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("retention paused after reading snapshot and before pruning owed");
+
+    let second_run = run_now(&mut client, &job_second).await;
+    script.wait_for_request("hold-prune-race-2").await;
+    let mut second_initial = Vec::new();
+    while second_initial.len() < 2 {
+        let notice = next_schedule_changed(&mut watcher).await;
+        if notice["kind"] == "run" && notice["run_id"] == second_run {
+            second_initial.push(notice);
+        }
+    }
+    assert_eq!(
+        second_initial[0]["state"], "delivering",
+        "{second_initial:?}"
+    );
+    assert_eq!(
+        second_initial[1]["state"], "delivered",
+        "{second_initial:?}"
+    );
+    assert_eq!(
+        second_initial[1]["outcome"]["status"], "pending",
+        "{second_initial:?}"
+    );
+    wait_outcome_checks_idle(&jobs).await;
+
+    hold.release();
+    retention(home.path(), before_delete_prune).await;
+
+    script.release();
+    live_first.idle("main").await.unwrap();
+    live_second.idle("main").await.unwrap();
+
+    let history = client
+        .typed::<Value>(
+            "schedule.history",
+            json!({"job_id": job_second, "limit": 10}),
+        )
+        .await
+        .unwrap();
+    let record = history["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["run_id"] == second_run)
+        .expect("newly delivered run record must remain in history");
+    assert_eq!(record["state"], "delivered", "{record}");
+    assert_eq!(record["outcome"]["status"], "completed", "{record}");
+
+    let settled = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notice = next_schedule_changed(&mut watcher).await;
+            if notice["kind"] == "run" && notice["run_id"] == second_run {
+                return notice;
+            }
+        }
+    })
+    .await
+    .expect("newly delivered run must still emit its settled schedule.changed notification");
+    assert_eq!(settled["state"], "delivered", "{settled}");
+    assert_eq!(settled["outcome"]["status"], "completed", "{settled}");
+    wait_outcome_checks_idle(&jobs).await;
+
+    let duplicate = tokio::time::timeout(Duration::from_millis(250), async {
+        loop {
+            let notice = next_schedule_changed(&mut watcher).await;
+            if notice["kind"] == "run" && notice["run_id"] == second_run {
+                return notice;
+            }
+        }
+    })
+    .await;
+    assert!(
+        duplicate.is_err(),
+        "newly delivered run must emit only one settled notification: {duplicate:?}"
     );
 
     drop(watcher);

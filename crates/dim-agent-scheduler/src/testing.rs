@@ -20,6 +20,7 @@ pub struct Holds {
     disable: Mutex<Option<Arc<DisableHold>>>,
     outcome_query: Mutex<Option<Arc<DisableHold>>>,
     outcome_query_after: Mutex<Option<Arc<DisableHold>>>,
+    owed_prune: Mutex<Option<Arc<DisableHold>>>,
     outcome_query_failures: AtomicUsize,
     retention: Mutex<Option<Arc<RetentionHold>>>,
     launch: Mutex<Option<Arc<Notify>>>,
@@ -108,6 +109,19 @@ impl Holds {
 
     pub(crate) async fn after_outcome_query(&self) {
         let hold = self.outcome_query_after.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.wait().await;
+        }
+    }
+
+    pub fn hold_next_owed_prune(&self) -> Arc<DisableHold> {
+        let hold = Arc::new(DisableHold::default());
+        *self.owed_prune.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub(crate) async fn before_owed_prune(&self) {
+        let hold = self.owed_prune.lock().unwrap().take();
         if let Some(hold) = hold {
             hold.wait().await;
         }

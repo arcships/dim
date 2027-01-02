@@ -668,14 +668,21 @@ async fn prune_once(shared: &Arc<Shared>) -> Result<bool, SchedulerError> {
             })
             .await?;
     }
-    let current = shared.store.state().await;
-    let live: HashSet<&str> = current.runs.iter().map(|run| run.run_id.as_str()).collect();
-    shared
-        .owed
-        .lock()
-        .unwrap()
-        .runs
-        .retain(|id, _| live.contains(id.as_str()));
+    let tracked: Vec<String> = shared.owed.lock().unwrap().runs.keys().cloned().collect();
+    if !tracked.is_empty() {
+        let current = shared.store.state().await;
+        #[cfg(feature = "testing")]
+        if let Some(holds) = &shared.holds {
+            holds.before_owed_prune().await;
+        }
+        let live: HashSet<&str> = current.runs.iter().map(|run| run.run_id.as_str()).collect();
+        let mut owed = shared.owed.lock().unwrap();
+        for id in tracked {
+            if !live.contains(id.as_str()) {
+                owed.runs.remove(&id);
+            }
+        }
+    }
     Ok(deleted.len() != deletions.len())
 }
 
