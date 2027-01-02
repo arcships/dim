@@ -138,7 +138,9 @@ async fn unsubscribed_receives_zero_traffic_and_unsubscribe_and_resubscribe_are_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn baseline_ordering_and_strictly_increasing_seq_across_job_and_run_transitions() {
     let home = home();
-    let server = start(home.path(), Arc::new(Script::default())).await;
+    let script = Arc::new(Script::default());
+    script.hold("Execute work.");
+    let server = start(home.path(), script.clone()).await;
     let mut watcher = connect(&server).await;
     let mut controller = connect(&server).await;
 
@@ -170,6 +172,7 @@ async fn baseline_ordering_and_strictly_increasing_seq_across_job_and_run_transi
 
     let done = settled(&mut controller, &job_id, &run_id).await;
     assert_eq!(done["state"], "delivered", "{done}");
+    assert_eq!(done["outcome"]["status"], "pending", "{done}");
 
     let mut frames = Vec::new();
     let mut last_seq = baseline;
@@ -189,6 +192,16 @@ async fn baseline_ordering_and_strictly_increasing_seq_across_job_and_run_transi
         }
     }
 
+    script.release();
+    let outcome_frame = next_schedule_changed(&mut watcher).await;
+    let outcome_seq = outcome_frame["seq"].as_u64().unwrap();
+    assert!(
+        outcome_seq > last_seq,
+        "outcome notification must strictly increase seq: previous={last_seq}, notice={outcome_frame}"
+    );
+    last_seq = outcome_seq;
+    frames.push(outcome_frame);
+
     assert!(
         frames.iter().any(|frame| frame["kind"] == "jobs"),
         "expected a jobs notification: {frames:?}"
@@ -199,13 +212,14 @@ async fn baseline_ordering_and_strictly_increasing_seq_across_job_and_run_transi
         .collect();
     assert_eq!(
         run_frames.len(),
-        2,
-        "expected delivering and delivered run transitions: {frames:?}"
+        3,
+        "expected delivering, delivered(pending), and delivered(completed) run transitions: {frames:?}"
     );
     assert_eq!(run_frames[0]["job_id"], json!(job_id));
     assert_eq!(run_frames[0]["run_id"], json!(run_id));
     assert_eq!(run_frames[0]["state"], json!("delivering"));
     assert_eq!(run_frames[0]["terminal"], json!(false));
+    assert!(run_frames[0].get("outcome").is_none());
     assert!(run_frames[0].get("session_id").is_none());
     assert!(run_frames[0].get("sessionId").is_none());
 
@@ -213,7 +227,17 @@ async fn baseline_ordering_and_strictly_increasing_seq_across_job_and_run_transi
     assert_eq!(run_frames[1]["run_id"], json!(run_id));
     assert_eq!(run_frames[1]["state"], json!("delivered"));
     assert_eq!(run_frames[1]["terminal"], json!(true));
+    assert_eq!(run_frames[1]["outcome"]["status"], json!("pending"));
     assert!(run_frames[1].get("session_id").is_none());
+
+    assert_eq!(run_frames[2]["job_id"], json!(job_id));
+    assert_eq!(run_frames[2]["run_id"], json!(run_id));
+    assert_eq!(run_frames[2]["state"], json!("delivered"));
+    assert_eq!(run_frames[2]["terminal"], json!(true));
+    assert_eq!(run_frames[2]["outcome"]["status"], json!("completed"));
+    assert!(run_frames[2]["outcome"]["turn_id"].is_string());
+    assert!(run_frames[2]["outcome"]["finished_at"].is_string());
+    assert!(run_frames[2].get("session_id").is_none());
 
     controller
         .typed::<Value>("schedule.delete", json!({"job_id": job_id}))

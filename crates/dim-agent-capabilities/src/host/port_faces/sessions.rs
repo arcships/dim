@@ -1,7 +1,9 @@
 use crate::host::port_faces::Empty;
 use crate::permission::PermissionState;
 use dim_agent_runtime::AgentError;
-use dim_agent_types::{AgentEvent, ModelId, PermissionPolicy, optional_non_null};
+use dim_agent_types::{
+    AgentEvent, ModelFailureKind, ModelId, PermissionPolicy, TurnOutcome, optional_non_null,
+};
 use rutis::Event;
 use rutis::host::BoxFuture;
 use rutis_bridge::session::caller_row;
@@ -232,6 +234,34 @@ pub struct ExistsReply {
 #[serde(rename_all = "camelCase")]
 pub struct DefaultBranchReply {
     pub default_branch_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InputResultRequest {
+    pub session_id: String,
+    pub branch_id: String,
+    pub input_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum InputResultReply {
+    #[serde(rename_all = "camelCase")]
+    Queued { input_id: String },
+    #[serde(rename_all = "camelCase")]
+    Withdrawn { input_id: String, at: u64 },
+    #[serde(rename_all = "camelCase")]
+    Running { input_id: String, turn_id: String },
+    #[serde(rename_all = "camelCase")]
+    Ended {
+        input_id: String,
+        turn_id: String,
+        at: u64,
+        outcome: TurnOutcome,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_kind: Option<ModelFailureKind>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -475,6 +505,10 @@ pub trait SessionsService: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<DefaultBranchReply, SessionsError>>;
     fn history(&self, request: HistoryRequest)
     -> BoxFuture<'_, Result<HistoryPage, SessionsError>>;
+    fn input_result(
+        &self,
+        request: InputResultRequest,
+    ) -> BoxFuture<'_, Result<InputResultReply, SessionsError>>;
     fn call(
         &self,
         request: CallRequest,
@@ -524,6 +558,13 @@ impl Sessions {
 
     pub async fn history(&self, request: HistoryRequest) -> Result<HistoryPage, SessionsError> {
         self.0.history(request).await
+    }
+
+    pub async fn input_result(
+        &self,
+        request: InputResultRequest,
+    ) -> Result<InputResultReply, SessionsError> {
+        self.0.input_result(request).await
     }
 
     pub async fn call(

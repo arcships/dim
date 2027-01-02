@@ -72,9 +72,9 @@ pub use sessions::SessionsTestBackend;
 #[cfg(feature = "testing")]
 pub use sessions::sessions_from_test_backend;
 pub use sessions::{
-    CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
-    LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionRef, SessionRequest,
-    Sessions, SessionsError, SessionsErrorKind,
+    CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, InputResultReply,
+    InputResultRequest, LaunchModelRequest, LaunchOrigin, LaunchReply, LaunchRequest,
+    SessionPermissions, SessionRef, SessionRequest, Sessions, SessionsError, SessionsErrorKind,
 };
 
 struct SessionCleanup {

@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 const STORE: &str = "scheduler";
 const ATTEMPTS: usize = 6;
 const OVERLAP: SignedDuration = SignedDuration::from_secs(300);
+pub(crate) const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Default, PartialEq)]
 pub(crate) struct State {
@@ -387,7 +388,7 @@ impl Store {
     }
 
     pub async fn refresh(&self) -> Result<Arc<State>, Error> {
-        tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::time::timeout(REFRESH_TIMEOUT, async {
             let page = retry(&self.stop, || async {
                 self.read(ReadRecords {
                     store: STORE.into(),

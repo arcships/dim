@@ -1,12 +1,279 @@
 use crate::{
+    host::port_faces::InputResultReply,
     methods::{Interruption, MethodDecl, RpcError, SessionMethods, params},
-    timeline_tree::TimelineTree,
+    timeline_tree::{TimelineTree, read::HistorySource},
 };
 use dim_agent_runtime::*;
+use dim_agent_types::{ModelFailureKind, TimelinePosition, TurnEndData, TurnOutcome};
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use rutis::{Ctx, Error};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{num::NonZeroU64, sync::Arc};
+
+fn field_in(path: &str, values: Vec<Value>) -> QueryFilter {
+    QueryFilter::In {
+        value: QueryOperand::Field { path: path.into() },
+        values,
+    }
+}
+
+fn single_row_query(
+    from: Option<TimelinePosition>,
+    through: Option<u64>,
+    filter: QueryFilter,
+    fields: &[&str],
+    pick: QueryPick,
+) -> TimelineQuery {
+    TimelineQuery {
+        scope: TimelineQueryScope::Branch,
+        from,
+        through,
+        include_publishing: false,
+        query: QuerySpec {
+            filter: Some(filter),
+            select: QuerySelect::Fields {
+                fields: fields.iter().map(|field| (*field).into()).collect(),
+            },
+            group_by: vec![],
+            pick: Some(pick),
+            order_by: vec![],
+        },
+        page: Some(QueryPage {
+            limit: NonZeroU64::MIN,
+            after: None,
+        }),
+    }
+}
+
+fn input_transition_query(
+    from: Option<TimelinePosition>,
+    through: Option<u64>,
+    input_id: &str,
+    fields: &[&str],
+) -> TimelineQuery {
+    single_row_query(
+        from,
+        through,
+        QueryFilter::And {
+            conditions: vec![
+                field_in(
+                    "kind",
+                    vec![json!("input/consumed"), json!("input/deleted")],
+                ),
+                field_in("data.input_id", vec![json!(input_id)]),
+            ],
+        },
+        fields,
+        QueryPick::First,
+    )
+}
+
+fn turn_start_before_query(through: u64) -> TimelineQuery {
+    single_row_query(
+        None,
+        Some(through),
+        field_in("kind", vec![json!("turn/start")]),
+        &["data.turn_id"],
+        QueryPick::Last,
+    )
+}
+
+fn expect_rows(output: QueryOutput, context: &str) -> Result<Vec<QueryRow>> {
+    match output {
+        QueryOutput::Rows { rows } => Ok(rows),
+        _ => Err(AgentError::fault(
+            "InputResult",
+            format!("{context}: expected row output"),
+        )),
+    }
+}
+
+fn row_value<'a>(values: &'a [QueryValue], index: usize, field: &str) -> Result<&'a Value> {
+    match values.get(index) {
+        Some(QueryValue::Value { value }) => Ok(value),
+        _ => Err(AgentError::fault(
+            "InputResult",
+            format!("missing or absent {field}"),
+        )),
+    }
+}
+
+fn row_u64(values: &[QueryValue], index: usize, field: &str) -> Result<u64> {
+    row_value(values, index, field)?
+        .as_u64()
+        .ok_or_else(|| AgentError::fault("InputResult", format!("invalid u64 for {field}")))
+}
+
+fn row_str<'a>(values: &'a [QueryValue], index: usize, field: &str) -> Result<&'a str> {
+    row_value(values, index, field)?
+        .as_str()
+        .ok_or_else(|| AgentError::fault("InputResult", format!("invalid string for {field}")))
+}
+
+pub async fn input_result(
+    source: HistorySource<'_>,
+    branch: &str,
+    input_id: &str,
+) -> Result<InputResultReply> {
+    if input_id.is_empty() {
+        return Err(AgentError::InvalidInput("inputId must not be empty".into()));
+    }
+    let locate = source
+        .read(
+            branch,
+            single_row_query(
+                None,
+                None,
+                QueryFilter::And {
+                    conditions: vec![
+                        field_in("kind", vec![json!("input/message")]),
+                        field_in("id", vec![json!(input_id)]),
+                    ],
+                },
+                &["position.sequence"],
+                QueryPick::First,
+            ),
+        )
+        .await?;
+    let through = locate.through;
+    let rows = expect_rows(locate.result, "input/message")?;
+    let Some(row) = rows.first() else {
+        return Err(AgentError::InvalidInput(format!(
+            "input {input_id} not found on branch {branch}"
+        )));
+    };
+    let mut from_seq = row_u64(&row.values, 0, "input/message position.sequence")?;
+    let mut current_id = input_id.to_owned();
+
+    let consumed_seq = loop {
+        let reply = source
+            .read(
+                branch,
+                input_transition_query(
+                    Some(TimelinePosition {
+                        branch_id: branch.to_owned(),
+                        sequence: from_seq,
+                    }),
+                    Some(through),
+                    &current_id,
+                    &["kind", "position.sequence", "create_at"],
+                ),
+            )
+            .await?;
+        let rows = expect_rows(reply.result, "input transition")?;
+        let Some(row) = rows.first() else {
+            return Ok(InputResultReply::Queued {
+                input_id: current_id,
+            });
+        };
+        let kind = row_str(&row.values, 0, "input transition kind")?;
+        let seq = row_u64(&row.values, 1, "input transition position.sequence")?;
+        if kind == "input/deleted" {
+            let mut links = super::input_queue::history_replacements(source, branch, seq).await?;
+            if let Some(next_id) = links.remove(&seq) {
+                current_id = next_id;
+                from_seq = seq;
+                continue;
+            }
+            let at = row_u64(&row.values, 2, "input/deleted create_at")?;
+            return Ok(InputResultReply::Withdrawn {
+                input_id: current_id,
+                at,
+            });
+        }
+        if kind != "input/consumed" {
+            return Err(AgentError::fault(
+                "InputResult",
+                format!("unexpected input transition kind {kind}"),
+            ));
+        }
+        break seq;
+    };
+
+    let started = source
+        .read(branch, turn_start_before_query(consumed_seq))
+        .await?;
+    let rows = expect_rows(started.result, "turn/start")?;
+    let Some(row) = rows.first() else {
+        return Err(AgentError::InvalidInput(format!(
+            "input {current_id} was not consumed within a turn"
+        )));
+    };
+    let turn_id = row_str(&row.values, 0, "turn/start data.turn_id")?.to_owned();
+
+    let ended = source
+        .read(
+            branch,
+            single_row_query(
+                None,
+                Some(through),
+                QueryFilter::And {
+                    conditions: vec![
+                        field_in("kind", vec![json!("turn/end")]),
+                        field_in("data.turn_id", vec![json!(&turn_id)]),
+                    ],
+                },
+                &["position.sequence", "data", "create_at"],
+                QueryPick::Last,
+            ),
+        )
+        .await?;
+    let mut rows = expect_rows(ended.result, "turn/end")?;
+    let Some(row) = rows.pop() else {
+        return Ok(InputResultReply::Running {
+            input_id: current_id,
+            turn_id,
+        });
+    };
+    let end_seq = row_u64(&row.values, 0, "turn/end position.sequence")?;
+    if end_seq <= consumed_seq {
+        return Err(AgentError::InvalidInput(format!(
+            "input {current_id} was not consumed within a turn"
+        )));
+    }
+    let at = row_u64(&row.values, 2, "turn/end create_at")?;
+    let data = row_value(&row.values, 1, "turn/end data")?.clone();
+    let TurnEndData { turn_id, outcome } = serde_json::from_value(data).map_err(|error| {
+        AgentError::fault("InputResult", format!("invalid turn/end data: {error}"))
+    })?;
+    let failure_kind = if let TurnOutcome::Failed { error } = &outcome {
+        let model_end = source
+            .read(
+                branch,
+                single_row_query(
+                    None,
+                    Some(through),
+                    QueryFilter::And {
+                        conditions: vec![
+                            field_in("kind", vec![json!("step/model-output-end")]),
+                            field_in("data.turn_id", vec![json!(&turn_id)]),
+                        ],
+                    },
+                    &["data.status", "data.error", "data.failure.kind"],
+                    QueryPick::Last,
+                ),
+            )
+            .await?;
+        let rows = expect_rows(model_end.result, "step/model-output-end")?;
+        rows.first().and_then(|row| {
+            (row_str(&row.values, 0, "status").ok()? == "failed"
+                && row_str(&row.values, 1, "error").unwrap_or("") == error)
+                .then(|| row_value(&row.values, 2, "failure").ok())
+                .flatten()
+                .and_then(|value| serde_json::from_value::<ModelFailureKind>(value.clone()).ok())
+        })
+    } else {
+        None
+    };
+
+    Ok(InputResultReply::Ended {
+        input_id: current_id,
+        turn_id,
+        at,
+        outcome,
+        failure_kind,
+    })
+}
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -73,46 +340,15 @@ impl DynPlugin for LoopMethodsPlugin {
                     let mut through = p.through;
                     let mut turn_id = p.turn_id.clone();
                     if let Some(input_id) = &p.input_id {
-                        let mut consumed = TimelineQuery {
-                            scope: TimelineQueryScope::Branch,
-                            from: None,
+                        let consumed = input_transition_query(
+                            None,
                             through,
-                            include_publishing: false,
-                            query: QuerySpec {
-                                filter: Some(QueryFilter::And {
-                                    conditions: vec![
-                                        QueryFilter::In {
-                                            value: QueryOperand::Field {
-                                                path: "kind".into(),
-                                            },
-                                            values: vec![
-                                                json!("input/consumed"),
-                                                json!("input/deleted"),
-                                            ],
-                                        },
-                                        QueryFilter::In {
-                                            value: QueryOperand::Field {
-                                                path: "data.input_id".into(),
-                                            },
-                                            values: vec![json!(input_id)],
-                                        },
-                                    ],
-                                }),
-                                select: QuerySelect::Fields {
-                                    fields: vec!["kind".into(), "position.sequence".into()],
-                                },
-                                group_by: vec![],
-                                pick: Some(QueryPick::First),
-                                order_by: vec![],
-                            },
-                            page: Some(QueryPage {
-                                limit: NonZeroU64::MIN,
-                                after: None,
-                            }),
-                        };
+                            input_id,
+                            &["kind", "position.sequence"],
+                        );
                         let found = tokio::select! {
                             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                            result = tree.read(p.branch_id.clone(), consumed.clone()) => result?,
+                            result = tree.read(p.branch_id.clone(), consumed) => result?,
                         };
                         through = Some(found.through);
                         let QueryOutput::Rows { rows } = found.result else {
@@ -150,21 +386,14 @@ impl DynPlugin for LoopMethodsPlugin {
                                 replaced_by: links.remove(&deleted),
                             });
                         }
-                        consumed.through =
-                            Some(position.as_u64().expect("consumed input sequence"));
-                        consumed.query.filter = Some(QueryFilter::In {
-                            value: QueryOperand::Field {
-                                path: "kind".into(),
-                            },
-                            values: vec![json!("turn/start")],
-                        });
-                        consumed.query.select = QuerySelect::Fields {
-                            fields: vec!["data.turn_id".into()],
-                        };
-                        consumed.query.pick = Some(QueryPick::Last);
                         let opened = tokio::select! {
                             _ = cancel.cancelled() => return Err(RpcError::interrupted()),
-                            result = tree.read(p.branch_id.clone(), consumed) => result?,
+                            result = tree.read(
+                                p.branch_id.clone(),
+                                turn_start_before_query(
+                                    position.as_u64().expect("consumed input sequence"),
+                                ),
+                            ) => result?,
                         };
                         let QueryOutput::Rows { rows } = opened.result else {
                             unreachable!("input turn identity")

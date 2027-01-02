@@ -365,6 +365,9 @@ enum MockTurnBehavior {
         turn_started: Arc<Notify>,
         release_turn: Arc<Notify>,
     },
+    Fail {
+        message: String,
+    },
     ReturnEarlyWithOutstandingApproval {
         allow_return: Arc<Notify>,
         prompt_done: Arc<Notify>,
@@ -829,6 +832,9 @@ async fn run_mock_turn(
                 outcome: TurnOutcome::Completed,
                 resume_token,
             })
+        }
+        MockTurnBehavior::Fail { message } => {
+            Err(bridge_err(ExternalAgentError::ProcessFailed { message }))
         }
         MockTurnBehavior::SimpleText { text, resume_token } => {
             let _: CommitBatchReply = call_service(
@@ -8194,6 +8200,330 @@ async fn external_agent_configured_model_mode_restores_across_restart_and_prefli
         .join()
         .await
         .expect("restarted configured server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduled_run_outcomes_for_external_agent_sessions() {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-sched-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private dir permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-sched-")
+        .tempdir()
+        .expect("temp dir");
+    let home = dir.path().join("home");
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(home.join("scheduler")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let start_with_scheduler = |home: &std::path::Path, work_dir: &std::path::Path| {
+        let home = home.to_path_buf();
+        let work_dir = work_dir.to_path_buf();
+        async move {
+            let mut builder = AgentBuilder::new(AgentConfig::default());
+            defaults::install(&mut builder);
+            defaults::mock_model_hosts(&mut builder);
+            defaults::tool_host(&mut builder, Arc::new(MockTools));
+            dim_agent_scheduler::install(&mut builder);
+            let mut config = ServerConfig {
+                database_path: Some(home.join("dimcode.sqlite")),
+                product_home: Some(home.clone()),
+                file_roots: vec![work_dir],
+                ..Default::default()
+            };
+            #[cfg(unix)]
+            {
+                config.unix_path = Some(home.join("dim.sock"));
+            }
+            #[cfg(windows)]
+            {
+                config.pipe_name =
+                    Some(format!(r"\\.\pipe\dim-ext-sched-{}", uuid::Uuid::new_v4()));
+            }
+            serve(builder, config).await.expect("server start")
+        }
+    };
+
+    async fn wait_outcome(client: &mut RpcClient, job_id: &str, run_id: &str) -> Value {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let reply = client
+                .rpc("schedule.history", json!({"job_id": job_id}))
+                .await;
+            assert_ok(&reply);
+            if let Some(run) = reply["result"]["runs"]
+                .as_array()
+                .and_then(|runs| runs.iter().find(|run| run["run_id"] == run_id))
+                && run["state"] == "delivered"
+                && run["outcome"]["status"]
+                    .as_str()
+                    .is_some_and(|status| status != "pending")
+            {
+                return run.clone();
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for external agent run outcome: {reply}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    let server = start_with_scheduler(&home, &work_dir).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let state = MockDriverState::new(
+        "antigravity",
+        MockTurnBehavior::SimpleText {
+            text: "ext-ok".into(),
+            resume_token: Some("tok-1".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@antigravity".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:antigravity", true).await;
+
+    let sid = create_attached_session(&mut client, &work_dir, Some("external:antigravity")).await;
+
+    let saved_ok = client
+        .rpc(
+            "schedule.save",
+            json!({"job": {
+                "name": "ext-complete",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "run ok",
+                "target": {"kind": "session", "session_id": sid, "branch_id": "main"}
+            }}),
+        )
+        .await;
+    assert_ok(&saved_ok);
+    let ok_job = saved_ok["result"]["job"]["id"].as_str().unwrap().to_owned();
+    let ok_accept = client
+        .rpc("schedule.run_now", json!({"job_id": ok_job}))
+        .await;
+    assert_ok(&ok_accept);
+    let ok_run = ok_accept["result"]["run_id"].as_str().unwrap().to_owned();
+    let ok_done = wait_outcome(&mut client, &ok_job, &ok_run).await;
+    assert_eq!(ok_done["outcome"]["status"], "completed", "{ok_done}");
+    assert!(ok_done["outcome"]["turn_id"].is_string(), "{ok_done}");
+
+    state.set_behavior(MockTurnBehavior::Fail {
+        message: "driver process failed".into(),
+    });
+    let saved_fail = client
+        .rpc(
+            "schedule.save",
+            json!({"job": {
+                "name": "ext-fail",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "run fail",
+                "target": {"kind": "session", "session_id": sid, "branch_id": "main"}
+            }}),
+        )
+        .await;
+    assert_ok(&saved_fail);
+    let fail_job = saved_fail["result"]["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let fail_accept = client
+        .rpc("schedule.run_now", json!({"job_id": fail_job}))
+        .await;
+    assert_ok(&fail_accept);
+    let fail_run = fail_accept["result"]["run_id"].as_str().unwrap().to_owned();
+    let fail_done = wait_outcome(&mut client, &fail_job, &fail_run).await;
+    assert_eq!(fail_done["outcome"]["status"], "failed", "{fail_done}");
+    assert_eq!(
+        fail_done["outcome"]["reason_code"], "unknown",
+        "{fail_done}"
+    );
+
+    let turn_started = Arc::new(Notify::new());
+    let release_turn = Arc::new(Notify::new());
+    state.set_behavior(MockTurnBehavior::HoldTurnOpen {
+        turn_started: turn_started.clone(),
+        release_turn: release_turn.clone(),
+    });
+    let saved_restart = client
+        .rpc(
+            "schedule.save",
+            json!({"job": {
+                "name": "ext-restart",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "run interrupted by restart",
+                "target": {"kind": "session", "session_id": sid, "branch_id": "main"}
+            }}),
+        )
+        .await;
+    assert_ok(&saved_restart);
+    let restart_job = saved_restart["result"]["job"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let started = turn_started.notified();
+    tokio::pin!(started);
+    started.as_mut().enable();
+    let restart_accept = client
+        .rpc("schedule.run_now", json!({"job_id": restart_job}))
+        .await;
+    assert_ok(&restart_accept);
+    let restart_run = restart_accept["result"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    tokio::time::timeout(Duration::from_secs(15), started)
+        .await
+        .expect("external turn started");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let history = client
+            .rpc("schedule.history", json!({"job_id": restart_job}))
+            .await;
+        assert_ok(&history);
+        if history["result"]["runs"][0]["state"] == "delivered" {
+            assert_eq!(history["result"]["runs"][0]["outcome"]["status"], "pending");
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let crashed_home = dir.path().join("crashed-home");
+    std::fs::create_dir_all(crashed_home.join("scheduler")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&crashed_home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    {
+        let src = rusqlite::Connection::open(home.join("dimcode.sqlite")).unwrap();
+        let mut dst = rusqlite::Connection::open(crashed_home.join("dimcode.sqlite")).unwrap();
+        let backup = rusqlite::backup::Backup::new(&src, &mut dst).unwrap();
+        backup
+            .run_to_completion(100, Duration::from_millis(10), None)
+            .unwrap();
+    }
+
+    release_turn.notify_waiters();
+    drop(client);
+    server.shutdown();
+    server.join().await.expect("first server shutdown");
+
+    let restarted = start_with_scheduler(&crashed_home, &work_dir).await;
+    let mut client = RpcClient::connect_local(&restarted).await;
+
+    let ok_disconnected = client
+        .rpc("schedule.history", json!({"job_id": ok_job}))
+        .await;
+    assert_ok(&ok_disconnected);
+    assert_eq!(
+        ok_disconnected["result"]["runs"][0]["outcome"]["status"], "completed",
+        "outcome is readable even while external driver is disconnected: {ok_disconnected}"
+    );
+    let ok_input_id = ok_disconnected["result"]["runs"][0]["input_event_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sessions = restarted.root().get::<dim_app_server::Sessions>().unwrap();
+    let native_ext = sessions
+        .input_result(dim_app_server::InputResultRequest {
+            session_id: sid.clone(),
+            branch_id: "main".into(),
+            input_id: ok_input_id.clone(),
+        })
+        .await
+        .unwrap();
+    let wire_ext: Value = call_service(
+        restarted.root(),
+        "sessions",
+        "inputResult",
+        (json!({
+            "sessionId": sid,
+            "branchId": "main",
+            "inputId": ok_input_id,
+        }),),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serde_json::to_value(&native_ext).unwrap(), wire_ext);
+    assert!(
+        matches!(
+            native_ext,
+            dim_app_server::InputResultReply::Ended {
+                outcome: dim_agent_types::TurnOutcome::Completed { .. },
+                ..
+            }
+        ),
+        "{native_ext:?}"
+    );
+    let fail_disconnected = client
+        .rpc("schedule.history", json!({"job_id": fail_job}))
+        .await;
+    assert_ok(&fail_disconnected);
+    assert_eq!(
+        fail_disconnected["result"]["runs"][0]["outcome"]["status"], "failed",
+        "{fail_disconnected}"
+    );
+
+    let state2 = MockDriverState::new(
+        "antigravity",
+        MockTurnBehavior::SimpleText {
+            text: "ext-after-restart".into(),
+            resume_token: Some("tok-2".into()),
+        },
+    );
+    let _plugin2 = restarted.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@antigravity".into(),
+        state: state2,
+    });
+    wait_for_agent(&mut client, "external:antigravity", true).await;
+
+    assert!(
+        restarted.agent().unwrap().get_session(&sid).is_none(),
+        "restarted server must not open unloaded external session"
+    );
+    let before_open = client
+        .rpc("schedule.history", json!({"job_id": restart_job}))
+        .await;
+    assert_ok(&before_open);
+    assert_eq!(
+        before_open["result"]["runs"][0]["outcome"]["status"], "pending",
+        "{before_open}"
+    );
+
+    let reopened = client
+        .rpc("session.attach", json!({ "sessionId": sid }))
+        .await;
+    assert_ok(&reopened);
+    let restart_done = wait_outcome(&mut client, &restart_job, &restart_run).await;
+    assert_eq!(
+        restart_done["outcome"]["status"], "interrupted",
+        "{restart_done}"
+    );
+    assert!(
+        restart_done["outcome"]["turn_id"].is_string(),
+        "{restart_done}"
+    );
+
+    drop(client);
+    restarted.shutdown();
+    restarted.join().await.expect("restarted server shutdown");
 }
 
 #[cfg(unix)]

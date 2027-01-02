@@ -23,9 +23,10 @@ pub(crate) mod web;
 
 use agents::{AgentIndex, AgentsPlugin};
 pub use agents::{
-    CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
-    LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions, SessionRef,
-    SessionRequest, Sessions, SessionsError, SessionsErrorKind,
+    CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, InputResultReply,
+    InputResultRequest, LaunchModelRequest, LaunchOrigin, LaunchReply, LaunchRequest,
+    SessionDeleted, SessionPermissions, SessionRef, SessionRequest, Sessions, SessionsError,
+    SessionsErrorKind,
 };
 #[cfg(feature = "testing")]
 pub use agents::{SessionsTestBackend, sessions_from_test_backend};

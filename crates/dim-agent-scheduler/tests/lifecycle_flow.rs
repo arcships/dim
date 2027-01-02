@@ -335,6 +335,8 @@ async fn a_delivered_launch_is_not_tracked_and_an_unload_leaves_it_as_written() 
     let delivered = settled(&mut client, &job_id, &run_id).await;
     assert_eq!(delivered["state"], "delivered", "{delivered}");
     assert!(delivered["input_event_id"].is_string(), "{delivered}");
+    assert_eq!(delivered["outcome"]["status"], "pending", "{delivered}");
+    model.wait_for_request("Hold this run.").await;
 
     drop(client);
     server.shutdown();
@@ -344,16 +346,23 @@ async fn a_delivered_launch_is_not_tracked_and_an_unload_leaves_it_as_written() 
         .iter()
         .find(|run| run["run_id"] == run_id.as_str())
         .unwrap();
+    let mut delivery_before = delivered.clone();
+    delivery_before.as_object_mut().unwrap().remove("outcome");
     assert_eq!(
-        run, &delivered,
-        "nothing settles a delivered launch after the fact"
+        run, &delivery_before,
+        "stored delivery record has no outcome field and stays unchanged across shutdown"
     );
 
     model.release();
     let server = start(home.path(), Arc::new(Script::default())).await;
     let mut client = connect(&server).await;
     let resumed = settled(&mut client, &job_id, &run_id).await;
-    assert_eq!(resumed, delivered, "{resumed}");
+    assert_eq!(resumed["outcome"]["status"], "interrupted", "{resumed}");
+    assert!(resumed["outcome"]["turn_id"].is_string(), "{resumed}");
+    assert!(resumed["outcome"]["finished_at"].is_string(), "{resumed}");
+    let mut delivery_after = resumed.clone();
+    delivery_after.as_object_mut().unwrap().remove("outcome");
+    assert_eq!(delivery_after, delivery_before, "{resumed}");
 
     drop(client);
     server.shutdown();

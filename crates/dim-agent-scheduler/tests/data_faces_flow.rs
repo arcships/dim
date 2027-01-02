@@ -291,6 +291,92 @@ async fn the_schedule_jobs_face_answers_the_native_operations_over_a_bridge() {
     assert_eq!(history, serde_json::to_value(&native_history).unwrap());
     assert_eq!(native_history.runs.len(), 1, "{history}");
 
+    let live_session = rig
+        .server
+        .agent()
+        .unwrap()
+        .create_session(
+            dim_agent_runtime::SessionConfig {
+                cwd: rig._home.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    let live_sid = live_session.id().to_owned();
+    let outcome_job = rig
+        .call(
+            "scheduleJobs",
+            "create",
+            json!({
+                "caller": {"sessionId": live_sid, "branchId": "main"},
+                "name": "outcome parity job",
+                "schedule": {"at": "2030-01-01T00:00:00Z"},
+                "prompt": "complete for parity",
+            }),
+        )
+        .await;
+    let outcome_job_id = outcome_job["job"]["id"].as_str().unwrap().to_owned();
+    let outcome_run = rig
+        .call("scheduleJobs", "runNow", json!({"jobId": outcome_job_id}))
+        .await;
+    let outcome_run_id = outcome_run["run_id"].as_str().unwrap().to_owned();
+    let done = crate::support::run_where(&mut control, &outcome_job_id, &outcome_run_id, |run| {
+        run["state"] == "delivered" && run["outcome"]["status"] == "completed"
+    })
+    .await;
+    assert_eq!(done["outcome"]["status"], "completed", "{done}");
+
+    let wire_list_with_outcome = rig.call_read("scheduleJobs", "list", json!({})).await;
+    let native_list_with_outcome = rig
+        .require_jobs()
+        .list(JobListRequest::default(), cancelled_on(&never))
+        .await
+        .unwrap();
+    assert_eq!(
+        wire_list_with_outcome,
+        serde_json::to_value(&native_list_with_outcome).unwrap()
+    );
+    let parity_item = wire_list_with_outcome["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == outcome_job_id)
+        .unwrap();
+    assert_eq!(
+        parity_item["last_run"]["outcome"]["status"], "completed",
+        "{parity_item}"
+    );
+
+    let wire_history_with_outcome = rig
+        .call_read("scheduleJobs", "history", json!({"jobId": outcome_job_id}))
+        .await;
+    let native_history_with_outcome = rig
+        .require_jobs()
+        .history(
+            JobHistoryRequest {
+                job_id: outcome_job_id.clone(),
+                limit: None,
+            },
+            cancelled_on(&never),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        wire_history_with_outcome,
+        serde_json::to_value(&native_history_with_outcome).unwrap()
+    );
+    assert_eq!(
+        wire_history_with_outcome["runs"][0]["outcome"]["status"], "completed",
+        "{wire_history_with_outcome}"
+    );
+
+    let _ = rig
+        .call("scheduleJobs", "delete", json!({"jobId": outcome_job_id}))
+        .await;
+    drop(live_session);
+
     let removed = rig
         .call("scheduleJobs", "delete", json!({"jobId":id}))
         .await;

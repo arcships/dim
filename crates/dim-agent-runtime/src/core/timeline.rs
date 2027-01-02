@@ -1075,7 +1075,7 @@ impl Timeline {
                     return Err(error);
                 }
                 if closed {
-                    return Err(AgentError::Closed("timeline closed".into()).into());
+                    return Err(AgentError::Closed(crate::TIMELINE_CLOSED.into()).into());
                 }
             }
             if changed.changed().await.is_err() {

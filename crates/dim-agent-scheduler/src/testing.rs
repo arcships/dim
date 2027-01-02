@@ -18,6 +18,10 @@ const BOUND: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct Holds {
     disable: Mutex<Option<Arc<DisableHold>>>,
+    outcome_query: Mutex<Option<Arc<DisableHold>>>,
+    outcome_query_after: Mutex<Option<Arc<DisableHold>>>,
+    owed_prune: Mutex<Option<Arc<DisableHold>>>,
+    outcome_query_failures: AtomicUsize,
     retention: Mutex<Option<Arc<RetentionHold>>>,
     launch: Mutex<Option<Arc<Notify>>>,
     fail_release: AtomicBool,
@@ -82,6 +86,57 @@ impl Holds {
         let hold = Arc::new(DisableHold::default());
         *self.disable.lock().unwrap() = Some(hold.clone());
         hold
+    }
+
+    pub fn hold_next_outcome_query(&self) -> Arc<DisableHold> {
+        let hold = Arc::new(DisableHold::default());
+        *self.outcome_query.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub(crate) async fn before_outcome_query(&self) {
+        let hold = self.outcome_query.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.wait().await;
+        }
+    }
+
+    pub fn hold_next_after_outcome_query(&self) -> Arc<DisableHold> {
+        let hold = Arc::new(DisableHold::default());
+        *self.outcome_query_after.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub(crate) async fn after_outcome_query(&self) {
+        let hold = self.outcome_query_after.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.wait().await;
+        }
+    }
+
+    pub fn hold_next_owed_prune(&self) -> Arc<DisableHold> {
+        let hold = Arc::new(DisableHold::default());
+        *self.owed_prune.lock().unwrap() = Some(hold.clone());
+        hold
+    }
+
+    pub(crate) async fn before_owed_prune(&self) {
+        let hold = self.owed_prune.lock().unwrap().take();
+        if let Some(hold) = hold {
+            hold.wait().await;
+        }
+    }
+
+    pub fn fail_outcome_queries(&self, count: usize) {
+        self.outcome_query_failures.store(count, Ordering::SeqCst);
+    }
+
+    pub(crate) fn take_outcome_query_failure(&self) -> bool {
+        self.outcome_query_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
     }
 
     pub fn fail_next_release(&self) {
@@ -394,6 +449,27 @@ pub async fn refresh(jobs: &crate::ScheduleJobs) {
 
 pub fn record_calls(jobs: &crate::ScheduleJobs) -> usize {
     scheduler_for_test(jobs).store.calls.load(Ordering::Relaxed)
+}
+
+pub fn outcome_queries(jobs: &crate::ScheduleJobs) -> usize {
+    scheduler_for_test(jobs)
+        .outcome_queries
+        .load(Ordering::Relaxed)
+}
+
+pub fn reset_outcome_queries(jobs: &crate::ScheduleJobs) {
+    scheduler_for_test(jobs)
+        .outcome_queries
+        .store(0, Ordering::Relaxed);
+}
+
+pub async fn wait_outcome_checks_idle(jobs: &crate::ScheduleJobs) {
+    let mut active = scheduler_for_test(jobs).active_outcome_checks.subscribe();
+    tokio::time::timeout(BOUND, async {
+        let _ = active.wait_for(|count| *count == 0).await;
+    })
+    .await
+    .expect("background outcome checks become idle");
 }
 
 pub fn hold_loop_input(jobs: &crate::ScheduleJobs) -> Arc<Notify> {

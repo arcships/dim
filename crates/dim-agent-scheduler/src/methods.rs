@@ -4,7 +4,10 @@ use crate::{
         Job, JobView, MAX_TOOL_JOBS_PER_SESSION, Mode, Origin, Schedule, Target, canonical_instant,
     },
     loops::{Lookup, LoopView, Loops, wire_loop},
-    runs::{self, Delivery, DeliveryState, SchedulerError, SessionOrigin, stamp},
+    outcome::OutcomeObserver,
+    runs::{
+        self, Delivery, DeliveryState, RunOutcome, RunView, SchedulerError, SessionOrigin, stamp,
+    },
 };
 use dim_agent_capabilities::methods::{
     Caller as RpcCaller, Handler, Interruption, MethodCall, MethodDecl, NotifyError, RpcError,
@@ -16,7 +19,8 @@ use dim_agent_capabilities::{
     settings::Settings,
 };
 use dim_agent_runtime::{
-    CancelledFn, Names, PartRegistry, PartScope, cancelled_on, read_until_cancelled,
+    CancelledFn, Names, PartRegistration, PartRegistry, PartScope, cancelled_on,
+    read_until_cancelled,
 };
 use dim_agent_types::{InputMode, ModelId, PermissionPreset};
 use jiff::{SignedDuration, Timestamp};
@@ -63,6 +67,8 @@ enum ScheduleChanged<'a> {
         run_id: &'a str,
         state: DeliveryState,
         terminal: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        outcome: Option<&'a RunOutcome>,
     },
     Reset {
         seq: u64,
@@ -414,7 +420,12 @@ impl DynPlugin for SchedulerPlugin {
                     stop: apply_ctx.cancellation_token(),
                     tasks: TaskTracker::new(),
                     retention: Default::default(),
+                    owed: Mutex::default(),
                     subscribers: Mutex::default(),
+                    #[cfg(feature = "testing")]
+                    outcome_queries: Default::default(),
+                    #[cfg(feature = "testing")]
+                    active_outcome_checks: tokio::sync::watch::channel(0).0,
                     #[cfg(feature = "testing")]
                     holds: testing.as_ref().map(|testing| testing.holds.clone()),
                     #[cfg(feature = "testing")]
@@ -435,6 +446,8 @@ impl DynPlugin for SchedulerPlugin {
                     shared: shared.clone(),
                 });
                 apply_ctx.provide_as::<crate::loops::Loops>(loops.clone())?;
+                apply_ctx
+                    .provide_as::<OutcomeObserver>(Arc::new(OutcomeObserver(shared.clone())))?;
                 ManagementMethods::register_handler(
                     &methods,
                     &apply_ctx,
@@ -519,6 +532,12 @@ impl DynPlugin for SchedulerPlugin {
                             texts.description.clone(),
                         )?)))
                     },
+                )?;
+                parts.register(
+                    &apply_ctx,
+                    PartRegistration::TimelineRecoverableBranch,
+                    "SchedulerBranch",
+                    move |mount| Ok(Some(Box::new(crate::SchedulerBranch::new(mount.names)?))),
                 )?;
                 let timer = shared.clone();
                 shared.spawn(async move {
@@ -605,7 +624,12 @@ pub(crate) struct Shared {
     pub(crate) stop: CancellationToken,
     pub(crate) tasks: TaskTracker,
     pub(crate) retention: std::sync::atomic::AtomicBool,
+    pub(crate) owed: Mutex<crate::outcome::OwedState>,
     subscribers: Mutex<SubscriberState>,
+    #[cfg(feature = "testing")]
+    pub(crate) outcome_queries: std::sync::atomic::AtomicUsize,
+    #[cfg(feature = "testing")]
+    pub(crate) active_outcome_checks: tokio::sync::watch::Sender<usize>,
     #[cfg(feature = "testing")]
     pub(crate) holds: Option<Arc<crate::testing::Holds>>,
     #[cfg(feature = "testing")]
@@ -625,6 +649,36 @@ pub(crate) fn admission_error(error: ProcessActivityError) -> SchedulerError {
 impl Shared {
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         if !self.stop.is_cancelled() {
+            self.tasks.spawn(task);
+        }
+    }
+
+    pub(crate) fn spawn_outcome_check(
+        self: &Arc<Self>,
+        task: impl Future<Output = ()> + Send + 'static,
+    ) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        #[cfg(feature = "testing")]
+        {
+            self.active_outcome_checks.send_modify(|count| *count += 1);
+            let owner = self.clone();
+            self.tasks.spawn(async move {
+                struct Guard(Arc<Shared>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0
+                            .active_outcome_checks
+                            .send_modify(|count| *count -= 1);
+                    }
+                }
+                let _guard = Guard(owner);
+                task.await;
+            });
+        }
+        #[cfg(not(feature = "testing"))]
+        {
             self.tasks.spawn(task);
         }
     }
@@ -823,7 +877,7 @@ impl Shared {
         fan_out(&mut state.entries, params);
     }
 
-    pub(crate) fn notify_run(&self, run: &Delivery) {
+    pub(crate) fn notify_run(&self, run: &Delivery, outcome: Option<&RunOutcome>) {
         let mut state = self.subscribers.lock().expect("scheduler subscribers");
         if state.closed {
             return;
@@ -838,6 +892,7 @@ impl Shared {
             run_id: &run.run_id,
             state: run.state,
             terminal: run.state.is_terminal(),
+            outcome,
         });
         fan_out(&mut state.entries, params);
     }
@@ -1293,20 +1348,33 @@ pub(crate) fn window_after(shared: &Shared, job: &Job, state: &crate::storage::S
     .unwrap_or_else(|| shared.now())
 }
 
-async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<JobListReply, SchedulerError> {
+async fn list(
+    shared: &Arc<Shared>,
+    cancel: &CancellationToken,
+) -> Result<JobListReply, SchedulerError> {
     let state = read_document(shared, cancel).await?;
     let document = &state.document;
     let runs = &state.runs;
-    let jobs = document
+    let latest: Vec<Option<&Delivery>> = document
         .jobs
         .iter()
         .map(|job| {
-            let mut own: Vec<&Delivery> = runs.iter().filter(|run| run.job_id == job.id).collect();
-            own.sort_by(|a, b| {
-                b.created_at
-                    .cmp(&a.created_at)
-                    .then(b.run_id.cmp(&a.run_id))
-            });
+            runs.iter()
+                .filter(|run| run.job_id == job.id)
+                .max_by(|a, b| {
+                    a.created_at
+                        .cmp(&b.created_at)
+                        .then(a.run_id.cmp(&b.run_id))
+                })
+        })
+        .collect();
+    let targets: Vec<&Delivery> = latest.iter().flatten().copied().collect();
+    let outcomes = crate::outcome::resolve_outcomes(shared, &targets, cancel).await?;
+    let jobs = document
+        .jobs
+        .iter()
+        .zip(latest)
+        .map(|(job, last)| {
             let (next_window, schedule_error) =
                 match job.next_window(window_after(shared, job, &state)) {
                     Ok(next) => (next.map(stamp), None),
@@ -1316,7 +1384,7 @@ async fn list(shared: &Shared, cancel: &CancellationToken) -> Result<JobListRepl
                 job: job.reported(),
                 next_window,
                 schedule_error,
-                last_run: own.first().copied().cloned(),
+                last_run: last.map(|run| run.reported(outcomes.get(&run.run_id).cloned())),
             }
         })
         .collect();
@@ -1612,7 +1680,7 @@ async fn set_enabled(
 }
 
 async fn history(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     input: HistoryParams,
     cancel: &CancellationToken,
 ) -> Result<JobHistoryReply, SchedulerError> {
@@ -1635,7 +1703,16 @@ async fn history(
             .then(b.run_id.cmp(&a.run_id))
     });
     own.truncate(limit as usize);
-    Ok(JobHistoryReply { runs: own })
+    let refs: Vec<&Delivery> = own.iter().collect();
+    let outcomes = crate::outcome::resolve_outcomes(shared, &refs, cancel).await?;
+    let runs = own
+        .into_iter()
+        .map(|run| {
+            let outcome = outcomes.get(&run.run_id).cloned();
+            run.reported(outcome)
+        })
+        .collect();
+    Ok(JobHistoryReply { runs })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1645,7 +1722,7 @@ pub struct JobListItem {
     pub next_window: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_error: Option<String>,
-    pub last_run: Option<Delivery>,
+    pub last_run: Option<RunView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1666,7 +1743,7 @@ pub struct DeleteJobReply {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobHistoryReply {
-    pub runs: Vec<Delivery>,
+    pub runs: Vec<RunView>,
 }
 
 pub struct ScheduleJobs {
