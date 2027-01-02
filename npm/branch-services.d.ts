@@ -2742,6 +2742,16 @@ export type AdoptRequest = {
 
 export type AdoptError = "closing" | { envOffline: { target: string } } | { timeline: { reason: string } }
 
+export type ForegroundTask = {
+  requestId: string
+  callId: string
+  taskId: string
+}
+
+export type ForegroundTasks = {
+  tasks: ForegroundTask[]
+}
+
 export type TaskError = { read: [] } | "unknown" | { envOffline: { target: string } } | "closed" | "running"
 
 export type OutputPage = {
@@ -2773,6 +2783,7 @@ export type WaitError = { read: [] } | "unknown" | "closed" | "timeout"
 export interface BackgroundExec {
   /** @throws {AdoptErrorThrown} */
   adopt(request: AdoptRequest): Promise<string>
+  foreground(): Promise<ForegroundTasks>
   /** @throws {TaskErrorThrown} */
   output(taskId: string): Promise<string>
   /** @throws {OutputPageErrorThrown} */

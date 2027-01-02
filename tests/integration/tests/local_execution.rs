@@ -1198,9 +1198,130 @@ async fn commands_see_the_service_environment_with_forced_variables() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_foreground_calls_expose_only_their_own_live_output() {
+    use dim_agent_capabilities::tool_registry::{RunCall, ToolRegistry};
+    use workspace_tools::background::{TaskError, WaitError};
+
+    let harness = Harness::new(platform(&[]).await, Hook::None).await;
+    let session = harness.session().await;
+    let registry = session.session_service::<ToolRegistry>().unwrap();
+    let declarations = registry.declarations();
+    let adoption = registry
+        .adopt(&harness.root, declarations.tools, declarations.sources)
+        .unwrap()
+        .adoption;
+    let owner = session
+        .line("main")
+        .unwrap()
+        .service::<BackgroundExec>()
+        .unwrap();
+    let ctx = harness.seen.ctx("main");
+    let instance = group_instance(&session.branch_diagnostics("main").unwrap(), "BranchScope");
+    let cancel = CancellationToken::new();
+    let run = |name: &str| {
+        let command = format!("printf '{name}\\001'; mkfifo {name}; read line < {name}");
+        registry.run(
+            RunCall {
+                adoption: adoption.clone(),
+                call: ToolCall {
+                    id: name.into(),
+                    name: "exec".into(),
+                    input: json!({"command": command}).as_object().unwrap().clone(),
+                },
+                caller: ToolExecutionContext {
+                    turn_id: "turn".into(),
+                    request_id: "batch".into(),
+                    branch_id: "main".into(),
+                    env_cwd: None,
+                },
+            },
+            cancelled_on(&cancel),
+        )
+    };
+    let observe = async {
+        let active = loop {
+            let active = owner.foreground();
+            if active.tasks.len() == 2
+                && ["first", "second"]
+                    .iter()
+                    .all(|name| harness.cwd.join(name).exists())
+            {
+                break active;
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(
+            face_call(&ctx, instance, "backgroundExec", "foreground", vec![]).await,
+            serde_json::to_value(&active).unwrap()
+        );
+        assert_ne!(active.tasks[0].task_id, active.tasks[1].task_id);
+        assert_ne!(active.tasks[0].call_id, active.tasks[1].call_id);
+        for task in active.tasks {
+            assert_eq!(task.request_id, "batch");
+            assert!(matches!(task.call_id.as_str(), "first" | "second"));
+            let id = task.task_id;
+            let tail = loop {
+                let text = owner.output(id.clone()).await.unwrap();
+                if !text.is_empty() {
+                    break text;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(tail, task.call_id);
+            assert_eq!(
+                face_call(
+                    &ctx,
+                    instance,
+                    "backgroundExec",
+                    "output",
+                    vec![json!(id).into()]
+                )
+                .await,
+                tail
+            );
+            assert!(matches!(
+                owner.output_page(id.clone(), 0, 100).await,
+                Err(OutputPageError::Unknown)
+            ));
+            assert!(matches!(
+                owner.wait(id.clone(), 0).await,
+                Err(WaitError::Unknown)
+            ));
+            assert!(matches!(owner.stop(id).await, Err(TaskError::Unknown)));
+        }
+        for name in ["first", "second"] {
+            tokio::fs::write(harness.cwd.join(name), b"done\n")
+                .await
+                .unwrap();
+        }
+    };
+    let (first, second, ()) = tokio::time::timeout(FLOW_GUARD, async {
+        tokio::join!(run("first"), run("second"), observe)
+    })
+    .await
+    .unwrap();
+    for result in [first, second] {
+        assert_ne!(result.unwrap().is_error, Some(true));
+    }
+    registry.release(adoption);
+    assert!(owner.foreground().tasks.is_empty());
+    assert!(local_events(&session).await.iter().all(|event| !matches!(
+        event.kind,
+        EventKind::ExecStarted(_) | EventKind::ExecEnded(_)
+    )));
+    session.close().await.unwrap();
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
     let harness = Harness::new(platform(&[]).await, Hook::None).await;
     let session = harness.session().await;
+    let owner = session
+        .line("main")
+        .unwrap()
+        .service::<BackgroundExec>()
+        .unwrap();
     let pid_file = harness.cwd.join("timeout.pid");
     let command = format!("sh -c 'sleep 100 & echo $! > {}; wait'", pid_file.display());
     harness
@@ -1211,7 +1332,9 @@ async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
         .await;
     let pid = pid_in(&pid_file).await;
     assert!(alive(&pid));
+    assert_eq!(owner.foreground().tasks.len(), 1);
     let events = until(&session, "timeout", |events| tool_results(events) == 1).await;
+    assert!(owner.foreground().tasks.is_empty());
     let result = &results(&events)[0];
     assert!(
         text(result).ends_with("Command timed out."),
@@ -1236,8 +1359,10 @@ async fn timeout_and_cancellation_release_the_whole_tree_before_the_result() {
         .run(&session, &[("exec", json!({"command": command}))])
         .await;
     let pid = pid_in(&pid_file).await;
+    assert_eq!(owner.foreground().tasks.len(), 1);
     session.stop("main", "user stop".into()).await.unwrap();
     let events = until(&session, "cancel", |events| tool_results(events) == 2).await;
+    assert!(owner.foreground().tasks.is_empty());
     assert!(!alive(&pid));
     assert!(text(&results(&events)[1]).contains("Command cancelled."));
     assert_eq!(
@@ -2367,6 +2492,61 @@ async fn running_tasks_hold_the_session_until_the_last_one_ends() {
     assert_eq!(statuses, vec![ExecStatus::Cancelled, ExecStatus::Failed]);
     session.idle("main").await.unwrap();
     unload_once_released(&session).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_and_reloading_clear_foreground_output_from_old_handles() {
+    let harness = Harness::new(platform(&[]).await, Hook::None).await;
+    for reload in [false, true] {
+        let session = harness.session().await;
+        let owner = session
+            .line("main")
+            .unwrap()
+            .service::<BackgroundExec>()
+            .unwrap();
+        let command = format!("mkfifo gate-{reload}; read line < gate-{reload}");
+        harness
+            .run(&session, &[("exec", json!({"command":command}))])
+            .await;
+        let id = tokio::time::timeout(FLOW_GUARD, async {
+            loop {
+                if let Some(task) = owner.foreground().tasks.pop() {
+                    break task.task_id;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if reload {
+            harness
+                .seen
+                .restart_background("main", session.line_of("main").unwrap().diagnostics())
+                .await
+                .unwrap();
+            assert!(
+                session
+                    .line("main")
+                    .unwrap()
+                    .service::<BackgroundExec>()
+                    .unwrap()
+                    .foreground()
+                    .tasks
+                    .is_empty()
+            );
+        } else {
+            session.close().await.unwrap();
+        }
+        assert!(owner.foreground().tasks.is_empty());
+        assert!(matches!(
+            owner.output(id).await,
+            Err(workspace_tools::background::TaskError::Closed)
+        ));
+        if reload {
+            session.close().await.unwrap();
+        }
+    }
     harness.shutdown().await;
 }
 

@@ -19,7 +19,7 @@ use dim_agent_types::*;
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 use tokio::sync::{oneshot, watch};
@@ -183,6 +183,68 @@ impl ExecPlatform {
                 .await
                 .map_err(remote_error_to_platform_error),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForegroundTask {
+    pub request_id: String,
+    pub call_id: String,
+    pub task_id: String,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForegroundTasks {
+    pub tasks: Vec<ForegroundTask>,
+}
+
+struct Foreground {
+    request_id: String,
+    call_id: String,
+    host_task_id: String,
+    remote: Option<RemotePlatformClient>,
+}
+
+pub(crate) struct ForegroundGuard<'a> {
+    owner: &'a BackgroundExec,
+    task_id: &'a str,
+}
+
+impl<'a> ForegroundGuard<'a> {
+    pub(crate) fn register(
+        owner: &'a BackgroundExec,
+        task_id: &'a str,
+        host_task_id: &str,
+        request_id: &str,
+        call_id: &str,
+        remote: Option<RemotePlatformClient>,
+    ) -> Self {
+        let mut state = owner.inner.state.lock().unwrap();
+        if !state.closing {
+            state.foreground.insert(
+                task_id.to_owned(),
+                Foreground {
+                    request_id: request_id.to_owned(),
+                    call_id: call_id.to_owned(),
+                    host_task_id: host_task_id.to_owned(),
+                    remote,
+                },
+            );
+        }
+        Self { owner, task_id }
+    }
+}
+
+impl Drop for ForegroundGuard<'_> {
+    fn drop(&mut self) {
+        self.owner
+            .inner
+            .state
+            .lock()
+            .unwrap()
+            .foreground
+            .remove(self.task_id);
     }
 }
 
@@ -455,6 +517,7 @@ fn never_cancelled() -> crate::host::CancelledFn {
 struct State {
     closing: bool,
     closed: bool,
+    foreground: BTreeMap<String, Foreground>,
     tasks: HashMap<String, Task>,
 }
 
@@ -494,6 +557,21 @@ impl BackgroundExec {
             })
     }
 
+    pub fn foreground(&self) -> ForegroundTasks {
+        let state = self.inner.state.lock().unwrap();
+        ForegroundTasks {
+            tasks: state
+                .foreground
+                .iter()
+                .map(|(task_id, task)| ForegroundTask {
+                    request_id: task.request_id.clone(),
+                    call_id: task.call_id.clone(),
+                    task_id: task_id.clone(),
+                })
+                .collect(),
+        }
+    }
+
     fn ended_preview(&self, task_id: &str) -> String {
         let done = self
             .inner
@@ -515,48 +593,105 @@ impl BackgroundExec {
     }
 
     pub async fn output(&self, task_id: String) -> Result<String, TaskError> {
-        let (host_task_id, target) = {
+        enum Source {
+            Foreground {
+                host_task_id: String,
+                remote: Option<RemotePlatformClient>,
+            },
+            Background {
+                host_task_id: Option<String>,
+                target: MountTarget,
+            },
+        }
+        let source = {
             let state = self.inner.state.lock().unwrap();
             if state.closed {
                 return Err(TaskError::Closed);
             }
-            let task = state.tasks.get(&task_id).ok_or(TaskError::Unknown)?;
-            if let Some(preview) = &task.final_preview
-                && task.host_task_id.is_some()
-            {
-                return Ok(preview.clone());
-            }
-            (task.host_task_id.clone(), task.target.clone())
-        };
-        let Some(host_task_id) = host_task_id else {
-            return Err(TaskError::Unknown);
-        };
-        match &target {
-            MountTarget::Local => match self
-                .inner
-                .platform
-                .tail(TaskRequest {
-                    task_id: host_task_id,
-                })
-                .await
-            {
-                Ok(tail) => Ok(tail.text),
-                Err(HostPlatformError::TaskUnknown | HostPlatformError::OutputUnavailable(_)) => {
-                    Ok(self.ended_preview(&task_id))
+            if let Some(task) = state.foreground.get(&task_id) {
+                Source::Foreground {
+                    host_task_id: task.host_task_id.clone(),
+                    remote: task.remote.clone(),
                 }
-                Err(error) => Err(TaskError::Read(AgentError::fault(
-                    "BackgroundExec",
-                    error.to_string(),
-                ))),
-            },
-            MountTarget::Remote(_) => {
-                let remote =
-                    RemotePlatformClient::resolve(&self.inner.ctx, &target).map_err(|_| {
-                        TaskError::EnvOffline {
-                            target: target.as_str().to_owned(),
-                        }
-                    })?;
-                match remote.tail(host_task_id).await {
+            } else {
+                let task = state.tasks.get(&task_id).ok_or(TaskError::Unknown)?;
+                if let Some(preview) = &task.final_preview
+                    && task.host_task_id.is_some()
+                {
+                    return Ok(preview.clone());
+                }
+                Source::Background {
+                    host_task_id: task.host_task_id.clone(),
+                    target: task.target.clone(),
+                }
+            }
+        };
+        let (host_task_id, remote) = match source {
+            Source::Foreground {
+                host_task_id,
+                remote: Some(remote),
+            } => {
+                let target = remote.target();
+                let current = RemotePlatformClient::resolve(&self.inner.ctx, target);
+                if !current.is_ok_and(|current| remote.same_dispatch(&current)) {
+                    return Err(TaskError::EnvOffline {
+                        target: target.as_str().to_owned(),
+                    });
+                }
+                (host_task_id, Some(remote))
+            }
+            Source::Foreground {
+                host_task_id,
+                remote: None,
+            } => (host_task_id, None),
+            Source::Background {
+                host_task_id,
+                target,
+            } => {
+                let Some(host_task_id) = host_task_id else {
+                    return Err(TaskError::Unknown);
+                };
+                let remote = match &target {
+                    MountTarget::Local => None,
+                    MountTarget::Remote(_) => Some(
+                        RemotePlatformClient::resolve(&self.inner.ctx, &target).map_err(|_| {
+                            TaskError::EnvOffline {
+                                target: target.as_str().to_owned(),
+                            }
+                        })?,
+                    ),
+                };
+                (host_task_id, remote)
+            }
+        };
+        match remote {
+            None => {
+                let tail = tokio::select! {
+                    biased;
+                    _ = self.inner.lifecycle.cancelled() => return Err(TaskError::Closed),
+                    tail = self.inner.platform.tail(TaskRequest {
+                        task_id: host_task_id,
+                    }) => tail,
+                };
+                match tail {
+                    Ok(tail) => Ok(tail.text),
+                    Err(
+                        HostPlatformError::TaskUnknown | HostPlatformError::OutputUnavailable(_),
+                    ) => Ok(self.ended_preview(&task_id)),
+                    Err(error) => Err(TaskError::Read(AgentError::fault(
+                        "BackgroundExec",
+                        error.to_string(),
+                    ))),
+                }
+            }
+            Some(remote) => {
+                let target = remote.target();
+                let tail = tokio::select! {
+                    biased;
+                    _ = self.inner.lifecycle.cancelled() => return Err(TaskError::Closed),
+                    tail = remote.tail(host_task_id) => tail,
+                };
+                match tail {
                     Ok(tail) => Ok(tail.text),
                     Err(error) if error.is_disconnected() => Err(TaskError::EnvOffline {
                         target: target.as_str().to_owned(),
@@ -886,8 +1021,7 @@ impl BackgroundExec {
     ) -> BoxFuture<'static, dim_agent_runtime::Result<()>> {
         match &event.kind {
             EventKind::StopInterrupt(data) if data.scope == InterruptScope::Branch => {
-                self.inner.state.lock().unwrap().closing = true;
-                self.inner.lifecycle.cancel();
+                self.begin_close();
             }
             EventKind::ExecEnded(data) => {
                 let this = self.clone();
@@ -1254,6 +1388,7 @@ impl BackgroundExec {
                     let EventKind::ExecStarted(data) = &event.kind else {
                         unreachable!("exec/started kind is preserved")
                     };
+                    state.foreground.remove(&data.task_id);
                     state.tasks.insert(
                         data.task_id.clone(),
                         Task::new(
@@ -1515,9 +1650,17 @@ impl BackgroundExec {
         }
     }
 
-    async fn unload(&self) {
-        self.inner.state.lock().unwrap().closing = true;
+    fn begin_close(&self) {
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            state.closing = true;
+            state.foreground.clear();
+        }
         self.inner.lifecycle.cancel();
+    }
+
+    async fn unload(&self) {
+        self.begin_close();
         self.inner.tasks.close();
         self.inner.tasks.wait().await;
         let mut state = self.inner.state.lock().unwrap();
