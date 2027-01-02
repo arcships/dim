@@ -1,8 +1,8 @@
 use super::{
     WorkspaceTools,
     background::{
-        AdoptRefusal, AdoptRequest, BackgroundExec, StopReport, adopt_target as adopt_background,
-        stop_remote_without_wait,
+        AdoptRefusal, AdoptRequest, BackgroundExec, ForegroundGuard, StopReport,
+        adopt_target as adopt_background, stop_remote_without_wait,
     },
     files::{disconnected_command_message, env_offline_result, env_unknown_result},
 };
@@ -2098,6 +2098,14 @@ async fn run_process(
         )
         .await;
     }
+    let foreground = ForegroundGuard::register(
+        background,
+        &request.task_id,
+        &host_task_id,
+        &context.request_id,
+        &call.id,
+        None,
+    );
     let timeout = (!tools.member).then_some(DEFAULT_WAIT_TIME.as_millis() as u64);
     let waited = platform
         .wait(
@@ -2140,6 +2148,7 @@ async fn run_process(
             ));
         }
     };
+    drop(foreground);
     finish_foreground(
         tools,
         platform,
@@ -2681,6 +2690,14 @@ async fn execute_remote(
         )
         .await?
     } else {
+        let foreground = ForegroundGuard::register(
+            background,
+            &request.task_id,
+            &spawn.task_id,
+            &context.request_id,
+            &call.id,
+            Some(remote.clone()),
+        );
         let timeout = (!tools.member).then_some(DEFAULT_WAIT_TIME.as_millis() as u64);
         match remote
             .wait(
@@ -2709,10 +2726,12 @@ async fn execute_remote(
                 .await?
             }
             Ok(reply) if matches!(reply.failure, Some(TaskFailure::OwnerUnloaded)) => {
+                drop(foreground);
                 let _ = remote.settle(spawn.task_id).await;
                 (disconnected_result(target, on_demand), None)
             }
             Ok(reply) => {
+                drop(foreground);
                 finish_remote_foreground(&remote, target, &request, &spawn.task_id, reply).await
             }
             Err(RemoteEnvError::Cancelled) => {

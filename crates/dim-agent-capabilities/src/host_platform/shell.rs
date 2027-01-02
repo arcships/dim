@@ -161,11 +161,14 @@ impl ShellCommand {
     }
 
     pub(crate) fn tail(&self) -> crate::host_platform::command::OutputTail {
-        let state = self.state.lock().unwrap();
+        let (tail, total_bytes, truncated) = {
+            let state = self.state.lock().unwrap();
+            (state.tail.clone(), state.bytes, state.omitted > 0)
+        };
         crate::host_platform::command::OutputTail {
-            text: state.tail.clone(),
-            total_bytes: state.bytes,
-            truncated: state.omitted > 0,
+            text: super::output::sanitize(&tail),
+            total_bytes,
+            truncated,
         }
     }
 

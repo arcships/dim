@@ -355,12 +355,18 @@ impl HostPlatform {
                 "task stdout is a pipe, not a capture".into(),
             ));
         }
-        let output = &task.output;
-        let capture = output.capture.lock().await;
+        let (preview, total_bytes, truncated) = {
+            let capture = task.output.capture.lock().await;
+            (
+                capture.preview.clone(),
+                capture.output_bytes,
+                capture.truncated,
+            )
+        };
         Ok(OutputTail {
-            text: truncate_preview(&capture.preview),
-            total_bytes: capture.output_bytes,
-            truncated: capture.truncated,
+            text: truncate_preview(&preview),
+            total_bytes,
+            truncated,
         })
     }
 }
