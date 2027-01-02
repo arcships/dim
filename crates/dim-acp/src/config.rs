@@ -33,6 +33,56 @@ pub(crate) struct Model {
     unique_id: bool,
     efforts: Option<Vec<String>>,
 }
+#[derive(Clone, Copy)]
+pub(crate) enum ConfigFormat {
+    V1 { boolean: bool },
+    V2,
+}
+impl ConfigFormat {
+    fn is_v2(self) -> bool {
+        matches!(self, Self::V2)
+    }
+
+    fn boolean(self) -> bool {
+        match self {
+            Self::V1 { boolean } => boolean,
+            Self::V2 => true,
+        }
+    }
+}
+pub(crate) fn adopted_fast(model: &Configuration) -> Option<bool> {
+    let tier = model.capability_snapshot.as_ref()?.service_tier.as_ref()?;
+    tier.supports_fast_mode().then(|| {
+        let active = model
+            .model_preferences
+            .as_ref()
+            .and_then(|preferences| preferences.service_tier.as_deref())
+            .or(tier.default.as_deref());
+        active == Some("priority")
+    })
+}
+#[derive(Clone, Debug)]
+pub(crate) enum ConfigValue {
+    Id(String),
+    Boolean(bool),
+}
+impl ConfigValue {
+    pub(crate) fn from_v2(value: &v2::SessionConfigOptionValue) -> Option<Self> {
+        match value {
+            v2::SessionConfigOptionValue::Id { value } => Some(Self::Id(value.0.to_string())),
+            v2::SessionConfigOptionValue::Boolean { value } => Some(Self::Boolean(*value)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn from_v1(value: &acp::SessionConfigOptionValue) -> Option<Self> {
+        match value {
+            acp::SessionConfigOptionValue::ValueId { value } => Some(Self::Id(value.0.to_string())),
+            acp::SessionConfigOptionValue::Boolean { value } => Some(Self::Boolean(*value)),
+            _ => None,
+        }
+    }
+}
 fn effort_values(declared: bool, reasoning: Option<&ModelReasoning>) -> Option<Vec<String>> {
     if !declared {
         return Some(Vec::new());
@@ -117,6 +167,8 @@ pub(crate) struct Initial {
     pub permission_policy: Option<InitialPolicy>,
     #[serde(skip_serializing_if = "ModelPreferenceUpdate::is_empty")]
     pub model_preferences: ModelPreferenceUpdate,
+    #[serde(skip)]
+    pub fast: Option<bool>,
 }
 
 pub(crate) async fn models(rpc: &Rpc) -> Result<Vec<Model>, Error> {
@@ -211,7 +263,7 @@ pub(crate) async fn adopted(
 
 macro_rules! options {
     ($name:ident, $wire:ident, $v2:literal) => {
-        pub(crate) fn $name(&self) -> Vec<$wire::SessionConfigOption> {
+        fn $name(&self, boolean_options: bool) -> Vec<$wire::SessionConfigOption> {
             use $wire::{
                 SessionConfigOption as OptionSpec, SessionConfigOptionCategory as Category,
                 SessionConfigSelectOption as Choice,
@@ -261,6 +313,16 @@ macro_rules! options {
                     OptionSpec::select("effort", "Reasoning effort", current.to_owned(), choices)
                         .category(Category::ThoughtLevel),
                 );
+            }
+            if let Some(enabled) = self.fast() {
+                let option = if boolean_options {
+                    OptionSpec::boolean("fast", "Fast mode", enabled)
+                } else {
+                    let current = if enabled { "on" } else { "off" };
+                    let choices = ["off", "on"].into_iter().map(choice).collect::<Vec<_>>();
+                    OptionSpec::select("fast", "Fast mode", current, choices)
+                };
+                options.push(option.category(Category::Speed));
             }
             options
         }
@@ -348,7 +410,7 @@ impl Config {
         }
     }
 
-    pub(crate) fn response(&self) -> ConfigResponse {
+    pub(crate) fn response(&self, boolean_options: bool) -> ConfigResponse {
         let modes = self.preset.map(|preset| {
             acp::SessionModeState::new(
                 mode(preset),
@@ -359,7 +421,7 @@ impl Config {
             )
         });
         ConfigResponse {
-            config_options: self.options(),
+            config_options: self.options(boolean_options),
             modes,
         }
     }
@@ -420,8 +482,23 @@ impl Config {
         })
     }
 
-    options!(options, acp, false);
-    options!(v2_options, v2, true);
+    options!(options_v1, acp, false);
+    options!(options_v2, v2, true);
+
+    pub(crate) fn options(&self, boolean_options: bool) -> Vec<acp::SessionConfigOption> {
+        self.options_v1(boolean_options)
+    }
+
+    pub(crate) fn v2_options(&self) -> Vec<v2::SessionConfigOption> {
+        self.options_v2(true)
+    }
+
+    pub(crate) fn fast(&self) -> Option<bool> {
+        if !self.catalog {
+            return None;
+        }
+        adopted_fast(self.model.as_ref()?)
+    }
 
     fn effort(&self, fallback: bool) -> Option<(Vec<String>, Option<&str>)> {
         let current = self.model.as_ref()?;
@@ -508,32 +585,35 @@ impl Config {
         };
         let efforts = config.effort(true).map(|(values, _)| values);
         for option in options {
-            let Some(value) = option.value.as_id() else {
-                continue;
-            };
-            let value = value.0.as_ref();
-            match option.config_id.0.as_ref() {
-                "mode" if MODES.contains(&value) => {
+            match (option.config_id.0.as_ref(), &option.value) {
+                ("mode", v2::SessionConfigOptionValue::Id { value })
+                    if MODES.contains(&value.0.as_ref()) =>
+                {
                     if let Some(mut policy) = policy.take() {
-                        policy.preset = serde_json::from_value(json!(value))
+                        policy.preset = serde_json::from_value(json!(value.0.as_ref()))
                             .map_err(|_| Error::invalid_params())?;
                         initial.permission_policy = Some(InitialPolicy::Full(policy));
                     }
                 }
-                "model" if initial.model.is_some() => {
-                    initial.model_preferences.reasoning_effort = None
+                ("model", v2::SessionConfigOptionValue::Id { .. }) if initial.model.is_some() => {
+                    initial.model_preferences.reasoning_effort = None;
+                    initial.fast = None;
                 }
-                "effort"
+                ("effort", v2::SessionConfigOptionValue::Id { value })
                     if efforts
                         .as_ref()
-                        .is_some_and(|values| values.iter().any(|v| v == value)) =>
+                        .is_some_and(|values| values.iter().any(|v| v == value.0.as_ref())) =>
                 {
-                    initial.model_preferences.reasoning_effort = if value == PROVIDER_DEFAULT {
-                        rpc.supports("session.create.clearModelPreferences")
-                            .then_some(PreferenceUpdate::CLEAR)
-                    } else {
-                        Some(PreferenceUpdate::Value(value.to_owned()))
-                    };
+                    initial.model_preferences.reasoning_effort =
+                        if value.0.as_ref() == PROVIDER_DEFAULT {
+                            rpc.supports("session.create.clearModelPreferences")
+                                .then_some(PreferenceUpdate::CLEAR)
+                        } else {
+                            Some(PreferenceUpdate::Value(value.0.to_string()))
+                        };
+                }
+                ("fast", v2::SessionConfigOptionValue::Boolean { value }) => {
+                    initial.fast = Some(*value);
                 }
                 _ => {}
             }
@@ -680,18 +760,72 @@ impl Config {
         })
     }
 
+    async fn update_preference(
+        &mut self,
+        rpc: &Rpc,
+        id: &str,
+        branch: &str,
+        model_preferences: ModelPreferenceUpdate,
+    ) -> Result<Option<u64>, Error> {
+        #[derive(Deserialize)]
+        struct Adopted {
+            outcome: String,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Request<'a> {
+            session_id: &'a str,
+            branch_id: &'a str,
+            model_preferences: &'a ModelPreferenceUpdate,
+        }
+        let params = crate::gateway::encode_native(Request {
+            session_id: id,
+            branch_id: branch,
+            model_preferences: &model_preferences,
+        })?;
+        let result: Adopted = rpc.typed("session.model.update", params).await?;
+        if !matches!(result.outcome.as_str(), "adopted" | "unchanged") {
+            return Err(Error::internal_error());
+        }
+        if let Some(model) = &mut self.model {
+            if let Some(PreferenceUpdate::Value(reasoning_effort)) =
+                &model_preferences.reasoning_effort
+            {
+                model
+                    .model_preferences
+                    .get_or_insert_default()
+                    .reasoning_effort = Some(reasoning_effort.clone());
+            }
+            if let Some(PreferenceUpdate::Value(service_tier)) = &model_preferences.service_tier {
+                model.model_preferences.get_or_insert_default().service_tier =
+                    Some(service_tier.clone());
+            }
+        }
+        if result.outcome == "adopted" && rpc.supports("session.model.get") {
+            let (through, current) = adopted(rpc, id, branch, None).await?;
+            if let Some(current) = current {
+                self.model = Some(current);
+                return Ok(Some(through));
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) async fn set(
         mut self,
         rpc: &Rpc,
         id: &str,
         branch: &str,
         key: &str,
-        value: &str,
-        v2: bool,
+        value: &ConfigValue,
+        format: ConfigFormat,
     ) -> Result<UpdatedConfig, Error> {
+        let v2 = format.is_v2();
         let mut model_through = None;
-        match key {
-            "mode" if self.preset.is_some() && MODES.contains(&value) => {
+        match (key, value) {
+            ("mode", ConfigValue::Id(value))
+                if self.preset.is_some() && MODES.contains(&value.as_str()) =>
+            {
                 let current = permission(rpc, id, branch).await?;
                 let mut policy = current.policy;
                 policy.preset =
@@ -699,39 +833,58 @@ impl Config {
                 rpc.call("session.permission.update",json!({"sessionId":id,"branchId":branch,"expectedVersion":current.version,"policy":policy})).await?;
                 self.preset = Some(permission(rpc, id, branch).await?.policy.preset);
             }
-            "effort" => {
-                #[derive(Deserialize)]
-                struct Adopted {
-                    outcome: String,
-                }
+            ("effort", ConfigValue::Id(value)) => {
                 let Some((values, _)) = self.effort(v2) else {
                     return Err(Error::invalid_params());
                 };
-                let patch = if value == PROVIDER_DEFAULT {
-                    json!({"action":"clear"})
+                let reasoning_effort = if value == PROVIDER_DEFAULT {
+                    PreferenceUpdate::CLEAR
                 } else if values.iter().any(|choice| choice == value) {
-                    json!(value)
+                    PreferenceUpdate::Value(value.clone())
                 } else {
                     return Err(Error::invalid_params());
                 };
-                let result: Adopted = rpc
-                    .typed(
-                        "session.model.update",
-                        json!({"sessionId":id,"branchId":branch,"modelPreferences":{"reasoningEffort":patch}}),
+                model_through = self
+                    .update_preference(
+                        rpc,
+                        id,
+                        branch,
+                        ModelPreferenceUpdate {
+                            reasoning_effort: Some(reasoning_effort),
+                            service_tier: None,
+                        },
                     )
                     .await?;
-                if !matches!(result.outcome.as_str(), "adopted" | "unchanged") {
-                    return Err(Error::internal_error());
-                }
-                if result.outcome == "adopted" && rpc.supports("session.model.get") {
-                    let (through, current) = adopted(rpc, id, branch, None).await?;
-                    if let Some(current) = current {
-                        self.model = Some(current);
-                        model_through = Some(through);
-                    }
-                }
             }
-            "model" => {
+            ("fast", value) => {
+                if self.fast().is_none() {
+                    return Err(Error::invalid_params());
+                }
+                let tier = match (format.boolean(), value) {
+                    (true, ConfigValue::Boolean(enabled)) => {
+                        if *enabled {
+                            "priority"
+                        } else {
+                            "default"
+                        }
+                    }
+                    (false, ConfigValue::Id(value)) if value == "on" => "priority",
+                    (false, ConfigValue::Id(value)) if value == "off" => "default",
+                    _ => return Err(Error::invalid_params()),
+                };
+                model_through = self
+                    .update_preference(
+                        rpc,
+                        id,
+                        branch,
+                        ModelPreferenceUpdate {
+                            reasoning_effort: None,
+                            service_tier: Some(PreferenceUpdate::Value(tier.to_owned())),
+                        },
+                    )
+                    .await?;
+            }
+            ("model", ConfigValue::Id(value)) => {
                 let model = if v2 {
                     self.v2_model(value)
                 } else {

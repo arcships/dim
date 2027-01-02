@@ -100,12 +100,7 @@ pub async fn preference(
     if command == "/fast" {
         service_tier
             .as_ref()
-            .filter(|tier| {
-                tier.supported
-                    && ["priority", "default"]
-                        .iter()
-                        .all(|value| tier.options.iter().any(|option| option == value))
-            })
+            .filter(|tier| tier.supports_fast_mode())
             .ok_or("This model does not advertise priority/default service tiers")?;
         return Ok(match value {
             Some(tier @ ("on" | "off")) => Preference::Apply {

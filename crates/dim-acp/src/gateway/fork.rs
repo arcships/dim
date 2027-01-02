@@ -54,7 +54,7 @@ pub(super) async fn create(
     source: SessionInfo,
     viewed: Option<String>,
     turn_id: Option<&str>,
-    expected_config: Option<SessionConfigExpectation>,
+    expected_config: ExpectedConfig,
     admission: Arc<RwLock<()>>,
     (cwd, append_system_prompt, additional_directories): (&str, Option<String>, &[PathBuf]),
 ) -> Result<(Created, OwnedRwLockReadGuard<()>), Error> {
@@ -128,6 +128,19 @@ pub(super) async fn create(
         }
         found.ok_or_else(Error::invalid_params)?
     };
+    if let Some(expected) = expected_config.fast
+        && Config::catalog_supported(rpc)
+        && rpc.supports("session.model.get")
+    {
+        let (_, model) = crate::config::adopted(rpc, session_id, &branch, Some(at)).await?;
+        if model
+            .as_ref()
+            .and_then(crate::config::adopted_fast)
+            .is_some_and(|actual| actual != expected)
+        {
+            return Err(session_config_mismatch("serviceTier"));
+        }
+    }
     #[cfg(feature = "testing")]
     if append_system_prompt.is_some() || !additional_directories.is_empty() {
         crate::lookup_gate::pause(&format!("cut:{session_id}")).await;
@@ -137,7 +150,7 @@ pub(super) async fn create(
         cwd,
         branch_id: (branch != ROOT_BRANCH_ID).then_some(&branch),
         at,
-        expected_config,
+        expected_config: expected_config.session,
         append_system_prompt,
         additional_directories,
     })?;

@@ -52,6 +52,7 @@ export interface LodySessionConfigOptionValues {
   model?: string;
   mode?: PermissionPreset;
   effort?: string;
+  fast?: boolean | "on" | "off";
 }
 
 /** Client-to-agent session configuration payload under `_meta.lody.sessionConfig`. */

@@ -145,6 +145,7 @@ pub(crate) enum Work {
         cwd: String,
         servers: crate::mcp::Servers,
         roots: Vec<PathBuf>,
+        fast: Option<bool>,
         result: Result<(Created, OwnedRwLockReadGuard<()>), Error>,
     },
     Forked {
@@ -537,12 +538,56 @@ struct HistoryCapabilities {
     form: bool,
 }
 
-type Setup = (
-    Option<SessionConfigExpectation>,
-    Option<String>,
-    Vec<PathBuf>,
-    Rpc,
-);
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct ExpectedConfig {
+    pub(super) session: Option<SessionConfigExpectation>,
+    pub(super) fast: Option<bool>,
+}
+impl ExpectedConfig {
+    fn from_controls(configuration: SessionConfigExpectation, fast: Option<bool>) -> Self {
+        Self {
+            session: (configuration != SessionConfigExpectation::default())
+                .then_some(configuration),
+            fast,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.session.is_none() && self.fast.is_none()
+    }
+}
+
+const INITIAL_FAST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn with_session_id(mut error: Error, id: &str) -> Error {
+    if let Some(Value::Object(data)) = &mut error.data {
+        data.insert("sessionId".into(), json!(id));
+    } else {
+        error.data = Some(json!({"sessionId": id}));
+    }
+    error
+}
+
+fn is_unattached_native_error(error: &Error) -> bool {
+    error.data.as_ref().is_some_and(|data| {
+        matches!(
+            data["nativeAppError"].as_str(),
+            Some(
+                "session_config_mismatch"
+                    | "provider_route_conflict"
+                    | "provider_route_unavailable"
+                    | "provider_route_disabled"
+            )
+        )
+    })
+}
+
+pub(super) fn session_config_mismatch(field: &str) -> Error {
+    Error::new(-32602, format!("Session configuration differs: {field}"))
+        .data(json!({"code":"native_error","nativeAppError":"session_config_mismatch"}))
+}
+
+type Setup = (ExpectedConfig, Option<String>, Vec<PathBuf>, Rpc);
 struct Loading {
     rpc: Rpc,
     roots: Vec<PathBuf>,
@@ -550,7 +595,7 @@ struct Loading {
     preparation: u64,
     mcp_added: bool,
     cwd: String,
-    expected_config: Option<SessionConfigExpectation>,
+    expected_config: ExpectedConfig,
     waiters: Vec<Waiter>,
     buffered: Vec<(String, Value)>,
     live: prompts::Live,
@@ -1016,6 +1061,7 @@ pub(crate) struct Gateway {
     authenticating: std::collections::HashSet<String>,
     declarations: crate::lody::Declarations,
     compaction_updates: bool,
+    boolean_config_options: bool,
     rate_limits: RateLimits,
     rate_limits_read: Arc<tokio::sync::Mutex<()>>,
     recovering: bool,
@@ -1551,6 +1597,7 @@ impl Gateway {
             authenticating: std::collections::HashSet::new(),
             declarations: crate::lody::Declarations::default(),
             compaction_updates: false,
+            boolean_config_options: false,
             rate_limits: RateLimits::default(),
             rate_limits_read: Arc::new(tokio::sync::Mutex::new(())),
             recovering: false,
@@ -1842,7 +1889,7 @@ impl Gateway {
             }
             return self.commands(id);
         }
-        let options = session.config.options();
+        let options = session.config.options(self.boolean_config_options);
         self.update(
             id,
             acp::SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(options)),
@@ -1898,6 +1945,7 @@ impl Gateway {
         let kind = loading.waiters[0].kind;
         let expected_cwd = (!matches!(kind, Preparation::New)).then(|| loading.cwd.clone());
         let expected_config = loading.expected_config.clone();
+        let has_previous = loading.previous.is_some();
         let opening = loading
             .previous
             .as_ref()
@@ -1921,14 +1969,14 @@ impl Gateway {
                     &rpc,
                     &id,
                     expected_cwd,
-                    expected_config.as_ref(),
+                    expected_config.session.as_ref(),
                     route_admission,
                 )
                 .await?;
                 let change =
                     system_prompt::Change::prepare(&rpc, &id, &attached, prompt, reads.generation)
                         .await?;
-                let prepared = read_history(
+                let mut prepared = read_history(
                     &rpc,
                     &id,
                     attached,
@@ -1938,6 +1986,63 @@ impl Gateway {
                     v2.then_some(&reads),
                 )
                 .await?;
+                if let Some(expected) = expected_config.fast
+                    && let Some(actual) = prepared.config.fast()
+                    && actual != expected
+                {
+                    if matches!(kind, Preparation::New) {
+                        let value = crate::config::ConfigValue::Boolean(expected);
+                        let updated = match tokio::time::timeout(
+                            INITIAL_FAST_TIMEOUT,
+                            prepared.config.set(
+                                &rpc,
+                                &id,
+                                &prepared.branch,
+                                "fast",
+                                &value,
+                                crate::config::ConfigFormat::V2,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(updated)) => updated,
+                            Ok(Err(error)) => {
+                                if is_unattached_native_error(&error) {
+                                    let _ = rpc
+                                        .call(
+                                            "session.detach",
+                                            encode_native(SessionId { session_id: &id })?,
+                                        )
+                                        .await;
+                                }
+                                return Err(with_session_id(error, &id));
+                            }
+                            Err(_) => {
+                                return Err(with_session_id(
+                                    Error::new(
+                                        -32001,
+                                        "Timed out waiting for fast mode confirmation",
+                                    ),
+                                    &id,
+                                ));
+                            }
+                        };
+                        prepared.config = updated.config;
+                        if let Some(through) = updated.model_through {
+                            prepared.model_through = prepared.model_through.max(through);
+                        }
+                    } else {
+                        if !has_previous {
+                            let _ = rpc
+                                .call(
+                                    "session.detach",
+                                    encode_native(SessionId { session_id: &id })?,
+                                )
+                                .await;
+                        }
+                        return Err(session_config_mismatch("serviceTier"));
+                    }
+                }
                 mcp.ensure(&id).await?;
                 if !matches!(kind, Preparation::New) && rpc.supports(DIRECTORIES) {
                     reads.check_setup(&id, change.is_some()).await?;
@@ -2012,6 +2117,12 @@ impl Gateway {
                     .session
                     .as_ref()
                     .is_some_and(|capabilities| capabilities.compaction.is_some());
+                self.boolean_config_options = initialize
+                    .client_capabilities
+                    .session
+                    .as_ref()
+                    .and_then(|capabilities| capabilities.config_options.as_ref())
+                    .is_some_and(|capabilities| capabilities.boolean.is_some());
                 if ![
                     "session.create",
                     "session.attach",
@@ -2405,6 +2516,7 @@ impl Gateway {
                     Err(error) => return reply.respond_with_error(error),
                 };
                 let config = controls.configuration;
+                let fast = controls.fast;
                 if matches!(config.reasoning_effort, Some(PreferenceUpdate::Clear(_)))
                     && !rpc.supports("session.create.clearModelPreferences")
                 {
@@ -2421,16 +2533,30 @@ impl Gateway {
                 let managed = self.managed();
                 self.spawn_generation(rpc.generation(), async move {
                     let mut cwd = path.to_string_lossy().into_owned();
+                    let mut requested_fast = None;
                     let result = async {
                         check_roots(&roots).await?;
                         cwd = canonical(&path).await?;
-                        let (guard, initial) = if !initial.is_empty() {
+                        let (guard, initial) = if initial
+                            .iter()
+                            .any(|option| option.config_id.0.as_ref() != "fast")
+                        {
                             let guard = admission.clone().read_owned().await;
                             let (_, selected) =
                                 Config::preview(&rpc, &cwd, agent.as_deref(), &managed, initial)
                                     .await?;
                             (Some(guard), selected)
                         } else {
+                            let fast = fast.or_else(|| {
+                                initial.iter().find_map(|option| match &option.value {
+                                    v2::SessionConfigOptionValue::Boolean { value }
+                                        if option.config_id.0.as_ref() == "fast" =>
+                                    {
+                                        Some(*value)
+                                    }
+                                    _ => None,
+                                })
+                            });
                             let model = if let Some(model) = config.model_id {
                                 if !rpc.supports("provider.models.query") {
                                     return Err(Error::invalid_params());
@@ -2472,9 +2598,11 @@ impl Gateway {
                                         reasoning_effort: config.reasoning_effort,
                                         service_tier: None,
                                     },
+                                    fast,
                                 },
                             )
                         };
+                        requested_fast = initial.fast;
                         #[derive(Serialize)]
                         #[serde(rename_all = "camelCase")]
                         struct Create<'a> {
@@ -2515,15 +2643,17 @@ impl Gateway {
                         reply,
                         cwd,
                         servers,
+                        fast: requested_fast,
                         result,
                     }
                 });
             }
             "session/load" | "session/resume" => {
-                let expected_config = (controls.configuration
-                    != SessionConfigExpectation::default())
-                .then_some(controls.configuration);
-                if expected_config.is_some() && !rpc.supports("session.attach.expectedConfig") {
+                let expected_config =
+                    ExpectedConfig::from_controls(controls.configuration, controls.fast);
+                if expected_config.session.is_some()
+                    && !rpc.supports("session.attach.expectedConfig")
+                {
                     return reply.respond_with_error(crate::lody::unsupported("sessionConfig"));
                 }
                 let replay = request.method == "session/load";
@@ -2585,6 +2715,11 @@ impl Gateway {
                             || loading.system_prompt != prompt
                             || loading.roots != roots
                             || loading.expected_config != expected_config
+                            || (expected_config.fast.is_some()
+                                && loading
+                                    .waiters
+                                    .first()
+                                    .is_some_and(|waiter| matches!(waiter.kind, Preparation::New)))
                             || !self.mcp.can_coalesce(&id, &servers)
                         {
                             return reply.respond_with_error(busy());
@@ -2605,11 +2740,11 @@ impl Gateway {
                         if !replay
                             && !rpc.supports(DIRECTORIES)
                             && prompt.is_none()
-                            && expected_config.is_none()
+                            && expected_config.is_empty()
                             && session.cwd == cwd
                             && !self.mcp.supported()
                         {
-                            let response = session.config.response();
+                            let response = session.config.response(self.boolean_config_options);
                             let meta = self
                                 .declarations
                                 .model_capabilities
@@ -2664,10 +2799,10 @@ impl Gateway {
                 if v2 {
                     return self.fork_v2(rpc, request.params, reply);
                 }
-                let expected_config = (controls.configuration
-                    != SessionConfigExpectation::default())
-                .then_some(controls.configuration);
-                if expected_config.is_some() && !rpc.supports("session.fork.expectedConfig") {
+                let expected_config =
+                    ExpectedConfig::from_controls(controls.configuration, controls.fast);
+                if expected_config.session.is_some() && !rpc.supports("session.fork.expectedConfig")
+                {
                     return reply.respond_with_error(crate::lody::unsupported("sessionConfig"));
                 }
                 if !rpc.supports("session.turn.get") {
@@ -2739,6 +2874,7 @@ impl Gateway {
                         reply,
                         cwd,
                         servers,
+                        fast: None,
                         result,
                     }
                 });
@@ -3042,27 +3178,27 @@ impl Gateway {
                     (
                         args.session_id.to_string(),
                         "mode".to_owned(),
-                        args.mode_id.to_string(),
+                        crate::config::ConfigValue::Id(args.mode_id.to_string()),
                     )
                 } else if v2 {
                     let args = read!(v2::SetSessionConfigOptionRequest);
-                    let Some(value) = args.value.as_id() else {
+                    let Some(value) = crate::config::ConfigValue::from_v2(&args.value) else {
                         return reply.respond_with_error(Error::invalid_params());
                     };
                     (
                         args.session_id.to_string(),
                         args.config_id.to_string(),
-                        value.to_string(),
+                        value,
                     )
                 } else {
                     let args = read!(acp::SetSessionConfigOptionRequest);
-                    let acp::SessionConfigOptionValue::ValueId { value } = args.value else {
+                    let Some(value) = crate::config::ConfigValue::from_v1(&args.value) else {
                         return reply.respond_with_error(Error::invalid_params());
                     };
                     (
                         args.session_id.to_string(),
                         args.config_id.to_string(),
-                        value.to_string(),
+                        value,
                     )
                 };
                 if v2 && self.is_child_session(&id) {
@@ -3070,12 +3206,14 @@ impl Gateway {
                 }
                 if !v2
                     && key == "model"
+                    && let crate::config::ConfigValue::Id(model) = &value
                     && !self.sessions.contains_key(&id)
                     && rpc.supports("session.model.update.requireExpiredRoute")
                     && rpc.supports("session.model.get")
                 {
+                    let model = model.clone();
                     self.spawn(async move {
-                        let result = Config::recover_model(&rpc, &id, None, &value, false)
+                        let result = Config::recover_model(&rpc, &id, None, &model, false)
                             .await
                             .map(|config| crate::config::UpdatedConfig {
                                 config,
@@ -3111,10 +3249,17 @@ impl Gateway {
                     model_through: session.model_through,
                     branch: conversation.clone(),
                 };
+                let format = if v2 {
+                    crate::config::ConfigFormat::V2
+                } else {
+                    crate::config::ConfigFormat::V1 {
+                        boolean: self.boolean_config_options,
+                    }
+                };
                 self.spawn(async move {
                     let result = config
                         .clone()
-                        .set(&rpc, &id, &conversation, &key, &value, v2)
+                        .set(&rpc, &id, &conversation, &key, &value, format)
                         .await;
                     let refreshed = if let Err(error) = &result {
                         match error
@@ -3945,6 +4090,7 @@ impl Gateway {
                 reply,
                 cwd,
                 servers,
+                fast,
                 result,
             } => {
                 self.creating -= 1;
@@ -3963,7 +4109,15 @@ impl Gateway {
                                 kind: Preparation::New,
                             },
                             added,
-                            (None, None, roots, self.rpc.clone()),
+                            (
+                                ExpectedConfig {
+                                    session: None,
+                                    fast,
+                                },
+                                None,
+                                roots,
+                                self.rpc.clone(),
+                            ),
                             Some(route_admission),
                         )
                     }
@@ -4268,7 +4422,7 @@ impl Gateway {
                         let state = if opened.is_some() {
                             Default::default()
                         } else {
-                            session.config.response()
+                            session.config.response(self.boolean_config_options)
                         };
                         let lody = self
                             .declarations
@@ -4387,11 +4541,7 @@ impl Gateway {
                         if loading.mcp_added {
                             let released = self.mcp.release(&id);
                             self.tasks.spawn(released);
-                            if let Some(Value::Object(data)) = &mut error.data {
-                                data.insert("sessionId".into(), json!(id));
-                            } else {
-                                error.data = Some(json!({"sessionId":id}));
-                            }
+                            error = with_session_id(error, &id);
                         }
                         if let Some(mut previous) = loading.previous {
                             previous.goal.owner = preparation;
@@ -4400,17 +4550,7 @@ impl Gateway {
                             self.apply_live_set(&id, loading.live);
                             self.goal_read(&id, None)?;
                         } else if error.code != agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
-                            && !error.data.as_ref().is_some_and(|data| {
-                                matches!(
-                                    data["nativeAppError"].as_str(),
-                                    Some(
-                                        "session_config_mismatch"
-                                            | "provider_route_conflict"
-                                            | "provider_route_unavailable"
-                                            | "provider_route_disabled"
-                                    )
-                                )
-                            })
+                            && !is_unattached_native_error(&error)
                         {
                             let rpc = self.rpc.clone();
                             let detached = id.clone();
@@ -4698,7 +4838,7 @@ impl Gateway {
                 let Some(cursor) = cursor else {
                     return reply.respond_with_result(result.and_then(|updated| {
                         encode_native(acp::SetSessionConfigOptionResponse::new(
-                            updated.config.options(),
+                            updated.config.options(self.boolean_config_options),
                         ))
                     }));
                 };
@@ -4768,7 +4908,7 @@ impl Gateway {
                     reply.respond(acp::SetSessionModeResponse::new())?;
                 } else {
                     reply.respond(acp::SetSessionConfigOptionResponse::new(
-                        session.config.options(),
+                        session.config.options(self.boolean_config_options),
                     ))?;
                 }
                 self.update_configured(&id).await?;
@@ -5206,8 +5346,15 @@ impl Gateway {
                             self.update(
                                 &id,
                                 acp::SessionUpdate::ConfigOptionUpdate(
-                                    acp::ConfigOptionUpdate::new(session.config.options())
-                                        .meta(history(chain_through, before, complete, true)),
+                                    acp::ConfigOptionUpdate::new(
+                                        session.config.options(self.boolean_config_options),
+                                    )
+                                    .meta(history(
+                                        chain_through,
+                                        before,
+                                        complete,
+                                        true,
+                                    )),
                                 ),
                             )
                             .await?;
