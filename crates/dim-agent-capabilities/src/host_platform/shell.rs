@@ -165,10 +165,12 @@ impl ShellCommand {
             let state = self.state.lock().unwrap();
             (state.tail.clone(), state.bytes, state.omitted > 0)
         };
+        let sanitized = super::output::sanitize(&tail);
+        let text = tail_lines(&sanitized, super::output::OUTPUT_PREVIEW_MAX_LINES);
         crate::host_platform::command::OutputTail {
-            text: super::output::sanitize(&tail),
+            truncated: truncated || text.len() < sanitized.len(),
+            text: text.to_owned(),
             total_bytes,
-            truncated,
         }
     }
 
@@ -191,6 +193,17 @@ impl ShellCommand {
             retained_from: 0,
             reset: None,
         })
+    }
+}
+
+fn tail_lines(text: &str, max_lines: usize) -> &str {
+    if max_lines == 0 || text.is_empty() {
+        return "";
+    }
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    match body.rmatch_indices('\n').nth(max_lines - 1) {
+        Some((index, _)) => &text[index + 1..],
+        None => text,
     }
 }
 
@@ -1276,5 +1289,81 @@ mod shell_marker_tests {
     fn the_init_line_reports_its_last_marker() {
         let line = "__DIM_START_aaaabbbb_ccccdddd____DIM_END_eeeeffff_00001111__0\n";
         assert_eq!(last_full_marker(line), Some(("__DIM_END_", "0\n")));
+    }
+
+    #[test]
+    fn shell_command_tail_bounds_lines_and_preserves_trailing_newline() {
+        let start = "__DIM_START_1111aaaa_2222bbbb__";
+        let end = "__DIM_END_3333cccc_4444dddd__";
+        let run = |payload: &str| {
+            let shell = test_shell();
+            let command =
+                ShellCommand::new(shell.clone(), start.into(), end.into(), shell.path.clone());
+            assert!(command.feed(&format!("{start}{payload}")).is_none());
+            let tail = command.tail();
+            drop(command);
+            let _ = std::fs::remove_file(&shell.path);
+            tail
+        };
+
+        let lines = |range: std::ops::RangeInclusive<usize>, trailing_newline: bool| -> String {
+            let mut text = String::new();
+            let last = *range.end();
+            for number in range {
+                use std::fmt::Write;
+                let _ = write!(text, "{number}");
+                if trailing_newline || number < last {
+                    text.push('\n');
+                }
+            }
+            text
+        };
+
+        let exact_limit = crate::host_platform::output::OUTPUT_PREVIEW_MAX_LINES;
+        let exact = lines(1..=exact_limit, true);
+        let tail = run(&exact);
+        assert_eq!(tail.text, exact);
+        assert_eq!(tail.text.lines().count(), exact_limit);
+        assert!(tail.text.ends_with('\n'));
+        assert!(!tail.truncated);
+
+        let over_by_one = lines(1..=exact_limit + 1, true);
+        let tail = run(&over_by_one);
+        assert_eq!(tail.text, lines(2..=exact_limit + 1, true));
+        assert_eq!(tail.text.lines().count(), exact_limit);
+        assert!(tail.text.ends_with('\n'));
+        assert!(tail.truncated);
+
+        let three_thousand = format!("{}\x01\n3000\n", lines(1..=2999, false));
+        assert!(three_thousand.len() < 16_000);
+        let tail = run(&three_thousand);
+        assert_eq!(tail.text, lines(1001..=3000, true));
+        assert_eq!(tail.text.lines().count(), exact_limit);
+        assert!(tail.text.ends_with('\n'));
+        assert!(!tail.text.contains('\x01'));
+        assert!(tail.truncated);
+        assert_eq!(tail.total_bytes, three_thousand.len() as u64);
+
+        let no_trailing_exact = lines(1..=exact_limit, false);
+        let tail = run(&no_trailing_exact);
+        assert_eq!(tail.text, no_trailing_exact);
+        assert_eq!(tail.text.lines().count(), exact_limit);
+        assert!(!tail.text.ends_with('\n'));
+        assert!(!tail.truncated);
+
+        let no_trailing_over = lines(1..=exact_limit + 1, false);
+        let tail = run(&no_trailing_over);
+        assert_eq!(tail.text, lines(2..=exact_limit + 1, false));
+        assert_eq!(tail.text.lines().count(), exact_limit);
+        assert!(!tail.text.ends_with('\n'));
+        assert!(tail.truncated);
+
+        let no_trailing_3000 = lines(1..=3000, false);
+        assert!(no_trailing_3000.len() < 16_000);
+        let tail = run(&no_trailing_3000);
+        assert_eq!(tail.text, lines(1001..=3000, false));
+        assert_eq!(tail.text.lines().count(), exact_limit);
+        assert!(!tail.text.ends_with('\n'));
+        assert!(tail.truncated);
     }
 }

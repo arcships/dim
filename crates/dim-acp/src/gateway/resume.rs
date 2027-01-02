@@ -4338,9 +4338,6 @@ impl Gateway {
                     crate::lookup_gate::pause(&format!("fork:{source}")).await;
                     return Err(v2::Error::session_not_found(source).into());
                 };
-                if found.cwd != cwd {
-                    return Err(Error::invalid_params());
-                }
                 let (created, _route_admission) = fork::create(
                     &rpc,
                     found,
@@ -4348,7 +4345,7 @@ impl Gateway {
                     fork_turn.as_deref(),
                     None,
                     admission,
-                    (prompt, &roots),
+                    (&cwd, prompt, &roots),
                 )
                 .await?;
                 let id = created.session_id;

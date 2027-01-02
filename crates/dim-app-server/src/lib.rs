@@ -204,6 +204,15 @@ impl ServerConfig {
         self.product_home.is_some() || self.model_catalog.is_some()
     }
 
+    pub(crate) async fn local_session_cwd(
+        &self,
+        cwd: &str,
+    ) -> std::result::Result<String, RpcError> {
+        let resolved = protocol::session_cwd(cwd).await?;
+        self.check_local_cwd(Path::new(&resolved))?;
+        Ok(resolved)
+    }
+
     pub(crate) fn check_local_cwd(
         &self,
         cwd: &Path,
@@ -2319,9 +2328,11 @@ pub(crate) fn register_names(catalog: &mut dim_agent_runtime::names::ServiceCata
     catalog.register_shared_instance("collaborationSession", SESSION_GROUP);
     register::<mcp::McpSession>(catalog, Some(SESSION_GROUP));
     register::<dim_agent_capabilities::file_storage::plugin_files::PluginFiles>(catalog, None);
+    register::<dim_agent_capabilities::file_storage::plugin_records::PluginRecords>(catalog, None);
     catalog.register_shared(dim_agent_runtime::names::name_of::<CallChannel>());
     for name in [
         "pluginFiles",
+        "pluginRecords",
         "processActivity",
         "sessions",
         "sessionFiles",

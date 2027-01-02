@@ -309,6 +309,107 @@ async fn reading_foreground_output_preserves_tool_and_model_text() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foreground_persistent_shell_tail_caps_at_2000_lines_within_byte_budget() {
+    let mut shell = Shell::launch_with(json!({
+        "tools":["execute"],
+        "toolMode":"shell",
+        "permissionPolicy":{"preset":"full-access"}
+    }))
+    .await;
+    let session = shell
+        .server
+        .agent()
+        .unwrap()
+        .get_session(&shell.sid)
+        .unwrap();
+    let ready = shell.work.join("ready");
+    let gate = shell.work.join("gate");
+    for fifo in [&ready, &gate] {
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let branch = json!({"sessionId":shell.sid,"branchId":"main"});
+    let command = "seq 1 3000; echo ok > ready; read line < gate";
+    let prompt = format!(
+        "tool:execute {}",
+        json!({"command":command,"title":"Emit 3000 short lines"})
+    );
+    session
+        .submit(prompt, InputMode::Queue, "main")
+        .await
+        .unwrap();
+
+    let ready_text =
+        tokio::time::timeout(Duration::from_secs(10), tokio::fs::read_to_string(&ready))
+            .await
+            .expect("shell finished emitting 3000 lines")
+            .unwrap();
+    assert_eq!(ready_text.trim(), "ok");
+
+    let expected_lines: Vec<String> = (1001..=3000).map(|number| number.to_string()).collect();
+    let tail = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reply = shell
+                .client
+                .rpc("session.exec.foreground", branch.clone())
+                .await;
+            assert_ok(&reply);
+            let tasks = reply["result"]["tasks"].as_array().unwrap();
+            if tasks.is_empty() {
+                tokio::task::yield_now().await;
+                continue;
+            }
+            assert_eq!(tasks.len(), 1);
+            let mut params = branch.clone();
+            params["taskId"] = tasks[0]["taskId"].clone();
+            let output = shell.client.rpc("session.exec.output", params).await;
+            assert_ok(&output);
+            let text = output["result"]["text"].as_str().unwrap().to_owned();
+            if text.lines().last() == Some("3000") && text.ends_with('\n') {
+                return text;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("foreground persistent shell exposes the last 2,000 lines");
+
+    assert_eq!(tail.lines().collect::<Vec<_>>(), expected_lines);
+    assert!(tail.ends_with('\n'));
+    assert!(tail.len() < 16_000);
+    assert_eq!(
+        shell
+            .client
+            .rpc("session.exec.pending", branch.clone())
+            .await["result"]["tasks"],
+        json!([])
+    );
+
+    tokio::fs::write(&gate, b"done\n").await.unwrap();
+    session.idle("main").await.unwrap();
+    assert_eq!(
+        shell.client.rpc("session.exec.foreground", branch).await["result"],
+        json!({"tasks":[]})
+    );
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let result = events
+        .iter()
+        .rev()
+        .find_map(|event| match &event.kind {
+            EventKind::ToolResult(data) => Some(&data.results[0]),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(result.result.is_error, Some(true), "{result:?}");
+    shell.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn background_exec_output_is_live_bounded_and_scoped() {
     let mut shell = Shell::launch_with(json!({
         "tools":["exec", "read", "wait", "execute"], "permissionPolicy":{"preset":"full-access"}
