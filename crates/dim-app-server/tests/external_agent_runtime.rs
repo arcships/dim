@@ -568,6 +568,8 @@ impl HostDispatch for MockExternalAgentService {
                         display_name: "Mock V1".into(),
                         reasoning_efforts: vec!["low".into(), "high".into()],
                         context_window: Some(128_000),
+                        service_tiers: vec!["default".into(), "priority".into()],
+                        default_service_tier: None,
                     }],
                     default_model_id: Some("mock-v1".into()),
                 };
@@ -8189,6 +8191,159 @@ async fn external_agent_configured_model_mode_restores_across_restart_and_prefli
         .join()
         .await
         .expect("restarted configured server shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn external_agent_service_tier_flows_through_probe_create_preview_update_and_turns() {
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new()
+            .prefix("dim-ext-tier-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in("/tmp")
+            .expect("temp dir");
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+            .expect("private dir permissions");
+        dir
+    };
+    #[cfg(not(unix))]
+    let dir = tempfile::Builder::new()
+        .prefix("dim-ext-tier-")
+        .tempdir()
+        .expect("temp dir");
+    let home = dir.path().join("home");
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir_all(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let server = start_configured_model_external_server(&home, &work_dir).await;
+    let mut client = RpcClient::connect_local(&server).await;
+    let state = MockDriverState::new(
+        "codex",
+        MockTurnBehavior::SimpleText {
+            text: "tier-ok".into(),
+            resume_token: Some("tier-tok-1".into()),
+        },
+    );
+    let _plugin = server.root().plugin(MockExternalAgentPlugin {
+        service_name: "externalAgent@codex".into(),
+        state: state.clone(),
+    });
+    wait_for_agent(&mut client, "external:codex", true).await;
+
+    let probe = client
+        .rpc("agent.driver.probe", json!({ "agentId": "external:codex" }))
+        .await;
+    assert_ok(&probe);
+    assert_eq!(
+        probe["result"]["models"][0]["serviceTiers"],
+        json!(["default", "priority"])
+    );
+
+    let draft_preview = client
+        .rpc(
+            "session.model.preview",
+            json!({
+                "agentId": "external:codex",
+                "cwd": work_dir.display().to_string(),
+                "model": { "provider": "codex", "modelId": "mock-v1" },
+                "modelPreferences": {
+                    "reasoningEffort": "high",
+                    "serviceTier": "priority"
+                }
+            }),
+        )
+        .await;
+    assert_ok(&draft_preview);
+    assert_eq!(
+        draft_preview["result"]["modelPreferences"],
+        json!({ "reasoningEffort": "high", "serviceTier": "priority" })
+    );
+
+    let created = client
+        .rpc(
+            "session.create",
+            json!({
+                "agentId": "external:codex",
+                "cwd": work_dir.display().to_string(),
+                "model": { "provider": "codex", "modelId": "mock-v1" },
+                "modelPreferences": {
+                    "reasoningEffort": "high",
+                    "serviceTier": "priority"
+                }
+            }),
+        )
+        .await;
+    assert_ok(&created);
+    assert_eq!(
+        created["result"]["modelPreferences"],
+        json!({ "reasoningEffort": "high", "serviceTier": "priority" })
+    );
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    let attached = client
+        .rpc("session.attach", json!({ "sessionId": sid }))
+        .await;
+    assert_ok(&attached);
+
+    submit_and_wait_turn_end(&mut client, &sid, "fast turn 1").await;
+    let turns = wait_for_recorded_turns(&state, 1).await;
+    assert_eq!(turns[0].reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(turns[0].service_tier.as_deref(), Some("priority"));
+
+    let updated = client
+        .rpc(
+            "session.model.update",
+            json!({
+                "sessionId": sid,
+                "modelPreferences": {
+                    "serviceTier": "default"
+                }
+            }),
+        )
+        .await;
+    assert_ok(&updated);
+
+    let preview_after = client
+        .rpc(
+            "session.model.preview",
+            json!({ "sessionId": sid, "cwd": work_dir.display().to_string() }),
+        )
+        .await;
+    assert_ok(&preview_after);
+    assert_eq!(
+        preview_after["result"]["modelPreferences"],
+        json!({ "reasoningEffort": "high", "serviceTier": "default" })
+    );
+
+    submit_and_wait_turn_end(&mut client, &sid, "standard turn 2").await;
+    let turns = wait_for_recorded_turns(&state, 2).await;
+    assert_eq!(turns[1].service_tier.as_deref(), Some("default"));
+
+    let cleared = client
+        .rpc(
+            "session.model.update",
+            json!({
+                "sessionId": sid,
+                "modelPreferences": {
+                    "serviceTier": { "action": "clear" }
+                }
+            }),
+        )
+        .await;
+    assert_ok(&cleared);
+
+    submit_and_wait_turn_end(&mut client, &sid, "cleared turn 3").await;
+    let turns = wait_for_recorded_turns(&state, 3).await;
+    assert_eq!(turns[2].service_tier, None);
+
+    server.shutdown();
+    server.join().await.expect("server shutdown");
 }
 
 #[cfg(unix)]

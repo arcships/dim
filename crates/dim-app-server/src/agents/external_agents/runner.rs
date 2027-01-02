@@ -899,7 +899,7 @@ impl RunnerState {
             .collect())
     }
 
-    fn current_model_and_reasoning(&self) -> (Option<String>, Option<String>) {
+    fn current_model_preferences(&self) -> (Option<String>, Option<String>, Option<String>) {
         let prompt_cfg = self
             .prompt_snapshot
             .as_ref()
@@ -912,26 +912,16 @@ impl RunnerState {
             ),
         };
         let model_id = (!model_id.trim().is_empty()).then_some(model_id);
-        let reasoning_effort = model_config.as_ref().and_then(|cfg| {
-            cfg.reasoning
-                .as_ref()
-                .and_then(|reasoning| reasoning.effort.clone())
-                .or_else(|| {
-                    cfg.provider_options.as_ref().and_then(|options| {
-                        options
-                            .openai
-                            .as_ref()
-                            .and_then(|o| o.reasoning_effort.clone())
-                            .or_else(|| {
-                                options
-                                    .openai_compatible
-                                    .as_ref()
-                                    .and_then(|o| o.reasoning_effort.clone())
-                            })
-                    })
-                })
-        });
-        (model_id, reasoning_effort)
+        let preferences = model_config
+            .as_ref()
+            .and_then(crate::provider::external_selection_preferences);
+        let reasoning_effort = preferences
+            .as_ref()
+            .and_then(|prefs| prefs.reasoning_effort.clone());
+        let service_tier = preferences
+            .as_ref()
+            .and_then(|prefs| prefs.service_tier.clone());
+        (model_id, reasoning_effort, service_tier)
     }
 
     fn current_execution_context(&self) -> Result<ExecutionContext, ExternalAgentError> {
@@ -1057,7 +1047,7 @@ impl RunnerState {
         } else {
             Vec::new()
         };
-        let (model_id, reasoning_effort) = self.current_model_and_reasoning();
+        let (model_id, reasoning_effort, service_tier) = self.current_model_preferences();
         let permission_preset = self
             .permission_state
             .as_ref()
@@ -1106,6 +1096,7 @@ impl RunnerState {
             input,
             model_id,
             reasoning_effort,
+            service_tier,
             permission_preset,
             execution,
             resume_token: resume_token.clone(),

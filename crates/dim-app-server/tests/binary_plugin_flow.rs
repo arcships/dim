@@ -141,6 +141,8 @@ impl HostDispatch for FixtureDriverService {
                         display_name: "Binary V1".into(),
                         reasoning_efforts: vec!["low".into(), "high".into()],
                         context_window: Some(64_000),
+                        service_tiers: Vec::new(),
+                        default_service_tier: None,
                     }],
                     default_model_id: Some("binary-v1".into()),
                 };
