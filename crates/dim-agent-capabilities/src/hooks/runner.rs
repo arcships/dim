@@ -786,7 +786,7 @@ impl HooksRuntime {
             source = %handler.source,
             event = handler.event.name(),
             reason = %reason,
-            stderr = %stderr,
+            stderr_bytes = stderr.len(),
             duration_ms = duration.as_millis() as u64,
             "{message}"
         );
@@ -1332,7 +1332,7 @@ fn report_ignored_fields(object: &serde_json::Map<String, Value>) {
         named.extend(named_in(output));
     }
     if !named.is_empty() {
-        tracing::warn!(
+        tracing::info!(
             fields = %named.join(","),
             "hook output fields ignored"
         );
@@ -4245,5 +4245,92 @@ mod tests {
             .expect("finish releases waiter")
             .unwrap();
         assert!(dropped.gate().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_hook_warning_logs_stderr_bytes_without_plaintext_stderr() {
+        type CapturedEvent = (tracing::Level, std::collections::BTreeMap<String, String>);
+        #[derive(Clone, Default)]
+        struct CapturedLog {
+            events: Arc<Mutex<Vec<CapturedEvent>>>,
+        }
+        struct CapturedFields<'a>(&'a mut std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for CapturedFields<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0.insert(field.name().into(), value.to_string());
+            }
+        }
+        impl tracing::Subscriber for CapturedLog {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = std::collections::BTreeMap::new();
+                event.record(&mut CapturedFields(&mut fields));
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), fields));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("dim-hooks-stderr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = test_runtime(
+            &dir,
+            Arc::new(DocumentSources {
+                document: HooksDocument::default(),
+            }),
+        )
+        .await;
+        let handler = HookHandler {
+            event: HookEvent::SessionStart,
+            source: HookSourceId::User,
+            timeout: Duration::from_secs(30),
+            explicit_timeout: false,
+            on_failure: OnFailure::Continue,
+            asynchronous: false,
+            execution: HookExecution::Command {
+                plugin_root: None,
+                command: "false".into(),
+                command_windows: None,
+            },
+        };
+        let secret = "SECRET_TOKEN_SHOULD_NOT_LOG";
+        let result = HookResult::Failed {
+            reason: "exited with exit status: 1".into(),
+            stderr: secret.into(),
+        };
+        let log = CapturedLog::default();
+        tracing::subscriber::with_default(log.clone(), || {
+            runtime.report(&handler, &result, Duration::from_millis(7));
+        });
+        let events = log.events.lock().unwrap();
+        assert!(
+            events.iter().any(|(level, fields)| {
+                *level == tracing::Level::WARN
+                    && fields.get("message").map(String::as_str) == Some("hook command failed")
+                    && fields.get("stderr_bytes").map(String::as_str)
+                        == Some(secret.len().to_string().as_str())
+                    && !fields.contains_key("stderr")
+                    && fields.values().all(|value| !value.contains(secret))
+            }),
+            "expected WARN hook command failed with stderr_bytes and no plaintext stderr, got {events:?}"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

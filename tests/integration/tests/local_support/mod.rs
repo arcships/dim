@@ -29,8 +29,10 @@ use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 
 pub const FLOW_GUARD: std::time::Duration = std::time::Duration::from_secs(60);
 
-pub const APP_SERVER_DEFAULT_FILTER: &str =
-    "error,dim_app_server=warn,dim_agent_aimux=warn,dim_codemode=warn";
+pub const APP_SERVER_DEFAULT_FILTER: &str = concat!(
+    "error,dim_app_server=warn,dim_agent_aimux=warn,",
+    "dim_codemode=warn,dim_agent_capabilities::hooks=warn",
+);
 
 #[derive(Clone, Default)]
 pub struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
