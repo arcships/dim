@@ -513,9 +513,9 @@ pub enum ModelCycleDirection {
     Previous,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum ModelCycleNotice {
-    Switched,
+    Switched(Box<Configuration>),
     OnlyOne,
     NoneAvailable,
 }

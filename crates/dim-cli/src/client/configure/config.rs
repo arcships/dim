@@ -13,9 +13,11 @@ pub(crate) fn saved_model_shortlist(home: &Path) -> Vec<dim_agent_types::ModelId
     };
     let mut unique = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Ok(model) = serde_json::from_value::<dim_agent_types::ModelId>(entry) else {
+        let Ok(mut model) = serde_json::from_value::<dim_agent_types::ModelId>(entry) else {
             continue;
         };
+        model.provider_id = model.provider_id.trim().to_owned();
+        model.model_id = model.model_id.trim().to_owned();
         if !model.provider_id.is_empty() && !model.model_id.is_empty() && !unique.contains(&model) {
             unique.push(model);
         }

@@ -1635,6 +1635,7 @@ impl Worker {
                 reasoning_effort,
                 label,
             } => {
+                self.cancel_model_cycle();
                 if let Err(error) = self
                     .select_model(provider_id, model_id, reasoning_effort, label)
                     .await
@@ -1643,9 +1644,7 @@ impl Worker {
                 }
             }
             Command::CycleModel(direction) => {
-                if let Err(error) = self.cycle_model_once(direction).await {
-                    self.send(Update::Notice(format!("Model switch failed: {error}")));
-                }
+                self.start_or_append_cycle_model(direction).await?;
             }
             Command::AskAnswers {
                 session_id,

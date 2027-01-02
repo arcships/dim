@@ -194,6 +194,8 @@ impl Worker {
             ui_id: None,
             shell_stops: Vec::new(),
             model: None,
+            model_cycle: None,
+            ready_submits: std::collections::VecDeque::new(),
             line_configurations: Default::default(),
             unreadable_line: None,
             preview: None,
@@ -522,6 +524,7 @@ impl Worker {
             self.session_title = stored_title(attached.title.as_deref()).map(str::to_owned);
             self.title_revision = attached.title_revision;
             self.session_id = session_id.clone();
+            self.cancel_model_cycle();
             self.shutdown_interrupted = false;
             self.model_session = Some(session_id.clone());
             self.unreadable_line = None;
@@ -862,6 +865,7 @@ impl Worker {
         let focus_before = self.focus.clone();
         let old_instance = self.client.instance_id().to_owned();
         let config = self.client.connection_config().clone();
+        self.cancel_model_cycle_for_reconnect();
         preparation.abort_all();
         self.leaf_closed = None;
         self.ui_identity = None;
@@ -886,36 +890,7 @@ impl Worker {
                     let Some(command) = command else {
                         return ReconnectOutcome::Exited;
                     };
-                    match command {
-                        Command::SubmitDraft { parts, .. } => {
-                            self.send(Update::DraftNotSent {
-                                parts,
-                                message: "Reconnecting to App Server".into(),
-                            });
-                        }
-                        Command::Submit { .. } => {
-                            self.send(Update::SubmitNotSent("Reconnecting to App Server".into()));
-                        }
-                        Command::SubmitNow { .. } => {
-                            self.send(Update::Stopped {
-                                error: Some("Reconnecting to App Server".into()),
-                            });
-                        }
-                        Command::ShellRun { run_id, .. } => {
-                            self.send(Update::ShellDone {
-                                run_id,
-                                result: Err("Reconnecting to App Server".into()),
-                            });
-                        }
-                        Command::ShellStop { run_id } => {
-                            if let Some(shell) = &mut self.shell
-                                && shell.run_id() == run_id
-                            {
-                                shell.set_stop_requested(true);
-                            }
-                        }
-                        _ => {}
-                    }
+                    self.reject_reconnecting_command(command);
                 }
                 () = tokio::time::sleep_until(wake) => {
                     if Instant::now() >= deadline {
@@ -964,6 +939,39 @@ impl Worker {
         }
     }
 
+    pub(super) fn reject_reconnecting_command(&mut self, command: Command) {
+        match command {
+            Command::SubmitDraft { parts, .. } => {
+                self.send(Update::DraftNotSent {
+                    parts,
+                    message: "Reconnecting to App Server".into(),
+                });
+            }
+            Command::Submit { .. } => {
+                self.send(Update::SubmitNotSent("Reconnecting to App Server".into()));
+            }
+            Command::SubmitNow { .. } => {
+                self.send(Update::Stopped {
+                    error: Some("Reconnecting to App Server".into()),
+                });
+            }
+            Command::ShellRun { run_id, .. } => {
+                self.send(Update::ShellDone {
+                    run_id,
+                    result: Err("Reconnecting to App Server".into()),
+                });
+            }
+            Command::ShellStop { run_id } => {
+                if let Some(shell) = &mut self.shell
+                    && shell.run_id() == run_id
+                {
+                    shell.set_stop_requested(true);
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) async fn restore_after_reconnect(
         &mut self,
         old_instance: &str,
@@ -973,6 +981,7 @@ impl Worker {
     ) -> crate::Result<()> {
         let same_instance = self.client.instance_id() == old_instance;
         self.opening_reads.clear();
+        self.cancel_model_cycle_for_reconnect();
         self.catalog_request = None;
         self.active_sessions_request = None;
         self.requeue_interrupted_reads();
@@ -1191,6 +1200,7 @@ impl Worker {
             return;
         }
         self.default_branch = branch;
+        self.cancel_model_cycle();
         self.moves += 1;
         self.reset_inherited();
         self.directory_request = None;

@@ -18,6 +18,62 @@ pub(super) fn catalog_features(entry: Option<CatalogModel>) -> Update {
     }
 }
 
+const SHORTLIST_BATCH_LIMIT: usize = 8;
+const CATALOG_CYCLE_PAGE_LIMIT: u32 = 128;
+
+#[derive(Clone)]
+pub(super) struct CycleCandidate {
+    provider_id: String,
+    model_id: String,
+    effort: Option<String>,
+    images: bool,
+    service_tiers: bool,
+}
+
+impl CycleCandidate {
+    fn features(&self) -> Update {
+        Update::ModelFeatures {
+            images: self.images,
+            service_tiers: self.service_tiers,
+        }
+    }
+}
+
+struct CycleState {
+    session_id: String,
+    branch_id: String,
+    directions: Vec<ModelCycleDirection>,
+    after_adopt: Vec<ModelCycleDirection>,
+    candidates: Vec<CycleCandidate>,
+    deferred_submits: std::collections::VecDeque<Command>,
+}
+
+pub(super) struct ModelCycle {
+    state: CycleState,
+    stage: CycleStage,
+}
+
+enum CycleStage {
+    ReadLineConfig {
+        request_id: u64,
+        shortlist: Vec<ModelId>,
+    },
+    QueryShortlist {
+        in_flight: Vec<(u64, usize)>,
+        shortlist: Vec<ModelId>,
+        resolved: Vec<Option<CycleCandidate>>,
+        next_index: usize,
+    },
+    QueryCatalog {
+        request_id: u64,
+        seen: std::collections::HashSet<(String, String)>,
+    },
+    Adopt {
+        request_id: u64,
+        target: CycleCandidate,
+    },
+}
+
 pub(super) struct Login {
     pub(super) tag: u64,
     pub(super) migrate_legacy: bool,
@@ -676,8 +732,64 @@ impl Worker {
         self.send(Update::Ready(configuration));
     }
 
+    fn branch_configuration(&self, branch_id: &str) -> Option<&Configuration> {
+        if self.session_id.is_empty() {
+            return self.model.as_ref().or(self.preview.as_ref());
+        }
+        if branch_id == self.default_branch {
+            self.model.as_ref().or_else(|| {
+                self.line_configurations
+                    .get(branch_id)
+                    .map(|known| &known.configuration)
+            })
+        } else {
+            self.line_configurations
+                .get(branch_id)
+                .map(|known| &known.configuration)
+        }
+    }
+
+    fn apply_adopted_configuration(
+        &mut self,
+        branch_id: &str,
+        configuration: Configuration,
+        features: Option<Update>,
+    ) {
+        if self.session_id.is_empty() {
+            self.model_session = None;
+            self.pending = None;
+            self.model = Some(configuration.clone());
+            self.preview = Some(configuration.clone());
+            self.send(Update::Ready(configuration));
+            if let Some(features) = features {
+                self.send(features);
+            }
+            return;
+        }
+        let sequence = self
+            .line_configurations
+            .get(branch_id)
+            .map_or(0, |known| known.sequence);
+        self.line_configurations.insert(
+            branch_id.to_owned(),
+            LineConfiguration {
+                sequence,
+                configuration: configuration.clone(),
+            },
+        );
+        if branch_id == self.default_branch {
+            self.model = Some(configuration.clone());
+            self.send(Update::Ready(configuration));
+            if let Some(features) = features {
+                self.send(features);
+            }
+            self.context_stale = true;
+        }
+    }
+
     pub(super) async fn adopt_model(
         &mut self,
+        branch_id: String,
         provider_id: String,
         model_id: String,
         effort_hint: Option<String>,
@@ -687,33 +799,17 @@ impl Worker {
             model: ModelId,
         }
         if self.session_id.is_empty() {
-            self.model_session = None;
-            self.pending = None;
             let model = ModelId {
                 provider_id,
                 model_id,
             };
             let features = self.model_features(&model).await;
-            let configuration = Configuration {
-                catalog_provider_id: None,
-                provider_id: model.provider_id.clone(),
-                model_id: model.model_id.clone(),
-                capability_snapshot: None,
-                model_preferences: effort_hint.map(|effort| ModelPreferences {
-                    reasoning_effort: Some(effort),
-                    service_tier: None,
-                }),
-                auto_compact_window: None,
-                auto_compact_window_explicit: false,
-            };
-            self.model = Some(configuration.clone());
-            self.preview = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
-            self.send(features);
+            let configuration = build_adopted_configuration(None, &model, effort_hint);
+            self.apply_adopted_configuration(&branch_id, configuration, Some(features));
             return Ok(model);
         }
         let target = (provider_id.clone(), model_id.clone());
-        let params = json!({"sessionId":self.session_id,"branchId":self.focus,"providerId":provider_id,"modelId":model_id});
+        let params = json!({"sessionId":self.session_id,"branchId":branch_id,"providerId":provider_id,"modelId":model_id});
         let updated: Updated = match self.client.typed("session.model.update", params).await {
             Ok(updated) => updated,
             Err(error) => {
@@ -725,54 +821,15 @@ impl Worker {
                 .await);
             }
         };
-        let features = self.model_features(&updated.model).await;
-        let model_preferences = match (
-            self.model
-                .as_ref()
-                .filter(|shown| {
-                    shown.provider_id == updated.model.provider_id
-                        && shown.model_id == updated.model.model_id
-                })
-                .and_then(|shown| shown.model_preferences.clone()),
-            effort_hint,
-        ) {
-            (Some(mut existing), Some(effort)) => {
-                existing.reasoning_effort = Some(effort);
-                Some(existing)
-            }
-            (Some(existing), None) => Some(existing),
-            (None, Some(effort)) => Some(ModelPreferences {
-                reasoning_effort: Some(effort),
-                service_tier: None,
-            }),
-            (None, None) => None,
+        let features = if branch_id == self.default_branch {
+            Some(self.model_features(&updated.model).await)
+        } else {
+            None
         };
-        let inherited = self.model.as_ref().map(|shown| {
-            (
-                shown.auto_compact_window,
-                shown.auto_compact_window_explicit,
-            )
-        });
-        let configuration = Configuration {
-            catalog_provider_id: None,
-            provider_id: updated.model.provider_id.clone(),
-            model_id: updated.model.model_id.clone(),
-            capability_snapshot: self
-                .model
-                .as_ref()
-                .filter(|shown| {
-                    shown.provider_id == updated.model.provider_id
-                        && shown.model_id == updated.model.model_id
-                })
-                .and_then(|shown| shown.capability_snapshot.clone()),
-            model_preferences,
-            auto_compact_window: inherited.and_then(|(window, _)| window),
-            auto_compact_window_explicit: inherited.is_some_and(|(_, explicit)| explicit),
-        };
-        self.model = Some(configuration.clone());
-        self.send(Update::Ready(configuration));
-        self.send(features);
-        self.context_stale = true;
+        let existing = self.branch_configuration(&branch_id).cloned();
+        let configuration =
+            build_adopted_configuration(existing.as_ref(), &updated.model, effort_hint);
+        self.apply_adopted_configuration(&branch_id, configuration, features);
         Ok(updated.model)
     }
 
@@ -787,8 +844,9 @@ impl Worker {
             self.save_reasoning_effort(&provider_id, &model_id, effort)
                 .await?;
         }
+        let branch_id = self.focus.clone();
         let model = self
-            .adopt_model(provider_id, model_id, reasoning_effort)
+            .adopt_model(branch_id, provider_id, model_id, reasoning_effort)
             .await?;
         if let Err(error) = self.make_default(&model, &label).await {
             self.send(Update::Notice(format!(
@@ -798,92 +856,538 @@ impl Worker {
         Ok(())
     }
 
-    pub(super) async fn all_selectable_models(&mut self) -> crate::Result<Vec<ModelItem>> {
-        let mut models = Vec::new();
-        let mut cursor = None;
-        let mut seen = std::collections::HashSet::new();
-        loop {
-            let page = self.models(String::new(), cursor).await?;
-            models.extend(page.models);
-            match page.next {
-                Some(next) if seen.insert((next.provider_id.clone(), next.model_id.clone())) => {
-                    cursor = Some(next);
+    pub(super) fn defer_submit_during_model_cycle(&mut self, command: Command) -> Option<Command> {
+        if matches!(
+            command,
+            Command::Submit { .. } | Command::SubmitDraft { .. } | Command::SubmitNow { .. }
+        ) && let Some(cycle) = &mut self.model_cycle
+        {
+            cycle.state.deferred_submits.push_back(command);
+            return None;
+        }
+        Some(command)
+    }
+
+    pub(super) fn owns_model_cycle(&self, id: u64) -> bool {
+        self.model_cycle
+            .as_ref()
+            .is_some_and(|cycle| match &cycle.stage {
+                CycleStage::ReadLineConfig { request_id, .. }
+                | CycleStage::QueryCatalog { request_id, .. }
+                | CycleStage::Adopt { request_id, .. } => *request_id == id,
+                CycleStage::QueryShortlist { in_flight, .. } => {
+                    in_flight.iter().any(|(request_id, _)| *request_id == id)
                 }
-                _ => break,
+            })
+    }
+
+    pub(super) fn cancel_model_cycle(&mut self) {
+        if let Some(cycle) = self.model_cycle.take() {
+            self.ready_submits.extend(cycle.state.deferred_submits);
+        }
+    }
+
+    pub(super) fn cancel_model_cycle_for_reconnect(&mut self) {
+        if let Some(cycle) = self.model_cycle.take() {
+            for command in cycle.state.deferred_submits {
+                self.reject_reconnecting_command(command);
             }
         }
-        Ok(models)
+        while let Some(command) = self.ready_submits.pop_front() {
+            self.reject_reconnecting_command(command);
+        }
     }
 
-    pub(super) async fn cycle_candidates(&mut self) -> crate::Result<Vec<ModelItem>> {
-        let all = self.all_selectable_models().await?;
-        let shortlist = crate::client::configure::config::saved_model_shortlist(&self.options.home);
-        Ok(order_cycle_candidates(all, &shortlist))
+    fn finish_model_cycle(&mut self) {
+        if let Some(cycle) = self.model_cycle.take() {
+            self.ready_submits.extend(cycle.state.deferred_submits);
+        }
     }
 
-    pub(super) async fn apply_cycle_model(
-        &mut self,
-        candidates: &[ModelItem],
-        directions: &[ModelCycleDirection],
-    ) -> crate::Result<()> {
-        if candidates.is_empty() {
-            self.send(Update::ModelCycled(ModelCycleNotice::NoneAvailable));
-            return Ok(());
+    fn fail_model_cycle(&mut self, error: crate::Error) -> crate::Result<()> {
+        if client::is_reconnectable_error(&error) {
+            return Err(error);
         }
-        let current = self
-            .model
-            .as_ref()
-            .or(self.preview.as_ref())
-            .map(|model| (model.provider_id.as_str(), model.model_id.as_str()));
-        let Some(target) = cycle_target(candidates, current, directions) else {
-            self.send(Update::ModelCycled(ModelCycleNotice::NoneAvailable));
-            return Ok(());
-        };
-        if current == Some((target.provider_id.as_str(), target.model_id.as_str())) {
-            let notice = if candidates.len() == 1 {
-                ModelCycleNotice::OnlyOne
-            } else {
-                ModelCycleNotice::Switched
-            };
-            self.send(Update::ModelCycled(notice));
-            return Ok(());
-        }
-        let effort = target
-            .saved_effort
-            .clone()
-            .or_else(|| target.default_effort.clone());
-        self.adopt_model(target.provider_id.clone(), target.model_id.clone(), effort)
-            .await?;
-        self.send(Update::ModelCycled(ModelCycleNotice::Switched));
+        self.finish_model_cycle();
+        self.send(Update::Notice(format!("Model switch failed: {error}")));
         Ok(())
     }
 
-    pub(super) async fn cycle_model_with_queue(
-        &mut self,
-        first: ModelCycleDirection,
-        commands: &mut UnboundedReceiver<Command>,
-        queued: &mut std::collections::VecDeque<Command>,
-    ) -> crate::Result<()> {
-        let candidates = self.cycle_candidates().await?;
-        let mut directions = vec![first];
-        while let Ok(next) = commands.try_recv() {
-            match next {
-                Command::CycleModel(direction) => directions.push(direction),
-                other => {
-                    queued.push_back(other);
-                    break;
-                }
-            }
-        }
-        self.apply_cycle_model(&candidates, &directions).await
-    }
-
-    pub(super) async fn cycle_model_once(
+    pub(super) async fn start_or_append_cycle_model(
         &mut self,
         direction: ModelCycleDirection,
     ) -> crate::Result<()> {
-        let candidates = self.cycle_candidates().await?;
-        self.apply_cycle_model(&candidates, &[direction]).await
+        if let Some(cycle) = &mut self.model_cycle {
+            if cycle.state.session_id == self.session_id && cycle.state.branch_id == self.focus {
+                match &cycle.stage {
+                    CycleStage::ReadLineConfig { .. }
+                    | CycleStage::QueryShortlist { .. }
+                    | CycleStage::QueryCatalog { .. } => cycle.state.directions.push(direction),
+                    CycleStage::Adopt { .. } => cycle.state.after_adopt.push(direction),
+                }
+                return Ok(());
+            }
+            self.cancel_model_cycle();
+        }
+        let session_id = self.session_id.clone();
+        let branch_id = self.focus.clone();
+        let shortlist = crate::client::configure::config::saved_model_shortlist(&self.options.home);
+        let state = CycleState {
+            session_id: session_id.clone(),
+            branch_id: branch_id.clone(),
+            directions: vec![direction],
+            after_adopt: Vec::new(),
+            candidates: Vec::new(),
+            deferred_submits: std::collections::VecDeque::new(),
+        };
+        if !session_id.is_empty()
+            && branch_id != self.default_branch
+            && !self.line_configurations.contains_key(&branch_id)
+            && self.client.offers("session.model.get")
+        {
+            let through = self
+                .task_history
+                .get(&branch_id)
+                .and_then(|history| history.window.through)
+                .into_iter()
+                .chain(self.cursors.get(&branch_id).copied())
+                .max();
+            let mut params = json!({"sessionId": session_id, "branchId": branch_id});
+            if let Some(through) = through {
+                params["through"] = json!(through);
+            }
+            let request_id = match self.client.send("session.model.get", params).await {
+                Ok(id) => id,
+                Err(error) => return self.fail_model_cycle(error),
+            };
+            self.model_cycle = Some(ModelCycle {
+                state,
+                stage: CycleStage::ReadLineConfig {
+                    request_id,
+                    shortlist,
+                },
+            });
+            return Ok(());
+        }
+        let stage = match self.begin_cycle_lookup(shortlist).await {
+            Ok(stage) => stage,
+            Err(error) => return self.fail_model_cycle(error),
+        };
+        self.model_cycle = Some(ModelCycle { state, stage });
+        Ok(())
+    }
+
+    async fn begin_cycle_lookup(&mut self, shortlist: Vec<ModelId>) -> crate::Result<CycleStage> {
+        if !shortlist.is_empty() {
+            let initial = shortlist.len().min(SHORTLIST_BATCH_LIMIT);
+            let mut in_flight = Vec::with_capacity(initial);
+            for (slot, wanted) in shortlist.iter().enumerate().take(initial) {
+                let request_id = self.send_shortlist_model_query(wanted).await?;
+                in_flight.push((request_id, slot));
+            }
+            let resolved = vec![None; shortlist.len()];
+            return Ok(CycleStage::QueryShortlist {
+                in_flight,
+                shortlist,
+                resolved,
+                next_index: initial,
+            });
+        }
+        let request_id = self.send_catalog_cycle_query(None).await?;
+        Ok(CycleStage::QueryCatalog {
+            request_id,
+            seen: std::collections::HashSet::new(),
+        })
+    }
+
+    async fn send_shortlist_model_query(&mut self, model: &ModelId) -> crate::Result<u64> {
+        self.client
+            .send(
+                "provider.models.query",
+                json!({
+                    "providerId": model.provider_id,
+                    "modelId": model.model_id,
+                    "selectableOnly": true,
+                    "limit": 1,
+                }),
+            )
+            .await
+    }
+
+    async fn send_catalog_cycle_query(&mut self, after: Option<&ModelId>) -> crate::Result<u64> {
+        self.client
+            .send(
+                "provider.models.query",
+                json!({
+                    "query": "",
+                    "after": after,
+                    "selectableOnly": true,
+                    "limit": CATALOG_CYCLE_PAGE_LIMIT,
+                }),
+            )
+            .await
+    }
+
+    pub(super) async fn model_cycle_reply(
+        &mut self,
+        id: u64,
+        result: crate::Result<serde_json::Value>,
+    ) -> crate::Result<()> {
+        let Some(ModelCycle { mut state, stage }) = self.model_cycle.take() else {
+            return Ok(());
+        };
+        if state.session_id != self.session_id || state.branch_id != self.focus {
+            self.ready_submits.extend(state.deferred_submits);
+            return Ok(());
+        }
+        match stage {
+            CycleStage::ReadLineConfig {
+                request_id,
+                shortlist,
+            } => {
+                debug_assert_eq!(request_id, id);
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.model_cycle = Some(ModelCycle {
+                            state,
+                            stage: CycleStage::ReadLineConfig {
+                                request_id,
+                                shortlist,
+                            },
+                        });
+                        return self.fail_model_cycle(error);
+                    }
+                };
+                if let Ok(reply) =
+                    serde_json::from_value::<dim_client::wire::AdoptedConfiguration>(value)
+                    && reply.branch_id == state.branch_id
+                    && let Some(configuration) = reply.configuration.map(Configuration::from)
+                    && self
+                        .line_configurations
+                        .get(&state.branch_id)
+                        .is_none_or(|known| known.sequence < reply.through)
+                {
+                    self.line_configurations.insert(
+                        state.branch_id.clone(),
+                        LineConfiguration {
+                            sequence: reply.through,
+                            configuration,
+                        },
+                    );
+                }
+                let stage = match self.begin_cycle_lookup(shortlist).await {
+                    Ok(stage) => stage,
+                    Err(error) => {
+                        self.model_cycle = Some(ModelCycle {
+                            state,
+                            stage: CycleStage::QueryCatalog {
+                                request_id: 0,
+                                seen: std::collections::HashSet::new(),
+                            },
+                        });
+                        return self.fail_model_cycle(error);
+                    }
+                };
+                self.model_cycle = Some(ModelCycle { state, stage });
+                Ok(())
+            }
+            CycleStage::QueryShortlist {
+                mut in_flight,
+                shortlist,
+                mut resolved,
+                mut next_index,
+            } => {
+                let Some(pos) = in_flight.iter().position(|(req, _)| *req == id) else {
+                    self.model_cycle = Some(ModelCycle {
+                        state,
+                        stage: CycleStage::QueryShortlist {
+                            in_flight,
+                            shortlist,
+                            resolved,
+                            next_index,
+                        },
+                    });
+                    return Ok(());
+                };
+                let (_, slot) = in_flight.remove(pos);
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.model_cycle = Some(ModelCycle {
+                            state,
+                            stage: CycleStage::QueryShortlist {
+                                in_flight,
+                                shortlist,
+                                resolved,
+                                next_index,
+                            },
+                        });
+                        return self.fail_model_cycle(error);
+                    }
+                };
+                let page = match parse_cycle_page(value) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        self.model_cycle = Some(ModelCycle {
+                            state,
+                            stage: CycleStage::QueryShortlist {
+                                in_flight,
+                                shortlist,
+                                resolved,
+                                next_index,
+                            },
+                        });
+                        return self.fail_model_cycle(error);
+                    }
+                };
+                if let Some(wanted) = shortlist.get(slot) {
+                    resolved[slot] = page.candidates.into_iter().find(|candidate| {
+                        candidate.provider_id == wanted.provider_id
+                            && candidate.model_id == wanted.model_id
+                    });
+                }
+                while in_flight.len() < SHORTLIST_BATCH_LIMIT && next_index < shortlist.len() {
+                    let wanted = &shortlist[next_index];
+                    match self.send_shortlist_model_query(wanted).await {
+                        Ok(request_id) => {
+                            in_flight.push((request_id, next_index));
+                            next_index += 1;
+                        }
+                        Err(error) => {
+                            self.model_cycle = Some(ModelCycle {
+                                state,
+                                stage: CycleStage::QueryShortlist {
+                                    in_flight,
+                                    shortlist,
+                                    resolved,
+                                    next_index,
+                                },
+                            });
+                            return self.fail_model_cycle(error);
+                        }
+                    }
+                }
+                if !in_flight.is_empty() {
+                    self.model_cycle = Some(ModelCycle {
+                        state,
+                        stage: CycleStage::QueryShortlist {
+                            in_flight,
+                            shortlist,
+                            resolved,
+                            next_index,
+                        },
+                    });
+                    return Ok(());
+                }
+                let candidates: Vec<CycleCandidate> = resolved.into_iter().flatten().collect();
+                if candidates.is_empty() {
+                    let request_id = match self.send_catalog_cycle_query(None).await {
+                        Ok(request_id) => request_id,
+                        Err(error) => {
+                            self.model_cycle = Some(ModelCycle {
+                                state,
+                                stage: CycleStage::QueryCatalog {
+                                    request_id: 0,
+                                    seen: std::collections::HashSet::new(),
+                                },
+                            });
+                            return self.fail_model_cycle(error);
+                        }
+                    };
+                    self.model_cycle = Some(ModelCycle {
+                        state,
+                        stage: CycleStage::QueryCatalog {
+                            request_id,
+                            seen: std::collections::HashSet::new(),
+                        },
+                    });
+                    return Ok(());
+                }
+                state.candidates = candidates;
+                self.dispatch_cycle_target(state).await
+            }
+            CycleStage::QueryCatalog {
+                request_id,
+                mut seen,
+            } => {
+                debug_assert_eq!(request_id, id);
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.model_cycle = Some(ModelCycle {
+                            state,
+                            stage: CycleStage::QueryCatalog { request_id, seen },
+                        });
+                        return self.fail_model_cycle(error);
+                    }
+                };
+                let page = match parse_cycle_page(value) {
+                    Ok(page) => page,
+                    Err(error) => {
+                        self.model_cycle = Some(ModelCycle {
+                            state,
+                            stage: CycleStage::QueryCatalog { request_id, seen },
+                        });
+                        return self.fail_model_cycle(error);
+                    }
+                };
+                state.candidates.extend(page.candidates);
+                if let Some(next) = page.next
+                    && seen.insert((next.provider_id.clone(), next.model_id.clone()))
+                {
+                    let request_id = match self.send_catalog_cycle_query(Some(&next)).await {
+                        Ok(request_id) => request_id,
+                        Err(error) => {
+                            self.model_cycle = Some(ModelCycle {
+                                state,
+                                stage: CycleStage::QueryCatalog { request_id, seen },
+                            });
+                            return self.fail_model_cycle(error);
+                        }
+                    };
+                    self.model_cycle = Some(ModelCycle {
+                        state,
+                        stage: CycleStage::QueryCatalog { request_id, seen },
+                    });
+                    return Ok(());
+                }
+                self.dispatch_cycle_target(state).await
+            }
+            CycleStage::Adopt { request_id, target } => {
+                debug_assert_eq!(request_id, id);
+                #[derive(Deserialize)]
+                struct Updated {
+                    model: ModelId,
+                }
+                let value = match result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        if client::is_reconnectable_error(&error) {
+                            self.model_cycle = Some(ModelCycle {
+                                state,
+                                stage: CycleStage::Adopt { request_id, target },
+                            });
+                            return Err(error);
+                        }
+                        let error = crate::model_adoption_error(
+                            &mut self.client,
+                            Some((target.provider_id.as_str(), target.model_id.as_str())),
+                            error,
+                        )
+                        .await;
+                        self.model_cycle = Some(ModelCycle {
+                            state,
+                            stage: CycleStage::Adopt { request_id, target },
+                        });
+                        return self.fail_model_cycle(error);
+                    }
+                };
+                let updated: Updated = match serde_json::from_value(value) {
+                    Ok(updated) => updated,
+                    Err(error) => {
+                        self.model_cycle = Some(ModelCycle {
+                            state,
+                            stage: CycleStage::Adopt { request_id, target },
+                        });
+                        return self.fail_model_cycle(error.into());
+                    }
+                };
+                let existing = self.branch_configuration(&state.branch_id).cloned();
+                let configuration = build_adopted_configuration(
+                    existing.as_ref(),
+                    &updated.model,
+                    target.effort.clone(),
+                );
+                let features = (state.branch_id == self.default_branch).then(|| target.features());
+                self.apply_adopted_configuration(&state.branch_id, configuration.clone(), features);
+                self.send(Update::ModelCycled(ModelCycleNotice::Switched(Box::new(
+                    configuration,
+                ))));
+                if !state.after_adopt.is_empty() {
+                    state.directions = std::mem::take(&mut state.after_adopt);
+                    return self.dispatch_cycle_target(state).await;
+                }
+                self.ready_submits.extend(state.deferred_submits);
+                Ok(())
+            }
+        }
+    }
+
+    async fn dispatch_cycle_target(&mut self, mut state: CycleState) -> crate::Result<()> {
+        if state.candidates.is_empty() {
+            self.send(Update::ModelCycled(ModelCycleNotice::NoneAvailable));
+            self.ready_submits.extend(state.deferred_submits);
+            return Ok(());
+        }
+        let current_config = self.branch_configuration(&state.branch_id).cloned();
+        let current = current_config
+            .as_ref()
+            .map(|model| (model.provider_id.as_str(), model.model_id.as_str()));
+        let directions = std::mem::take(&mut state.directions);
+        let Some(target) = cycle_target(&state.candidates, current, &directions).cloned() else {
+            self.send(Update::ModelCycled(ModelCycleNotice::NoneAvailable));
+            self.ready_submits.extend(state.deferred_submits);
+            return Ok(());
+        };
+        if current == Some((target.provider_id.as_str(), target.model_id.as_str())) {
+            let notice = if state.candidates.len() == 1 {
+                ModelCycleNotice::OnlyOne
+            } else {
+                let model = ModelId {
+                    provider_id: target.provider_id.clone(),
+                    model_id: target.model_id.clone(),
+                };
+                let configuration = current_config.unwrap_or_else(|| {
+                    build_adopted_configuration(None, &model, target.effort.clone())
+                });
+                ModelCycleNotice::Switched(Box::new(configuration))
+            };
+            self.send(Update::ModelCycled(notice));
+            self.ready_submits.extend(state.deferred_submits);
+            return Ok(());
+        }
+        if state.session_id.is_empty() {
+            let model = ModelId {
+                provider_id: target.provider_id.clone(),
+                model_id: target.model_id.clone(),
+            };
+            let configuration = build_adopted_configuration(None, &model, target.effort.clone());
+            self.apply_adopted_configuration(
+                &state.branch_id,
+                configuration.clone(),
+                Some(target.features()),
+            );
+            self.send(Update::ModelCycled(ModelCycleNotice::Switched(Box::new(
+                configuration,
+            ))));
+            self.ready_submits.extend(state.deferred_submits);
+            return Ok(());
+        }
+        let params = json!({
+            "sessionId": state.session_id,
+            "branchId": state.branch_id,
+            "providerId": target.provider_id,
+            "modelId": target.model_id,
+        });
+        let request_id = match self.client.send("session.model.update", params).await {
+            Ok(request_id) => request_id,
+            Err(error) => {
+                self.model_cycle = Some(ModelCycle {
+                    state,
+                    stage: CycleStage::Adopt {
+                        request_id: 0,
+                        target,
+                    },
+                });
+                return self.fail_model_cycle(error);
+            }
+        };
+        self.model_cycle = Some(ModelCycle {
+            state,
+            stage: CycleStage::Adopt { request_id, target },
+        });
+        Ok(())
     }
 
     pub(super) async fn make_default(&mut self, model: &ModelId, label: &str) -> crate::Result<()> {
@@ -1353,28 +1857,113 @@ impl Worker {
     }
 }
 
-pub(super) fn order_cycle_candidates(all: Vec<ModelItem>, shortlist: &[ModelId]) -> Vec<ModelItem> {
-    if shortlist.is_empty() {
-        return all;
+struct CyclePage {
+    candidates: Vec<CycleCandidate>,
+    next: Option<ModelId>,
+}
+
+fn parse_cycle_page(value: serde_json::Value) -> crate::Result<CyclePage> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        provider_id: String,
+        model: crate::wire::CatalogModel,
+        disabled: bool,
+        preferences: serde_json::Value,
     }
-    let ordered: Vec<ModelItem> = shortlist
-        .iter()
-        .filter_map(|wanted| {
-            all.iter()
-                .find(|item| {
-                    item.provider_id == wanted.provider_id && item.model_id == wanted.model_id
-                })
-                .cloned()
+    #[derive(Deserialize)]
+    struct Page {
+        models: Vec<Row>,
+        next: Option<ModelId>,
+    }
+    let page: Page = serde_json::from_value(value)?;
+    let candidates = page
+        .models
+        .into_iter()
+        .filter_map(|row| {
+            if row.disabled || row.model.unavailable_reason.is_some() {
+                return None;
+            }
+            let (efforts, default_effort) = effort_choices(
+                &row.model.capabilities,
+                row.model
+                    .metadata
+                    .as_ref()
+                    .and_then(|meta| meta.reasoning.as_ref()),
+            );
+            let saved_effort = row
+                .preferences
+                .get("reasoningEffort")
+                .and_then(Value::as_str)
+                .filter(|effort| efforts.iter().any(|option| option == *effort))
+                .map(str::to_owned);
+            let model_id = row.model.id.clone();
+            let (images, service_tiers) = match catalog_features(Some(row.model)) {
+                Update::ModelFeatures {
+                    images,
+                    service_tiers,
+                } => (images, service_tiers),
+                _ => (true, false),
+            };
+            Some(CycleCandidate {
+                provider_id: row.provider_id,
+                model_id,
+                effort: saved_effort.or(default_effort),
+                images,
+                service_tiers,
+            })
         })
         .collect();
-    if ordered.is_empty() { all } else { ordered }
+    Ok(CyclePage {
+        candidates,
+        next: page.next,
+    })
+}
+
+fn build_adopted_configuration(
+    existing: Option<&Configuration>,
+    model: &ModelId,
+    effort_hint: Option<String>,
+) -> Configuration {
+    let same_model = existing
+        .filter(|shown| shown.provider_id == model.provider_id && shown.model_id == model.model_id);
+    let model_preferences = match (
+        same_model.and_then(|shown| shown.model_preferences.clone()),
+        effort_hint,
+    ) {
+        (Some(mut prefs), Some(effort)) => {
+            prefs.reasoning_effort = Some(effort);
+            Some(prefs)
+        }
+        (Some(prefs), None) => Some(prefs),
+        (None, Some(effort)) => Some(ModelPreferences {
+            reasoning_effort: Some(effort),
+            service_tier: None,
+        }),
+        (None, None) => None,
+    };
+    let inherited = existing.map(|shown| {
+        (
+            shown.auto_compact_window,
+            shown.auto_compact_window_explicit,
+        )
+    });
+    Configuration {
+        catalog_provider_id: None,
+        provider_id: model.provider_id.clone(),
+        model_id: model.model_id.clone(),
+        capability_snapshot: same_model.and_then(|shown| shown.capability_snapshot.clone()),
+        model_preferences,
+        auto_compact_window: inherited.and_then(|(window, _)| window),
+        auto_compact_window_explicit: inherited.is_some_and(|(_, explicit)| explicit),
+    }
 }
 
 pub(super) fn cycle_target<'a>(
-    candidates: &'a [ModelItem],
+    candidates: &'a [CycleCandidate],
     current: Option<(&str, &str)>,
     directions: &[ModelCycleDirection],
-) -> Option<&'a ModelItem> {
+) -> Option<&'a CycleCandidate> {
     let len = candidates.len();
     if len == 0 {
         return None;

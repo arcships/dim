@@ -1031,10 +1031,9 @@ impl App {
                 self.notices.push(notice);
             }
             Update::ModelCycled(notice) => match notice {
-                ModelCycleNotice::Switched => {
-                    if let Some(label) = &self.label {
-                        self.set_notice(tf("Model: {model}", &[("model", &label.full())]));
-                    }
+                ModelCycleNotice::Switched(configuration) => {
+                    let label = ModelLabel::new(&configuration);
+                    self.set_notice(tf("Model: {model}", &[("model", &label.full())]));
                 }
                 ModelCycleNotice::OnlyOne => {
                     self.set_notice(t("Only one selectable model available"));

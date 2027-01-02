@@ -3006,7 +3006,7 @@ pub(super) fn f2_and_shift_f2_cycle_models_with_draft_cursor_attachment_and_effo
             ),
             "fullscreen={fullscreen}: F2 sends CycleModel(Next)"
         );
-        app.apply(Update::Ready(Configuration {
+        let switched = Configuration {
             catalog_provider_id: None,
             provider_id: "openai".into(),
             model_id: "gpt-5".into(),
@@ -3017,8 +3017,11 @@ pub(super) fn f2_and_shift_f2_cycle_models_with_draft_cursor_attachment_and_effo
             }),
             auto_compact_window: None,
             auto_compact_window_explicit: false,
-        }));
-        app.apply(Update::ModelCycled(ModelCycleNotice::Switched));
+        };
+        app.apply(Update::Ready(switched.clone()));
+        app.apply(Update::ModelCycled(ModelCycleNotice::Switched(Box::new(
+            switched,
+        ))));
         assert_eq!(
             app.label.as_ref().map(ModelLabel::full).as_deref(),
             Some("openai / gpt-5 · high")
@@ -3026,6 +3029,31 @@ pub(super) fn f2_and_shift_f2_cycle_models_with_draft_cursor_attachment_and_effo
         assert_eq!(
             app.notice.as_ref().map(|(text, _)| text.as_str()),
             Some("Model: openai / gpt-5 · high")
+        );
+
+        let branch_switched = Configuration {
+            catalog_provider_id: None,
+            provider_id: "anthropic".into(),
+            model_id: "claude-sonnet".into(),
+            capability_snapshot: None,
+            model_preferences: Some(dim_agent_types::ModelPreferences {
+                reasoning_effort: Some("low".into()),
+                service_tier: None,
+            }),
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
+        };
+        app.apply(Update::ModelCycled(ModelCycleNotice::Switched(Box::new(
+            branch_switched,
+        ))));
+        assert_eq!(
+            app.label.as_ref().map(ModelLabel::full).as_deref(),
+            Some("openai / gpt-5 · high"),
+            "non-default branch cycle notice must not overwrite default branch label"
+        );
+        assert_eq!(
+            app.notice.as_ref().map(|(text, _)| text.as_str()),
+            Some("Model: anthropic / claude-sonnet · low")
         );
 
         app.handle(InputEvent::Key(shift_f2));

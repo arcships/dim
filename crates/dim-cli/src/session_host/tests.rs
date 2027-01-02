@@ -2281,6 +2281,14 @@ async fn approval_grant_gate_and_cursor_reconnect_env_refresh() {
 }
 
 #[cfg(unix)]
+async fn drain_model_cycle(worker: &mut Worker) {
+    while worker.model_cycle.is_some() {
+        let message = worker.client.next().await.unwrap();
+        worker.message(message).await.unwrap();
+    }
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_edge_cases() {
     use std::os::unix::fs::PermissionsExt;
@@ -2351,47 +2359,77 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
                 }}),
                 "provider.models.query" => {
                     let mode = server_mode.load(std::sync::atomic::Ordering::SeqCst);
+                    let provider_filter = request["params"]["providerId"].as_str();
+                    let model_filter = request["params"]["modelId"].as_str();
                     let after = request["params"]["after"]["modelId"].as_str();
-                    let result = match (mode, after) {
-                        (0, None) => json!({
-                            "models": [
-                                row("p1", "alpha", false, None, Some("low"), Some("medium")),
-                                row("p1", "disabled-mid", true, None, None, None),
-                                row("p1", "unavail-mid", false, Some("provider_unavailable"), None, None),
-                            ],
-                            "next": {"providerId":"p1","modelId":"unavail-mid"},
-                            "empty": [],
-                        }),
-                        (0, Some("unavail-mid")) => json!({
-                            "models": [
-                                row("p1", "only-unavail", false, Some("limits_undeclared"), None, None),
-                            ],
-                            "next": {"providerId":"p1","modelId":"only-unavail"},
-                            "empty": [],
-                        }),
-                        (0, Some("only-unavail")) => json!({
-                            "models": [
-                                row("p2", "beta", false, None, Some("high"), Some("medium")),
-                                row("p2", "gamma", false, None, None, Some("medium")),
-                            ],
+                    let result = if let (Some(provider_id), Some(model_id)) =
+                        (provider_filter, model_filter)
+                    {
+                        let matched = match (mode, provider_id, model_id) {
+                            (0 | 3, "p1", "alpha") => {
+                                Some(row("p1", "alpha", false, None, Some("low"), Some("medium")))
+                            }
+                            (0, "p1", "disabled-mid") => {
+                                Some(row("p1", "disabled-mid", true, None, None, None))
+                            }
+                            (0, "p2", "beta") => {
+                                Some(row("p2", "beta", false, None, Some("high"), Some("medium")))
+                            }
+                            (0 | 3, "p2", "gamma") => {
+                                Some(row("p2", "gamma", false, None, None, Some("medium")))
+                            }
+                            _ => None,
+                        };
+                        json!({
+                            "models": matched.into_iter().collect::<Vec<_>>(),
                             "next": null,
                             "empty": [],
-                        }),
-                        (1, None) => json!({
-                            "models": [
-                                row("p1", "solo", false, None, None, None),
-                                row("p1", "disabled", true, None, None, None),
-                            ],
-                            "next": null,
-                            "empty": [],
-                        }),
-                        _ => json!({
-                            "models": [
-                                row("p1", "disabled", true, None, None, None),
-                            ],
-                            "next": null,
-                            "empty": [],
-                        }),
+                        })
+                    } else {
+                        match (mode, after) {
+                            (0, None) => json!({
+                                "models": [
+                                    row("p1", "alpha", false, None, Some("low"), Some("medium")),
+                                    row("p1", "disabled-mid", true, None, None, None),
+                                    row("p1", "unavail-mid", false, Some("provider_unavailable"), None, None),
+                                ],
+                                "next": {"providerId":"p1","modelId":"unavail-mid"},
+                                "empty": [],
+                            }),
+                            (0, Some("unavail-mid")) => json!({
+                                "models": [
+                                    row("p1", "only-unavail", false, Some("limits_undeclared"), None, None),
+                                ],
+                                "next": {"providerId":"p1","modelId":"only-unavail"},
+                                "empty": [],
+                            }),
+                            (0, Some("only-unavail")) => json!({
+                                "models": [
+                                    row("p2", "beta", false, None, Some("high"), Some("medium")),
+                                    row("p2", "gamma", false, None, None, Some("medium")),
+                                ],
+                                "next": null,
+                                "empty": [],
+                            }),
+                            (1, None) => json!({
+                                "models": [
+                                    row("p1", "solo", false, None, None, None),
+                                    row("p1", "disabled", true, None, None, None),
+                                ],
+                                "next": null,
+                                "empty": [],
+                            }),
+                            (3, _) => panic!(
+                                "10k-model catalog must not be walked when a 2-item shortlist resolves"
+                            ),
+                            _ => json!({
+                                "models": [
+                                    row("p1", "disabled", true, None, None, None),
+                                ],
+                                "next": null,
+                                "empty": [],
+                            }),
+                        }
                     };
                     json!({"jsonrpc":"2.0","id":request["id"],"result":result})
                 }
@@ -2446,6 +2484,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     let pending_updates: Vec<_> = receiver.try_iter().collect();
     let ready = pending_updates
         .iter()
@@ -2465,11 +2504,11 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
             .and_then(|prefs| prefs.reasoning_effort.as_deref()),
         Some("high")
     );
-    assert!(
-        pending_updates
-            .iter()
-            .any(|update| matches!(update, Update::ModelCycled(ModelCycleNotice::Switched)))
-    );
+    assert!(pending_updates.iter().any(|update| matches!(
+        update,
+        Update::ModelCycled(ModelCycleNotice::Switched(config))
+            if config.provider_id == "p2" && config.model_id == "beta"
+    )));
     assert!(
         !sent.lock().unwrap().iter().any(|r| {
             matches!(
@@ -2487,6 +2526,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     let active_updates: Vec<_> = receiver.try_iter().collect();
     let ready = active_updates
         .iter()
@@ -2511,6 +2551,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     let wrapped_updates: Vec<_> = receiver.try_iter().collect();
     let ready = wrapped_updates
         .iter()
@@ -2535,6 +2576,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Previous))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     let back_updates: Vec<_> = receiver.try_iter().collect();
     let ready = back_updates
         .iter()
@@ -2560,19 +2602,19 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
     );
 
     sent.lock().unwrap().clear();
-    let (tx, mut rx) = unbounded_channel();
-    tx.send(Command::CycleModel(ModelCycleDirection::Next))
-        .unwrap();
-    tx.send(Command::CycleModel(ModelCycleDirection::Next))
-        .unwrap();
-    tx.send(Command::ReadToolMode).unwrap();
-    let mut queued = std::collections::VecDeque::new();
     worker
-        .cycle_model_with_queue(ModelCycleDirection::Next, &mut rx, &mut queued)
+        .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
-    assert_eq!(queued.len(), 1);
-    assert!(matches!(queued.front(), Some(Command::ReadToolMode)));
+    worker
+        .command(Command::CycleModel(ModelCycleDirection::Next))
+        .await
+        .unwrap();
+    worker
+        .command(Command::CycleModel(ModelCycleDirection::Next))
+        .await
+        .unwrap();
+    drain_model_cycle(&mut worker).await;
     assert_eq!(
         sent.lock()
             .unwrap()
@@ -2583,22 +2625,22 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         "three forward steps over 3 models wraps back to current with zero redundant RPCs"
     );
     let burst_updates: Vec<_> = receiver.try_iter().collect();
-    assert!(
-        burst_updates
-            .iter()
-            .any(|update| matches!(update, Update::ModelCycled(ModelCycleNotice::Switched)))
-    );
+    assert!(burst_updates.iter().any(|update| matches!(
+        update,
+        Update::ModelCycled(ModelCycleNotice::Switched(config))
+            if config.provider_id == "p2" && config.model_id == "gamma"
+    )));
 
     sent.lock().unwrap().clear();
-    let (tx, mut rx) = unbounded_channel();
-    tx.send(Command::CycleModel(ModelCycleDirection::Next))
-        .unwrap();
-    let mut queued = std::collections::VecDeque::new();
     worker
-        .cycle_model_with_queue(ModelCycleDirection::Next, &mut rx, &mut queued)
+        .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
-    assert!(queued.is_empty());
+    worker
+        .command(Command::CycleModel(ModelCycleDirection::Next))
+        .await
+        .unwrap();
+    drain_model_cycle(&mut worker).await;
     let burst_updates: Vec<_> = receiver.try_iter().collect();
     let ready = burst_updates
         .iter()
@@ -2621,14 +2663,15 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         "rapid consecutive presses coalesce into one session.model.update"
     );
 
+    catalog_mode.store(3, std::sync::atomic::Ordering::SeqCst);
     sent.lock().unwrap().clear();
     assert_eq!(
         crate::client::configure::config::write(
             &worker.options.home,
             "tuiModelShortlist",
             json!([
-                {"providerId": "p2", "modelId": "gamma"},
-                {"providerId": "p1", "modelId": "disabled-mid"},
+                {"providerId": " p2 ", "modelId": " gamma "},
+                {"providerId": "   ", "modelId": "alpha"},
                 {"providerId": "p1", "modelId": "alpha"},
                 {"providerId": "p2", "modelId": "gamma"},
                 "ignored-malformed",
@@ -2641,6 +2684,25 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
+    let query_rpcs: Vec<_> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["method"] == "provider.models.query")
+        .cloned()
+        .collect();
+    assert_eq!(
+        query_rpcs.len(),
+        2,
+        "2-item shortlist on large catalog must issue only 2 targeted queries: {query_rpcs:?}"
+    );
+    assert!(query_rpcs.iter().all(|r| {
+        r["params"]["providerId"].is_string()
+            && r["params"]["modelId"].is_string()
+            && r["params"]["selectableOnly"] == json!(true)
+            && r["params"]["limit"] == json!(1)
+    }));
     let shortlist_updates: Vec<_> = receiver.try_iter().collect();
     let ready = shortlist_updates
         .iter()
@@ -2657,6 +2719,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     let shortlist_updates: Vec<_> = receiver.try_iter().collect();
     let ready = shortlist_updates
         .iter()
@@ -2664,7 +2727,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
             Update::Ready(config) => Some(config),
             _ => None,
         })
-        .expect("shortlist cycle follows shortlist order and skips disabled");
+        .expect("shortlist cycle follows shortlist order and trims whitespace");
     assert_eq!(
         (ready.provider_id.as_str(), ready.model_id.as_str()),
         ("p1", "alpha")
@@ -2673,6 +2736,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     let shortlist_updates: Vec<_> = receiver.try_iter().collect();
     let ready = shortlist_updates
         .iter()
@@ -2689,6 +2753,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Previous))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     let shortlist_updates: Vec<_> = receiver.try_iter().collect();
     let ready = shortlist_updates
         .iter()
@@ -2702,6 +2767,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         ("p1", "alpha")
     );
 
+    catalog_mode.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         crate::client::configure::config::write(
             &worker.options.home,
@@ -2717,6 +2783,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     let fallback_updates: Vec<_> = receiver.try_iter().collect();
     let ready = fallback_updates
         .iter()
@@ -2768,6 +2835,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     assert!(
         !sent
             .lock()
@@ -2787,6 +2855,7 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
         .command(Command::CycleModel(ModelCycleDirection::Next))
         .await
         .unwrap();
+    drain_model_cycle(&mut worker).await;
     assert!(
         !sent
             .lock()
@@ -2802,4 +2871,619 @@ async fn model_cycling_wraps_skips_unselectable_preserves_default_and_handles_ed
 
     drop(worker);
     server.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_cycling_targets_focused_branch_independently_of_default_branch() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut options =
+        Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
+            .unwrap();
+    options.set_workspace_path(home.path().to_str().unwrap().to_owned());
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&sent);
+    let server = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        let caps = serde_json::to_value(dim_agent_types::CatalogCapabilities::with_limits(
+            128_000, 16_384,
+        ))
+        .unwrap();
+        let row = |model_id: &str| {
+            json!({
+                "providerId": "p1",
+                "providerName": "p1",
+                "version": 1,
+                "disabled": false,
+                "preferences": {},
+                "model": {
+                    "id": model_id,
+                    "name": model_id,
+                    "unavailableReason": null,
+                    "capabilities": caps.clone(),
+                    "metadata": null,
+                }
+            })
+        };
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                return;
+            };
+            let method = request["method"].as_str().unwrap_or("").to_owned();
+            recorded.lock().unwrap().push(request.clone());
+            let reply = match method.as_str() {
+                "hello" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "instanceId":"branch-cycle","serverVersion":"test","protocolVersion":4,
+                    "features":[
+                        "session.create",
+                        "session.history",
+                        "session.history.latestTurn",
+                        "session.input.pending.blockPresence",
+                        "session.model.get"
+                    ],
+                    "daemonProfile":{"kind":"product"}
+                }}),
+                "session.model.get" => {
+                    let branch = request["params"]["branchId"].as_str().unwrap_or("main");
+                    let model_id = if branch == "branch-2" {
+                        "beta"
+                    } else {
+                        "alpha"
+                    };
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "branchId": branch,
+                        "through": 5,
+                        "configuration": {
+                            "model": {
+                                "providerId": "p1",
+                                "modelId": model_id,
+                            }
+                        }
+                    }})
+                }
+                "provider.models.query" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "models": [row("alpha"), row("beta"), row("gamma")],
+                    "next": null,
+                    "empty": [],
+                }}),
+                "session.model.update" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "outcome":"adopted",
+                    "model":{
+                        "providerId": request["params"]["providerId"],
+                        "modelId": request["params"]["modelId"],
+                    }
+                }}),
+                _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+            };
+            if writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    let client = Client::connect(&dim_client::ConnectionConfig {
+        endpoint,
+        server: dim_client::Server {
+            program: std::env::current_exe().unwrap(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "cli",
+        client_name: "dim-cli-test",
+        protocol_version: 4,
+    })
+    .await
+    .unwrap();
+    let (updates, receiver) = mpsc::channel();
+    let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
+    worker.session_id = "s-branches".into();
+    worker.default_branch = "main".into();
+    worker.focus = "main".into();
+    let alpha = Configuration {
+        catalog_provider_id: None,
+        provider_id: "p1".into(),
+        model_id: "alpha".into(),
+        capability_snapshot: None,
+        model_preferences: None,
+        auto_compact_window: None,
+        auto_compact_window_explicit: false,
+    };
+    worker.model = Some(alpha.clone());
+    worker.line_configurations.insert(
+        "main".into(),
+        LineConfiguration {
+            sequence: 1,
+            configuration: alpha,
+        },
+    );
+    worker
+        .task_history
+        .insert("branch-2".into(), BranchHistory::default());
+
+    worker.focus_line("branch-2".into()).await;
+    assert_eq!(worker.focus, "branch-2");
+    assert_eq!(
+        worker.model.as_ref().map(|m| m.model_id.as_str()),
+        Some("alpha")
+    );
+    let _ = receiver.try_iter().count();
+
+    worker
+        .command(Command::CycleModel(ModelCycleDirection::Next))
+        .await
+        .unwrap();
+    drain_model_cycle(&mut worker).await;
+    let updates: Vec<_> = receiver.try_iter().collect();
+    assert!(
+        !updates
+            .iter()
+            .any(|update| matches!(update, Update::Ready(_))),
+        "cycling a non-default branch must not overwrite default branch Ready label"
+    );
+    assert!(updates.iter().any(|update| matches!(
+        update,
+        Update::ModelCycled(ModelCycleNotice::Switched(config)) if config.model_id == "gamma"
+    )));
+    assert_eq!(
+        worker.model.as_ref().map(|m| m.model_id.as_str()),
+        Some("alpha"),
+        "default branch model must stay alpha"
+    );
+    assert_eq!(
+        worker
+            .line_configurations
+            .get("branch-2")
+            .map(|c| c.configuration.model_id.as_str()),
+        Some("gamma")
+    );
+
+    worker
+        .command(Command::CycleModel(ModelCycleDirection::Previous))
+        .await
+        .unwrap();
+    drain_model_cycle(&mut worker).await;
+    let updates: Vec<_> = receiver.try_iter().collect();
+    assert!(updates.iter().any(|update| matches!(
+        update,
+        Update::ModelCycled(ModelCycleNotice::Switched(config)) if config.model_id == "beta"
+    )));
+    assert_eq!(
+        worker.model.as_ref().map(|m| m.model_id.as_str()),
+        Some("alpha")
+    );
+    assert_eq!(
+        worker
+            .line_configurations
+            .get("branch-2")
+            .map(|c| c.configuration.model_id.as_str()),
+        Some("beta")
+    );
+
+    worker.focus_line("main".into()).await;
+    let _ = receiver.try_iter().count();
+    worker
+        .command(Command::CycleModel(ModelCycleDirection::Next))
+        .await
+        .unwrap();
+    drain_model_cycle(&mut worker).await;
+    let updates: Vec<_> = receiver.try_iter().collect();
+    assert!(
+        updates
+            .iter()
+            .any(|update| matches!(update, Update::Ready(config) if config.model_id == "beta"))
+    );
+    assert_eq!(
+        worker.model.as_ref().map(|m| m.model_id.as_str()),
+        Some("beta")
+    );
+    assert_eq!(
+        worker
+            .line_configurations
+            .get("branch-2")
+            .map(|c| c.configuration.model_id.as_str()),
+        Some("beta")
+    );
+
+    let model_updates: Vec<(String, String)> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["method"] == "session.model.update")
+        .map(|r| {
+            (
+                r["params"]["branchId"].as_str().unwrap().to_owned(),
+                r["params"]["modelId"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        model_updates,
+        vec![
+            ("branch-2".into(), "gamma".into()),
+            ("branch-2".into(), "beta".into()),
+            ("main".into(), "beta".into()),
+        ]
+    );
+    assert!(
+        sent.lock().unwrap().iter().any(|r| {
+            r["method"] == "session.model.get" && r["params"]["branchId"] == "branch-2"
+        }),
+        "uncached non-default branch must fetch authoritative configuration via session.model.get"
+    );
+    assert!(
+        !sent.lock().unwrap().iter().any(|r| matches!(
+            r["method"].as_str(),
+            Some("provider.select" | "provider.selection")
+        )),
+        "cycling across branches must never overwrite saved default"
+    );
+
+    drop(worker);
+    server.await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_cycling_nonblocking_stop_submit_ordering_and_reconnect_discard() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut options = Options::parse(
+        [
+            "--home".into(),
+            home.path().to_str().unwrap().to_owned(),
+            "--resume".into(),
+            "s-live".into(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    options.set_workspace_path(home.path().to_str().unwrap().to_owned());
+
+    let methods = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let recorded_methods = std::sync::Arc::clone(&methods);
+    let query_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+    let query_seen_server = std::sync::Arc::clone(&query_seen);
+    let query_release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let query_release_server = std::sync::Arc::clone(&query_release);
+    let stop_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+    let stop_seen_server = std::sync::Arc::clone(&stop_seen);
+    let submit_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+    let submit_seen_server = std::sync::Arc::clone(&submit_seen);
+    let disconnect_on_query = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let disconnect_server = std::sync::Arc::clone(&disconnect_on_query);
+    let disconnect_release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let disconnect_release_server = std::sync::Arc::clone(&disconnect_release);
+
+    let server = tokio::spawn(async move {
+        let caps = serde_json::to_value(dim_agent_types::CatalogCapabilities::with_limits(
+            128_000, 16_384,
+        ))
+        .unwrap();
+        let row = |model_id: &str| {
+            json!({
+                "providerId": "p1",
+                "providerName": "p1",
+                "version": 1,
+                "disabled": false,
+                "preferences": {},
+                "model": {
+                    "id": model_id,
+                    "name": model_id,
+                    "unavailableReason": null,
+                    "capabilities": caps.clone(),
+                    "metadata": null,
+                }
+            })
+        };
+        for _conn in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (reader, writer) = stream.into_split();
+            let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    break;
+                };
+                let method = request["method"].as_str().unwrap_or("").to_owned();
+                recorded_methods.lock().unwrap().push(method.clone());
+                if method == "provider.models.query" {
+                    query_seen_server.notify_one();
+                    if disconnect_server.load(std::sync::atomic::Ordering::SeqCst) {
+                        disconnect_release_server.notified().await;
+                        drop(writer);
+                        break;
+                    }
+                    let writer_clone = std::sync::Arc::clone(&writer);
+                    let release = std::sync::Arc::clone(&query_release_server);
+                    let id = request["id"].clone();
+                    let reply = json!({"jsonrpc":"2.0","id":id,"result":{
+                        "models": [row("alpha"), row("beta")],
+                        "next": null,
+                        "empty": [],
+                    }});
+                    tokio::spawn(async move {
+                        release.notified().await;
+                        let mut guard = writer_clone.lock().await;
+                        let _ = guard.write_all(format!("{reply}\n").as_bytes()).await;
+                    });
+                    continue;
+                }
+                let reply = match method.as_str() {
+                    "hello" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "instanceId":"nonblock-test","serverVersion":"test","protocolVersion":4,
+                        "features":[
+                            "session.create",
+                            "session.attach",
+                            "session.branches",
+                            "session.methods",
+                            "session.history",
+                            "session.history.latestTurn",
+                            "session.input.pending.blockPresence",
+                            "session.model.get",
+                            "provider.models.query"
+                        ],
+                        "daemonProfile":{"kind":"product"}
+                    }}),
+                    "session.attach" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "sequence":1,
+                        "model":{"providerId":"p1","modelId":"alpha"},
+                        "cwd":"/tmp"
+                    }}),
+                    "session.methods" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "methods":[
+                            {"name":"session.input.pending","mutating":false},
+                            {"name":"session.turn.get","mutating":false}
+                        ]
+                    }}),
+                    "session.branches" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "defaultBranchId":"main",
+                        "branches":[{"branchId":"main","state":"open","head":1}]
+                    }}),
+                    "session.history" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "events":[],"through":1,"nextAfter":1,"done":true
+                    }}),
+                    "session.input.pending" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "branchId":"main","through":1,"inputs":[],"next":null
+                    }}),
+                    "session.turn.get" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "branchId":"main","through":1,"turn":null,"output":null
+                    }}),
+                    "session.stop" => {
+                        stop_seen_server.notify_one();
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{}})
+                    }
+                    "session.model.update" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "outcome":"adopted",
+                        "model":{
+                            "providerId": request["params"]["providerId"],
+                            "modelId": request["params"]["modelId"],
+                        }
+                    }}),
+                    "session.submit" => {
+                        submit_seen_server.notify_one();
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"event":{}}})
+                    }
+                    "account.providers" => json!({"jsonrpc":"2.0","id":request["id"],"result":[]}),
+                    _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+                };
+                let mut guard = writer.lock().await;
+                if guard
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    let client = Client::connect(&dim_client::ConnectionConfig {
+        endpoint,
+        server: dim_client::Server {
+            program: std::env::current_exe().unwrap(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "cli",
+        client_name: "dim-cli-test",
+        protocol_version: 4,
+    })
+    .await
+    .unwrap();
+    let (cmd_tx, cmd_rx) = unbounded_channel();
+    let (update_tx, update_rx) = mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let ctx = rutis::Ctx::root().unwrap();
+                run(options, client, None, cmd_rx, update_tx, ctx).await;
+            });
+    });
+
+    async fn wait_update(
+        update_rx: &mpsc::Receiver<Update>,
+        label: &str,
+        predicate: impl Fn(&Update) -> bool,
+    ) -> Update {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match update_rx.try_recv() {
+                Ok(update) if predicate(&update) => return update,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for {label}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("update channel closed before {label}");
+                }
+            }
+        }
+    }
+
+    wait_update(
+        &update_rx,
+        "Ready(alpha)",
+        |u| matches!(u, Update::Ready(config) if config.model_id == "alpha"),
+    )
+    .await;
+
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), query_seen.notified())
+        .await
+        .expect("provider.models.query sent");
+
+    cmd_tx
+        .send(Command::Stop {
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), stop_seen.notified())
+        .await
+        .expect("Stop must execute immediately while catalog read is blocked");
+
+    cmd_tx
+        .send(Command::SubmitDraft {
+            submission_id: "sub-1".into(),
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+            parts: vec![DraftPart::Text("after cycle".into())],
+            mode: crate::model::session::SubmitMode::Queue,
+            preparation: None,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "session.submit"),
+        "Submit must wait for in-flight model cycle before sending"
+    );
+
+    query_release.notify_one();
+    if tokio::time::timeout(Duration::from_secs(3), submit_seen.notified())
+        .await
+        .is_err()
+    {
+        let seen_updates: Vec<String> = update_rx
+            .try_iter()
+            .map(|u| match u {
+                Update::Ready(c) => format!("Ready({}/{})", c.provider_id, c.model_id),
+                Update::ModelCycled(ModelCycleNotice::Switched(c)) => {
+                    format!("ModelCycled(Switched({}/{}))", c.provider_id, c.model_id)
+                }
+                Update::ModelCycled(ModelCycleNotice::OnlyOne) => "ModelCycled(OnlyOne)".into(),
+                Update::ModelCycled(ModelCycleNotice::NoneAvailable) => {
+                    "ModelCycled(NoneAvailable)".into()
+                }
+                Update::DraftNotSent { message, .. } => format!("DraftNotSent({message})"),
+                Update::SubmitNotSent(message) => format!("SubmitNotSent({message})"),
+                Update::Notice(message) => format!("Notice({message})"),
+                Update::Failed(message) => format!("Failed({message})"),
+                Update::Reconnecting => "Reconnecting".into(),
+                Update::Reconnected { .. } => "Reconnected".into(),
+                _ => "Other".into(),
+            })
+            .collect();
+        panic!(
+            "deferred submit did not run after model cycle; methods={:?}; updates={:?}",
+            methods.lock().unwrap(),
+            seen_updates
+        );
+    }
+    {
+        let seq = methods.lock().unwrap();
+        let update_pos = seq
+            .iter()
+            .position(|m| m == "session.model.update")
+            .expect("session.model.update sent");
+        let submit_pos = seq
+            .iter()
+            .position(|m| m == "session.submit")
+            .expect("session.submit sent");
+        assert!(
+            update_pos < submit_pos,
+            "F2 followed by Submit must adopt model before submitting: {seq:?}"
+        );
+    }
+
+    methods.lock().unwrap().clear();
+    disconnect_on_query.store(true, std::sync::atomic::Ordering::SeqCst);
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), query_seen.notified())
+        .await
+        .expect("second provider.models.query sent");
+    cmd_tx
+        .send(Command::SubmitDraft {
+            submission_id: "sub-2".into(),
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+            parts: vec![DraftPart::Text("do not replay".into())],
+            mode: crate::model::session::SubmitMode::Queue,
+            preparation: None,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    disconnect_release.notify_one();
+    wait_update(&update_rx, "DraftNotSent", |u| {
+        matches!(
+            u,
+            Update::DraftNotSent { parts, message }
+                if message == "Reconnecting to App Server"
+                    && matches!(parts.as_slice(), [DraftPart::Text(text)] if text == "do not replay")
+        )
+    })
+    .await;
+    wait_update(&update_rx, "Reconnected", |u| {
+        matches!(u, Update::Reconnected { .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !methods
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m == "session.submit"),
+        "deferred draft must never silently replay after reconnect: {:?}",
+        methods.lock().unwrap()
+    );
+
+    drop(cmd_tx);
+    let _ = tokio::task::spawn_blocking(move || runner.join()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
 }
