@@ -2632,6 +2632,11 @@ impl Gateway {
                             || loading.system_prompt != prompt
                             || loading.roots != roots
                             || loading.expected_config != expected_config
+                            || (expected_config.fast.is_some()
+                                && loading
+                                    .waiters
+                                    .first()
+                                    .is_some_and(|waiter| matches!(waiter.kind, Preparation::New)))
                             || !self.mcp.can_coalesce(&id, &servers)
                         {
                             return reply.respond_with_error(busy());

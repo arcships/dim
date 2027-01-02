@@ -3839,3 +3839,310 @@ async fn v1_fast_only_config_works_without_expected_config_and_reports_native_er
     root.shutdown().await.unwrap();
     server.await.unwrap();
 }
+
+#[tokio::test]
+async fn v1_reopen_with_fast_during_new_returns_busy_while_plain_reopen_coalesces() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let cwd = std::fs::canonicalize(home.path())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon_cwd = cwd.clone();
+    let (update_seen_tx, update_seen_rx) = oneshot::channel::<()>();
+    let (release_update_tx, release_update_rx) = oneshot::channel::<()>();
+    let (plain_history_seen_tx, plain_history_seen_rx) = oneshot::channel::<()>();
+    let (release_plain_history_tx, release_plain_history_rx) = oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let hello = frame(&mut read).await;
+        send(&mut write,json!({"jsonrpc":"2.0","id":hello["id"],"result":{"instanceId":"fixture","serverVersion":"fixture","protocolVersion":3,"daemonProfile":{"kind":"product"},"features":["session.create","session.attach","session.attach.expectedCwd","session.branches","session.detach","session.history","session.history.latestTurn","session.input_lookup","session.list","session.methods","session.model.get","session.model.update","session.stop","session.submit","session.turn.get","provider.models.query"]}})).await;
+        let fast_snap = tier_snapshot(
+            "fixture",
+            "fast-model",
+            Value::Null,
+            json!({"supported":true,"options":["default","priority"]}),
+        );
+        let mut created_count = 0usize;
+        let mut plain_attach_calls = 0usize;
+        let mut update_seen_tx = Some(update_seen_tx);
+        let mut release_update_rx = Some(release_update_rx);
+        let mut held_update_id: Option<Value> = None;
+        let mut plain_history_seen_tx = Some(plain_history_seen_tx);
+        let mut release_plain_history_rx = Some(release_plain_history_rx);
+        let mut held_plain_history_id: Option<Value> = None;
+        loop {
+            let request = tokio::select! {
+                Ok(()) = async {
+                    match release_update_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    release_update_rx = None;
+                    let id = held_update_id.take().unwrap();
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"tier update failed"}})).await;
+                    continue;
+                }
+                Ok(()) = async {
+                    match release_plain_history_rx.as_mut() {
+                        Some(rx) => rx.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    release_plain_history_rx = None;
+                    let id = held_plain_history_id.take().unwrap();
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"events":[],"through":1,"nextBefore":null,"nextAfter":1}})).await;
+                    continue;
+                }
+                req = read_frame(&mut read) => match req {
+                    Some(req) => req,
+                    None => break,
+                }
+            };
+            let method = request["method"].as_str().unwrap_or_default().to_owned();
+            let id = request["id"].clone();
+            match method.as_str() {
+                "provider.models.query" => {
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{"models":[
+                            {"providerId":"fixture","model":{"id":"fast-model","name":"Fast"}}
+                        ],"next":null}}),
+                    )
+                    .await;
+                }
+                "session.create" => {
+                    created_count += 1;
+                    let session_id = if created_count == 1 {
+                        "fast-new"
+                    } else {
+                        "plain-new"
+                    };
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":session_id}}),
+                    )
+                    .await;
+                }
+                "session.attach" => {
+                    let session_id = request["params"]["sessionId"].as_str().unwrap();
+                    if session_id == "plain-new" {
+                        plain_attach_calls += 1;
+                    }
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"sequence":1,"cwd":daemon_cwd,"model":{"providerId":"fixture","modelId":"fast-model"},"capabilitySnapshot":fast_snap,"modelPreferences":{"serviceTier":"priority"},"defaultBranch":{"branchId":"main","sequence":1}}})).await;
+                }
+                "session.branches" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":1}]}})).await;
+                }
+                "session.history" => {
+                    let session_id = request["params"]["sessionId"].as_str().unwrap();
+                    if session_id == "plain-new" && plain_history_seen_tx.is_some() {
+                        held_plain_history_id = Some(id);
+                        if let Some(tx) = plain_history_seen_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    } else {
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"events":[],"through":1,"nextBefore":null,"nextAfter":1}})).await;
+                    }
+                }
+                "session.methods" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"methods":[{"name":"session.model.update","mutating":true}]}})).await;
+                }
+                "session.turn.get" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":1,"turn":null,"output":null}})).await;
+                }
+                "session.model.update" => {
+                    assert_eq!(
+                        request["params"].pointer("/modelPreferences/serviceTier"),
+                        Some(&json!("default"))
+                    );
+                    held_update_id = Some(id);
+                    if let Some(tx) = update_seen_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                "session.list" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":[
+                        {"sessionId":"fast-new","cwd":daemon_cwd,"createdAt":1,"updatedAt":1,"branches":{"defaultBranchId":"main","count":1}},
+                        {"sessionId":"plain-new","cwd":daemon_cwd,"createdAt":2,"updatedAt":2,"branches":{"defaultBranchId":"main","count":1}}
+                    ]})).await;
+                }
+                "session.detach" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                }
+                other => panic!("unexpected {other}: {request}"),
+            }
+        }
+        assert_eq!(
+            plain_attach_calls, 1,
+            "plain reopen without fast must coalesce with pending new session"
+        );
+    });
+
+    let client = Client::connect(&ConnectionConfig {
+        endpoint,
+        server: Server {
+            program: "unused".into(),
+            embedded: false,
+        },
+        profile: Some(DaemonProfile::Product),
+        client_kind: "other",
+        client_name: "AcpGateway",
+        protocol_version: 3,
+    })
+    .await
+    .unwrap();
+    let (peer, transport) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(transport);
+    let (gateway, finished) = AcpGateway::new(
+        client,
+        Io {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+        },
+        None,
+        env!("CARGO_PKG_VERSION").to_owned(),
+    );
+    let root = rutis::Ctx::root().unwrap();
+    let mounted = root.plugin(gateway);
+    (&mounted).await.unwrap();
+    let (read, mut write) = tokio::io::split(peer);
+    let mut read = BufReader::new(read);
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
+    )
+    .await;
+    assert!(reply(&mut read, 1).await["error"].is_null());
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[],"_meta":{"lody":{"sessionConfig":{"version":1,"configOptionValues":{"fast":false}}}}}}),
+    )
+    .await;
+    update_seen_rx.await.unwrap();
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":3,"method":"session/load","params":{"sessionId":"fast-new","cwd":cwd,"mcpServers":[],"_meta":{"lody":{"sessionConfig":{"version":1,"configOptionValues":{"fast":false}}}}}}),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":"fast-new","cwd":cwd,"mcpServers":[],"_meta":{"lody":{"sessionConfig":{"version":1,"configOptionValues":{"fast":false}}}}}}),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":5,"method":"session/list","params":{}}),
+    )
+    .await;
+
+    let load_busy = frame(&mut read).await;
+    assert_eq!(load_busy["id"], json!(3), "expected load busy: {load_busy}");
+    assert_eq!(load_busy["error"]["code"], json!(-32001), "{load_busy}");
+    assert_eq!(
+        load_busy["error"]["data"]["code"],
+        json!("session_busy"),
+        "{load_busy}"
+    );
+    let resume_busy = frame(&mut read).await;
+    assert_eq!(
+        resume_busy["id"],
+        json!(4),
+        "expected resume busy: {resume_busy}"
+    );
+    assert_eq!(resume_busy["error"]["code"], json!(-32001), "{resume_busy}");
+    assert_eq!(
+        resume_busy["error"]["data"]["code"],
+        json!("session_busy"),
+        "{resume_busy}"
+    );
+    assert!(reply(&mut read, 5).await["error"].is_null());
+
+    release_update_tx.send(()).unwrap();
+    let created = reply(&mut read, 2).await;
+    assert!(created["error"].is_null(), "{created}");
+    let fast_val = |msg: &Value| {
+        msg["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "fast")
+            .unwrap()["currentValue"]
+            .clone()
+    };
+    assert_eq!(fast_val(&created), json!("on"), "{created}");
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":6,"method":"session/resume","params":{"sessionId":"fast-new","cwd":cwd,"mcpServers":[],"_meta":{"lody":{"sessionConfig":{"version":1,"configOptionValues":{"fast":false}}}}}}),
+    )
+    .await;
+    let mismatch = reply(&mut read, 6).await;
+    assert_eq!(mismatch["error"]["code"], json!(-32602), "{mismatch}");
+    assert_eq!(
+        mismatch["error"]["data"]["code"],
+        json!("native_error"),
+        "{mismatch}"
+    );
+    assert_eq!(
+        mismatch["error"]["data"]["nativeAppError"],
+        json!("session_config_mismatch"),
+        "{mismatch}"
+    );
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":7,"method":"session/resume","params":{"sessionId":"fast-new","cwd":cwd,"mcpServers":[],"_meta":{"lody":{"sessionConfig":{"version":1,"configOptionValues":{"fast":true}}}}}}),
+    )
+    .await;
+    let matched = reply(&mut read, 7).await;
+    assert!(matched["error"].is_null(), "{matched}");
+    assert_eq!(fast_val(&matched), json!("on"), "{matched}");
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":8,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}}),
+    )
+    .await;
+    plain_history_seen_rx.await.unwrap();
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":9,"method":"session/resume","params":{"sessionId":"plain-new","cwd":cwd,"mcpServers":[]}}),
+    )
+    .await;
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":10,"method":"session/list","params":{}}),
+    )
+    .await;
+    let fence = frame(&mut read).await;
+    assert_eq!(
+        fence["id"],
+        json!(10),
+        "reopen without fast should coalesce instead of replying busy: {fence}"
+    );
+    assert!(fence["error"].is_null(), "{fence}");
+
+    release_plain_history_tx.send(()).unwrap();
+    let plain_new = reply(&mut read, 8).await;
+    assert!(plain_new["error"].is_null(), "{plain_new}");
+    let plain_resume = reply(&mut read, 9).await;
+    assert!(plain_resume["error"].is_null(), "{plain_resume}");
+
+    drop(read);
+    let _ = write.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), finished).await;
+    mounted.dispose().await.unwrap();
+    root.shutdown().await.unwrap();
+    server.await.unwrap();
+}
