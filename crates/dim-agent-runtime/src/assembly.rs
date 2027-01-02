@@ -2356,7 +2356,62 @@ pub async fn active_rows(views: &[FiberView], cancel: &CancellationToken) -> Res
         }
     }
 }
-fn timed_out(ctx: &Ctx, views: &[FiberView], phase: Option<&str>) -> AgentError {
+
+pub async fn wait_instance_rows(
+    loader: &Loader,
+    instance: &rutis_loader::edit::Instance,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let mut waiting = Vec::new();
+    for (name, result) in &instance.report {
+        match result {
+            InstanceResult::Active => {}
+            InstanceResult::Waiting => waiting.push(name.as_str()),
+            InstanceResult::Failed(rutis_loader::LoaderError::Rejected { error, .. }) => {
+                return Err(AgentError::Build(format!("{name}: {error}")));
+            }
+            InstanceResult::Failed(error) => {
+                return Err(AgentError::Build(format!("{name}: {error}")));
+            }
+            InstanceResult::Skipped => {
+                return Err(AgentError::Build(format!("{name}: Skipped")));
+            }
+        }
+    }
+    if waiting.is_empty() && instance.view.state().state == FiberState::Active {
+        return Ok(());
+    }
+    active_rows(std::slice::from_ref(&instance.view), cancel).await?;
+    while !waiting.is_empty() {
+        let rows = loader.instance_rows(instance.view.instance());
+        let mut views = Vec::new();
+        let mut pending = Vec::new();
+        for name in waiting {
+            match rows.iter().find(|(id, _)| id == name) {
+                Some((_, view)) => views.push((name, view.clone())),
+                None => pending.push(name),
+            }
+        }
+        if views.is_empty() {
+            let name = pending[0];
+            return Err(AgentError::Build(format!("{name} did not start")));
+        }
+        let row_views: Vec<FiberView> = views.iter().map(|(_, view)| view.clone()).collect();
+        if let Err(error) = active_rows(&row_views, cancel).await {
+            if let Some((name, _)) = views
+                .iter()
+                .find(|(_, view)| view.state().state == FiberState::Failed)
+            {
+                return Err(AgentError::Build(format!("{name}: {error}")));
+            }
+            return Err(error);
+        }
+        waiting = pending;
+    }
+    Ok(())
+}
+
+pub(crate) fn timed_out(ctx: &Ctx, views: &[FiberView], phase: Option<&str>) -> AgentError {
     let snapshot = ctx.diagnostics();
     let ids: HashSet<_> = views
         .iter()
