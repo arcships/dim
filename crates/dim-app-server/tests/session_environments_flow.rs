@@ -15348,6 +15348,8 @@ mod background_disconnect {
         disconnected: watch::Sender<bool>,
         retain_started: Arc<Notify>,
         retain_release: Arc<Notify>,
+        tail_started: Arc<Notify>,
+        tail_release: Arc<Notify>,
         wait_started: Arc<Notify>,
         wait_release: Arc<Notify>,
         wait_calls: Arc<Mutex<HashMap<String, usize>>>,
@@ -15448,11 +15450,32 @@ mod background_disconnect {
                     let reply = OutputPathReply { output_path };
                     Ok(BridgeValue::from(serde_json::to_value(reply).unwrap()))
                 }
-                "tail" => Ok(BridgeValue::from(json!({
-                    "text": "remote-running-tail",
-                    "totalBytes": 16,
-                    "truncated": false
-                }))),
+                "tail" => {
+                    let request = arg_list.next().unwrap().json().unwrap();
+                    let id = request["taskId"].as_str().unwrap();
+                    let command = self.tasks.lock().unwrap()[id].0.clone();
+                    if command == "fg-cancel-healthy" {
+                        return Ok(BridgeValue::future(std::future::pending()));
+                    }
+                    if command == "fg-cancel-tail-hang" {
+                        let started = self.tail_started.clone();
+                        let release = self.tail_release.clone();
+                        return Ok(BridgeValue::future(async move {
+                            started.notify_one();
+                            release.notified().await;
+                            Ok(BridgeValue::from(json!({
+                                "text": "remote-running-tail",
+                                "totalBytes": 19,
+                                "truncated": false
+                            })))
+                        }));
+                    }
+                    Ok(BridgeValue::from(json!({
+                        "text": "remote-running-tail",
+                        "totalBytes": 16,
+                        "truncated": false
+                    })))
+                }
                 "wait" => {
                     let req: WaitRequest =
                         serde_json::from_value(arg_list.next().unwrap().json().unwrap()).unwrap();
@@ -15502,7 +15525,10 @@ mod background_disconnect {
                                     None,
                                 ));
                             }
-                            if command == "fg-cancel-healthy" {
+                            if matches!(
+                                command.as_str(),
+                                "fg-cancel-healthy" | "fg-cancel-tail-hang"
+                            ) {
                                 return Ok(fake_wait_reply(
                                     WaitStatus::Cancelled,
                                     None,
@@ -15671,6 +15697,8 @@ mod background_disconnect {
         disconnected: watch::Sender<bool>,
         retain_started: Arc<Notify>,
         retain_release: Arc<Notify>,
+        tail_started: Arc<Notify>,
+        tail_release: Arc<Notify>,
         wait_started: Arc<Notify>,
         wait_release: Arc<Notify>,
         kills: Arc<Mutex<Vec<String>>>,
@@ -15691,6 +15719,8 @@ mod background_disconnect {
             let disconnected = self.disconnected.clone();
             let retain_started = self.retain_started.clone();
             let retain_release = self.retain_release.clone();
+            let tail_started = self.tail_started.clone();
+            let tail_release = self.tail_release.clone();
             let wait_started = self.wait_started.clone();
             let wait_release = self.wait_release.clone();
             let kills = self.kills.clone();
@@ -15708,6 +15738,8 @@ mod background_disconnect {
                         disconnected,
                         retain_started,
                         retain_release,
+                        tail_started,
+                        tail_release,
                         wait_started,
                         wait_release,
                         wait_calls: Arc::new(Mutex::new(HashMap::new())),
@@ -15732,6 +15764,8 @@ mod background_disconnect {
         disconnect: watch::Sender<bool>,
         retain_started: Arc<Notify>,
         retain_release: Arc<Notify>,
+        tail_started: Arc<Notify>,
+        tail_release: Arc<Notify>,
         wait_started: Arc<Notify>,
         wait_release: Arc<Notify>,
         home: String,
@@ -15747,6 +15781,8 @@ mod background_disconnect {
         let (disconnected, _) = watch::channel(false);
         let retain_started = Arc::new(Notify::new());
         let retain_release = Arc::new(Notify::new());
+        let tail_started = Arc::new(Notify::new());
+        let tail_release = Arc::new(Notify::new());
         let wait_started = Arc::new(Notify::new());
         let wait_release = Arc::new(Notify::new());
         let kills = Arc::new(Mutex::new(Vec::new()));
@@ -15758,6 +15794,8 @@ mod background_disconnect {
             disconnected: disconnected.clone(),
             retain_started: retain_started.clone(),
             retain_release: retain_release.clone(),
+            tail_started: tail_started.clone(),
+            tail_release: tail_release.clone(),
             wait_started: wait_started.clone(),
             wait_release: wait_release.clone(),
             kills: kills.clone(),
@@ -15778,6 +15816,8 @@ mod background_disconnect {
             disconnect: disconnected,
             retain_started,
             retain_release,
+            tail_started,
+            tail_release,
             wait_started,
             wait_release,
             home: remote_home,
@@ -16148,14 +16188,42 @@ mod background_disconnect {
         tokio::time::timeout(WAIT_TIMEOUT, hold.arrived())
             .await
             .expect("the foreground adopt pause was reached");
+        let branch = json!({"sessionId": session_id, "branchId": "main"});
+        let foreground = client.rpc("session.exec.foreground", branch.clone()).await;
+        let tasks = foreground["result"]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1);
+        let mut params = branch.clone();
+        params["taskId"] = tasks[0]["taskId"].clone();
+        assert_eq!(
+            client.rpc("session.exec.output", params.clone()).await["result"]["text"],
+            "remote-running-tail"
+        );
         let disposed = tokio::time::timeout(WAIT_TIMEOUT, adopt.view.dispose())
             .await
             .expect("dispose timed out");
         assert!(disposed.is_ok(), "dispose failed");
         wait_offline(&mut client, "remote-adopt-on").await;
+        assert_eq!(
+            client.rpc("session.exec.output", params.clone()).await["error"]["data"]["appError"],
+            "env_offline"
+        );
+        let replacement = mount_absent(&server, "remote-adopt-on", &adopt_root).await;
+        assert_eq!(
+            client.rpc("session.exec.output", params.clone()).await["error"]["data"]["appError"],
+            "env_offline"
+        );
         drop(hold);
         idle(&mut client, &session_id).await;
 
+        assert_eq!(
+            client.rpc("session.exec.foreground", branch).await["result"]["tasks"],
+            json!([])
+        );
+        assert_eq!(
+            client.rpc("session.exec.output", params).await["error"]["data"]["appError"],
+            "exec_task_unknown"
+        );
+        replacement.view.dispose().await.unwrap();
         let (failed, text, structured) = last_tool_result(&server, &session_id).await;
         assert!(failed, "{text}");
         assert_disconnect_text(&text, "remote-adopt-on", true);
@@ -16242,6 +16310,7 @@ mod background_disconnect {
         attach(&mut client, &session_id).await;
         mark_on_demand(&mut client, &session_id, "remote-drop-on").await;
 
+        let mut hold = hold_start(Path::new(&output_dir(&dropped.home, &session_id)));
         model.push_turn(vec![
             vec![(
                 "exec",
@@ -16259,8 +16328,44 @@ mod background_disconnect {
             "foreground handoff then background disconnect",
         )
         .await;
+        tokio::time::timeout(WAIT_TIMEOUT, hold.arrived())
+            .await
+            .unwrap();
+        let session = live_session(&server, &session_id);
+        let owner = session
+            .line("main")
+            .unwrap()
+            .service::<BackgroundExec>()
+            .unwrap();
+        let foreground = owner.foreground();
+        assert_eq!(foreground.tasks.len(), 1);
+        let id = foreground.tasks[0].task_id.clone();
+        assert_eq!(
+            owner.output(id.clone()).await.unwrap(),
+            "remote-running-tail"
+        );
+        drop(hold);
+        tokio::time::timeout(WAIT_TIMEOUT, async {
+            loop {
+                assert_eq!(
+                    owner.output(id.clone()).await.unwrap(),
+                    "remote-running-tail"
+                );
+                if owner.foreground().tasks.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            owner.output(id.clone()).await.unwrap(),
+            "remote-running-tail"
+        );
         idle(&mut client, &session_id).await;
         let task_id = started_task(&server, &session_id, "bg-dropped-fg").await;
+        assert_eq!(task_id, id);
         client.notices.clear();
         let disposed = tokio::time::timeout(WAIT_TIMEOUT, dropped.view.dispose())
             .await
@@ -17359,8 +17464,21 @@ mod background_disconnect {
         tokio::time::timeout(WAIT_TIMEOUT, remote.wait_started.notified())
             .await
             .expect("foreground wait started");
+        let owner = live_session(&server, &sid)
+            .line("main")
+            .unwrap()
+            .service::<BackgroundExec>()
+            .unwrap();
+        let foreground = owner.foreground();
+        assert_eq!(foreground.tasks.len(), 1);
+        let mut read = Box::pin(owner.output(foreground.tasks[0].task_id.clone()));
+        if command == "fg-cancel-healthy" {
+            assert!(futures_util::poll!(&mut read).is_pending());
+        }
         remote.wait_release.notify_one();
         idle(&mut client, &sid).await;
+        assert!(owner.foreground().tasks.is_empty());
+        drop(read);
         let result = last_tool_result(&server, &sid).await;
         server.shutdown();
         server.join().await.unwrap();
@@ -17735,6 +17853,307 @@ mod background_disconnect {
 
         let _ = tokio::time::timeout(WAIT_TIMEOUT, view_b.dispose()).await;
         let _ = tokio::time::timeout(WAIT_TIMEOUT, task_b).await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn slow_remote_tail_does_not_block_session_close() {
+        let home = Home::new();
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({
+                    "command": "fg-cancel-tail-hang",
+                    "title": "Hanging tail read",
+                    "env": "worker-a"
+                }),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, false).await;
+        let remote = mount_absent(&server, "worker-a", &home.worker_a().to_string_lossy()).await;
+        let mut client = Client::connect(&server).await;
+        let mut reader = Client::connect(&server).await;
+        let sid = create_session(&mut client, &home, &["local", "worker-a"]).await;
+        attach(&mut client, &sid).await;
+        submit(&mut client, &sid, "hang tail").await;
+        tokio::time::timeout(WAIT_TIMEOUT, remote.wait_started.notified())
+            .await
+            .expect("foreground wait started");
+        let branch = json!({"sessionId": sid, "branchId": "main"});
+        let foreground = client.rpc("session.exec.foreground", branch.clone()).await;
+        let tasks = foreground["result"]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1, "{foreground}");
+        let mut read_params = branch.clone();
+        read_params["taskId"] = tasks[0]["taskId"].clone();
+        let read_task =
+            tokio::spawn(async move { reader.rpc("session.exec.output", read_params).await });
+        tokio::time::timeout(WAIT_TIMEOUT, remote.tail_started.notified())
+            .await
+            .expect("remote tail started");
+        remote.wait_release.notify_one();
+        idle(&mut client, &sid).await;
+        assert_eq!(
+            client.rpc("session.exec.foreground", branch).await["result"]["tasks"],
+            json!([])
+        );
+        let closed = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.rpc("session.close", json!({"sessionId": sid})),
+        )
+        .await
+        .expect("session.close must not block on a hanging remote tail");
+        assert!(closed.get("error").is_none(), "{closed}");
+        let read_reply = tokio::time::timeout(WAIT_TIMEOUT, read_task)
+            .await
+            .expect("output read settled")
+            .unwrap();
+        assert!(
+            matches!(
+                read_reply["error"]["data"]["appError"].as_str(),
+                Some("operation_interrupted" | "service_reloading")
+            ),
+            "{read_reply}"
+        );
+        remote.tail_release.notify_one();
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, remote.view.dispose()).await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn direct_background_remote_output_survives_reconnect_before_terminal_publishes() {
+        use dim_app_server::storage::timeline_testing::hold_publication;
+        use dim_endpoint::mount_endpoint_plugins;
+
+        let home = Home::new();
+        let command = "printf 'live\\n'; mkfifo gate && read value <gate";
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "exec",
+                json!({"command": command, "runInBackground": true, "env": "worker-a"}),
+            )],
+            vec![],
+        ]);
+        let server = launch_stored_server(&home, model, home.0.join("sessions.sqlite"), None).await;
+        let config =
+            EndpointConfig::remote("worker-a", vec![home.worker_a()], Some(home.0.clone()))
+                .unwrap();
+        let root = rutis::Ctx::root().unwrap();
+        root.provide(rutis_bridge::LocalId(config.peer_id().unwrap()))
+            .unwrap();
+        let mounted = mount_endpoint_plugins(&root, &config).await.unwrap();
+        let (local1, remote1) = memory::pair();
+        let peer1 = root.plugin(rutis_bridge::Session::new(remote1));
+        let local_view1 = server.root().plugin(rutis_bridge::Session::new(local1));
+        wait_fiber_active(&peer1).await;
+        wait_fiber_active(&local_view1).await;
+        let envs = server.service::<ExecutionEnvironments>().unwrap();
+        envs.wait_target(
+            &config.target,
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        let mut client = Client::connect(&server).await;
+        let sid = create_session(&mut client, &home, &["local", "worker-a"]).await;
+        attach(&mut client, &sid).await;
+        submit(&mut client, &sid, "direct background remote").await;
+        idle(&mut client, &sid).await;
+        let task_id = started_task(&server, &sid, command).await;
+        let output_params = json!({"sessionId": sid, "branchId": "main", "taskId": task_id});
+        tokio::time::timeout(WAIT_TIMEOUT, async {
+            loop {
+                let reply = client
+                    .rpc("session.exec.output", output_params.clone())
+                    .await;
+                if reply["result"]["text"] == "live\n" {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial live output arrived");
+
+        let mut publishing = hold_publication(&sid, "main", "exec/ended");
+        tokio::time::timeout(WAIT_TIMEOUT, peer1.dispose())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(WAIT_TIMEOUT, local_view1.dispose())
+            .await
+            .unwrap()
+            .unwrap();
+        wait_offline(&mut client, "worker-a").await;
+        tokio::time::timeout(WAIT_TIMEOUT, publishing.arrived())
+            .await
+            .expect("disconnect terminal paused before publication");
+
+        let (local2, remote2) = memory::pair();
+        let peer2 = root.plugin(rutis_bridge::Session::new(remote2));
+        let local_view2 = server.root().plugin(rutis_bridge::Session::new(local2));
+        wait_fiber_active(&peer2).await;
+        wait_fiber_active(&local_view2).await;
+        envs.wait_target(
+            &config.target,
+            &[SERVICE_FILE_STORAGE, SERVICE_HOST_PLATFORM],
+            WAIT_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        let page = client
+            .rpc(
+                "session.exec.output.page",
+                json!({"sessionId": sid, "branchId": "main", "taskId": task_id, "cursor": 0, "limit": 4096}),
+            )
+            .await;
+        assert!(page.get("error").is_none(), "{page}");
+        assert_eq!(page["result"]["text"], "live\n", "{page}");
+
+        let live = client
+            .rpc("session.exec.output", output_params.clone())
+            .await;
+        assert!(live.get("error").is_none(), "{live}");
+        assert_eq!(live["result"]["text"], "live\n", "{live}");
+
+        publishing.release();
+        wait_exec_ended(&mut client, &task_id).await;
+        tokio::time::timeout(WAIT_TIMEOUT, async {
+            loop {
+                let reply = client
+                    .rpc("session.exec.output", output_params.clone())
+                    .await;
+                if reply["error"]["data"]["appError"] == "exec_task_unknown" {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("ended task clears live handle after publication");
+
+        tokio::fs::write(home.worker_a().join("gate"), b"go\n")
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, peer2.dispose()).await;
+        let _ = tokio::time::timeout(WAIT_TIMEOUT, local_view2.dispose()).await;
+        mounted.dispose().await;
+        server.shutdown();
+        server.join().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn background_persistent_shell_tail_preserves_2000_complete_lines() {
+        let home = Home::new();
+        let ready = home.local_dir().join("ready");
+        let gate = home.local_dir().join("gate");
+        for fifo in [&ready, &gate] {
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let command = "seq 1 2000; echo ok > ready; read line < gate";
+        let expected_lines: Vec<String> = (1..=2000).map(|n| n.to_string()).collect();
+        let (model, _) = CapturingScriptedModel::new(vec![
+            vec![(
+                "execute",
+                json!({
+                    "command": command,
+                    "title": "2000 complete lines",
+                    "timeoutMs": 10
+                }),
+            )],
+            vec![],
+        ]);
+        let server = launch_server(&home, model, true).await;
+        let mut client = Client::connect(&server).await;
+        let created = client
+            .rpc(
+                "session.create",
+                json!({
+                    "cwd": home.local_dir(),
+                    "toolMode": "shell",
+                    "permissionPolicy": {"preset": "full-access"}
+                }),
+            )
+            .await;
+        let sid = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_owned();
+        attach(&mut client, &sid).await;
+        run_turn(&mut client, &sid, "emit 2000 lines and hand off").await;
+        let task_id = started_task(&server, &sid, command).await;
+        let output_path = chain_events(&live_session(&server, &sid), "main", ..)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|event| match &event.kind {
+                EventKind::ExecStarted(data) if data.task_id == task_id => {
+                    Some(data.output_path.clone())
+                }
+                _ => None,
+            })
+            .expect("background task output path");
+
+        let ready_text = tokio::time::timeout(WAIT_TIMEOUT, tokio::fs::read_to_string(&ready))
+            .await
+            .expect("shell finished emitting 2000 lines")
+            .unwrap();
+        assert_eq!(ready_text.trim(), "ok");
+
+        tokio::time::timeout(WAIT_TIMEOUT, async {
+            loop {
+                if tokio::fs::read_to_string(&output_path)
+                    .await
+                    .is_ok_and(|text| text.lines().last() == Some("2000") && text.ends_with('\n'))
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("output log received all 2000 complete lines");
+
+        let page = client
+            .rpc(
+                "session.exec.output.page",
+                json!({
+                    "sessionId": sid,
+                    "branchId": "main",
+                    "taskId": task_id,
+                    "cursor": 0,
+                    "limit": 65536
+                }),
+            )
+            .await;
+        assert!(page.get("error").is_none(), "{page}");
+        let page_text = page["result"]["text"].as_str().unwrap();
+        assert_eq!(page_text.lines().collect::<Vec<_>>(), expected_lines);
+
+        let live = client
+            .rpc(
+                "session.exec.output",
+                json!({"sessionId": sid, "branchId": "main", "taskId": task_id}),
+            )
+            .await;
+        assert!(live.get("error").is_none(), "{live}");
+        let live_text = live["result"]["text"].as_str().unwrap();
+        assert_eq!(live_text.lines().count(), 2000);
+        assert_eq!(live_text, page_text);
+
+        tokio::fs::write(&gate, b"done\n").await.unwrap();
+        wait_exec_ended(&mut client, &task_id).await;
         server.shutdown();
         server.join().await.unwrap();
     }

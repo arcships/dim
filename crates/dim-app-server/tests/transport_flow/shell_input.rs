@@ -7,7 +7,7 @@ use dim_agent_capabilities::{
 use dim_agent_runtime::BranchLifecycle;
 use dim_agent_runtime::SessionLines;
 use dim_agent_runtime::testing::chain_events;
-use dim_agent_types::{ExecEndedData, ExecStatus};
+use dim_agent_types::{ExecEndedData, ExecStatus, InputMode};
 use rutis::host::CtxHost;
 use std::{
     io::Write,
@@ -56,6 +56,256 @@ async fn session_files_search_preserves_workspace_paths_with_literal_backslashes
         );
     }
     shell.shutdown().await;
+}
+
+pub(super) async fn foreground_tail(client: &mut Client, branch: &Value, expected: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reply = client.rpc("session.exec.foreground", branch.clone()).await;
+            assert_ok(&reply);
+            let tasks = reply["result"]["tasks"].as_array().unwrap();
+            if tasks.is_empty() {
+                continue;
+            }
+            assert_eq!(tasks.len(), 1);
+            let mut params = branch.clone();
+            params["taskId"] = tasks[0]["taskId"].clone();
+            let output = client.rpc("session.exec.output", params).await;
+            assert_ok(&output);
+            let text = output["result"]["text"].as_str().unwrap();
+            if text == expected {
+                return tasks[0].clone();
+            }
+            assert!(expected.starts_with(text), "unexpected live tail {text:?}");
+        }
+    })
+    .await
+    .expect("the running command exposes its sanitized output")
+}
+
+fn make_gate(work: &Path) -> PathBuf {
+    let gate = work.join("gate");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    gate
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn foreground_discovery_follows_approval_and_is_scoped_to_one_branch() {
+    let mut shell = Shell::launch_with(json!({
+        "tools":["exec"], "permissionPolicy":{"preset":"workspace-write"}
+    }))
+    .await;
+    let session = shell
+        .server
+        .agent()
+        .unwrap()
+        .get_session(&shell.sid)
+        .unwrap();
+    let branch = json!({"sessionId":shell.sid,"branchId":"main"});
+    let methods = shell
+        .client
+        .rpc("session.methods", json!({"sessionId":shell.sid}))
+        .await;
+    assert!(
+        methods["result"]["methods"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"session.exec.foreground","mutating":false}))
+    );
+    let child = session
+        .branch(
+            "main".into(),
+            session.sequence("main").unwrap(),
+            dim_agent_runtime::BranchOptions {
+                prompt: "child".into(),
+                source: dim_agent_types::BranchSource::Host {
+                    operation_id: "scope".into(),
+                },
+                title: None,
+            },
+        )
+        .await
+        .unwrap();
+    session.idle(&child).await.unwrap();
+    let other = shell
+        .client
+        .rpc("session.create", json!({"cwd":shell.work,"tools":[]}))
+        .await;
+    assert_ok(&other);
+    assert_ok(
+        &shell
+            .client
+            .rpc("session.attach", json!({"sessionId":shell.sid}))
+            .await,
+    );
+    let gate = make_gate(&shell.work);
+    for decision in ["deny", "allow"] {
+        let text = format!(
+            "tool:exec {}",
+            json!({"command":"printf ready; read line < gate","title":"Read a line"})
+        );
+        session
+            .submit(text, InputMode::Queue, "main")
+            .await
+            .unwrap();
+        let request = shell.client.notice("approval.request").await;
+        assert_eq!(
+            shell
+                .client
+                .rpc("session.exec.foreground", branch.clone())
+                .await["result"],
+            json!({"tasks":[]})
+        );
+        assert_ok(&shell.client.rpc("approval.respond", json!({
+            "sessionId":shell.sid, "branchId":"main", "requestId":request["params"]["requestId"], "decision":decision
+        })).await);
+        if decision == "allow" {
+            let task = foreground_tail(&mut shell.client, &branch, "ready").await;
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            let call = events
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::ToolCall(data) => Some(data),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(task["requestId"], call.request_id);
+            assert_eq!(task["callId"], call.calls[0].id);
+            assert_eq!(
+                shell
+                    .client
+                    .rpc("session.exec.pending", branch.clone())
+                    .await["result"]["tasks"],
+                json!([])
+            );
+            for mut wrong in [
+                json!({"sessionId":shell.sid,"branchId":child}),
+                json!({"sessionId":other["result"]["sessionId"],"branchId":"main"}),
+            ] {
+                assert_eq!(
+                    shell
+                        .client
+                        .rpc("session.exec.foreground", wrong.clone())
+                        .await["result"],
+                    json!({"tasks":[]})
+                );
+                wrong["taskId"] = task["taskId"].clone();
+                assert_eq!(
+                    app_error(&shell.client.rpc("session.exec.output", wrong).await),
+                    "exec_task_unknown"
+                );
+            }
+            tokio::fs::write(&gate, b"done\n").await.unwrap();
+        }
+        session.idle("main").await.unwrap();
+        assert_eq!(
+            shell
+                .client
+                .rpc("session.exec.foreground", branch.clone())
+                .await["result"],
+            json!({"tasks":[]})
+        );
+    }
+    shell.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reading_foreground_output_preserves_tool_and_model_text() {
+    use dim_agent_types::{MessageContent, MessagePart};
+    for tool in ["exec", "execute"] {
+        let mut config = json!({"tools":[tool],"permissionPolicy":{"preset":"full-access"}});
+        if tool == "execute" {
+            config["toolMode"] = json!("shell");
+        }
+        let mut shell = Shell::launch_with(config).await;
+        let session = shell
+            .server
+            .agent()
+            .unwrap()
+            .get_session(&shell.sid)
+            .unwrap();
+        let branch = json!({"sessionId":shell.sid,"branchId":"main"});
+        let command =
+            r#"printf "early\001\n"; if [ -p gate ]; then read line < gate; fi; printf "late\n""#;
+        let prompt = format!(
+            "tool:{tool} {}",
+            json!({"command":command,"title":"Show two lines"})
+        );
+        let mut runs = Vec::new();
+        for observe in [false, true] {
+            let gate = observe.then(|| make_gate(&shell.work));
+            session
+                .submit(prompt.clone(), InputMode::Queue, "main")
+                .await
+                .unwrap();
+            if let Some(gate) = gate {
+                foreground_tail(&mut shell.client, &branch, "early\n").await;
+                tokio::fs::write(&gate, b"done\n").await.unwrap();
+            }
+            session.idle("main").await.unwrap();
+            assert_eq!(
+                shell
+                    .client
+                    .rpc("session.exec.foreground", branch.clone())
+                    .await["result"],
+                json!({"tasks":[]})
+            );
+            let events = chain_events(&session, "main", ..).await.unwrap();
+            assert!(!events.iter().any(|event| matches!(
+                event.kind,
+                EventKind::ExecStarted(_) | EventKind::ExecEnded(_)
+            )));
+            let result = events
+                .iter()
+                .rev()
+                .find_map(|event| match &event.kind {
+                    EventKind::ToolResult(data) => Some(&data.results[0]),
+                    _ => None,
+                })
+                .unwrap();
+            assert_ne!(result.result.is_error, Some(true), "{result:?}");
+            let input = events
+                .iter()
+                .rev()
+                .find_map(|event| {
+                    let EventKind::ModelCall(data) = &event.kind else {
+                        return None;
+                    };
+                    data.request.messages.iter().rev().find_map(|message| {
+                        let MessageContent::Parts(parts) = &message.content else {
+                            return None;
+                        };
+                        parts.iter().find_map(|part| match part {
+                            MessagePart::ToolResult {
+                                tool_use_id,
+                                content,
+                                ..
+                            } if tool_use_id == &result.call_id => Some(content),
+                            _ => None,
+                        })
+                    })
+                })
+                .expect("the next model request contains this call's result");
+            assert_eq!(&result.result.content, input);
+            let dim_agent_types::ToolContent::Text(text) = input else {
+                panic!("expected a textual command result")
+            };
+            assert!(
+                text.contains("late\n") || text.ends_with("late"),
+                "{text:?}"
+            );
+            runs.push(serde_json::to_vec(input).unwrap());
+        }
+        assert_eq!(runs[0], runs[1], "{tool}");
+        shell.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

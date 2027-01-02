@@ -4652,7 +4652,7 @@ async fn a_member_stop_reports_cancellation_and_a_later_steer_does_not_reopen_th
     let command = format!(
         "tool:exec {}",
         json!({
-        "command":"printf started > foreground-started; sleep 60",
+        "command":"printf member; mkfifo foreground-started; read line < foreground-started",
         "runInBackground":true,"timeoutMs":-1})
     );
     say(
@@ -4670,6 +4670,8 @@ async fn a_member_stop_reports_cancellation_and_a_later_steer_does_not_reopen_th
         async || work.join("foreground-started").exists().then_some(()),
     )
     .await;
+    let scope = json!({"sessionId":member, "branchId":"main"});
+    super::shell_input::foreground_tail(&mut client, &scope, "member").await;
     let running = events(&worker).await;
     assert!(
         !running
@@ -4700,6 +4702,10 @@ async fn a_member_stop_reports_cancellation_and_a_later_steer_does_not_reopen_th
     );
     returned(&mut client, &lead, &leader, 1).await;
     idle(&mut client, &member).await;
+    assert_eq!(
+        client.rpc("session.exec.foreground", scope).await["result"]["tasks"],
+        json!([])
+    );
     let stopped = events(&worker).await;
     let reported = events(&leader).await;
     let cancelled = reported
