@@ -835,8 +835,22 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{unavailable} unavailable, {disabled} disabled" => {
             "{unavailable} indisponibles, {disabled} désactivés"
         }
-        "Enter select + default · ←/→ effort · Tab section · Esc clear/close" => {
-            "Enter choisir + défaut · ←/→ effort · Tab section · Esc effacer/fermer"
+        "Models · Shortlist" => "Modèles · Favoris",
+        "Models · All" => "Modèles · Tous",
+        "No shortlisted models available. Ctrl+L shows all." => {
+            "Aucun modèle favori disponible. Ctrl+L affiche tout."
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Tab · Esc" => {
+            "Enter choisir + défaut · ←/→ effort · Ctrl+S favoris · Tab · Esc"
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Ctrl+L all/shortlist · Tab · Esc" => {
+            "Enter choisir + défaut · ←/→ effort · Ctrl+S favoris · Ctrl+L tous/favoris · Tab · Esc"
+        }
+        "Model shortlist not saved: {error}" => {
+            "Liste de modèles favoris non enregistrée : {error}"
+        }
+        "In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all" => {
+            "Dans /models : Ctrl+S basculer favoris · Ctrl+L basculer favoris/tous"
         }
         "Enter change · Tab section · Esc clear/close" => {
             "Enter modifier · Tab section · Esc effacer/fermer"

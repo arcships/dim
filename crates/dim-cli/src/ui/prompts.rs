@@ -225,6 +225,7 @@ pub enum Effect {
         reasoning_effort: Option<String>,
         label: String,
     },
+    UpdateModelShortlist(crate::ui::config::ModelShortlistChange),
     SetEffort {
         model: String,
         value: String,

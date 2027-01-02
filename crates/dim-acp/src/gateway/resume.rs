@@ -397,7 +397,13 @@ enum Reconnect {
 }
 
 pub(crate) enum SyncResult {
-    Attached(Box<Attached>, String, u64, Vec<PendingQuestions>),
+    Attached(
+        Box<Attached>,
+        String,
+        u64,
+        Vec<PendingQuestions>,
+        HashSet<String>,
+    ),
     History(
         VecDeque<Event>,
         u64,
@@ -408,8 +414,14 @@ pub(crate) enum SyncResult {
     Snapshot(Snapshot),
 }
 
+pub(super) struct ShownTerminal {
+    pub(super) id: v2::TerminalId,
+    pub(super) exited: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Shown {
+    pub(super) terminals: HashMap<String, ShownTerminal>,
     pub(super) messages: HashSet<String>,
     compactions: HashMap<String, v2::CompactionStatus>,
     pub(super) tools: HashMap<String, Option<(u64, v2::ToolCallUpdate)>>,
@@ -1920,7 +1932,8 @@ struct Encoded {
     size: usize,
     child: bool,
     open: Option<(Box<prompts::tools::Record>, bool)>,
-    fact: Option<u64>,
+    fact: Option<(u64, Option<exec_output::Outcome>)>,
+    display: Option<Box<exec_output::Display>>,
 }
 
 pub(super) fn oversized_update() -> Error {
@@ -1979,6 +1992,7 @@ impl Encoded {
             child,
             open: None,
             fact: None,
+            display: None,
         })
     }
 
@@ -1987,7 +2001,7 @@ impl Encoded {
         cx: &ConnectionTo<Client>,
         outbox: &Outbox,
         mut session: Option<&mut Session>,
-        replayed: Option<&mut Shown>,
+        mut replayed: Option<&mut Shown>,
     ) -> Result<(), Error> {
         let id = &self.notification.session_id.0;
         if let Some((open, ancestor)) = &mut self.open {
@@ -2021,9 +2035,63 @@ impl Encoded {
                 for record in s.v2.tools.missing_background(&s.v2.delivery.shown, list) {
                     Self::open(id, record, false)?.publish(cx, outbox, Some(s), None)?;
                 }
+                for (card, terminal) in s.v2.tools.exited_terminals(&s.v2.delivery.shown, list) {
+                    outbox.notify(
+                        cx,
+                        "session/update",
+                        encode_native(v2::UpdateSessionNotification::new(
+                            id.as_ref(),
+                            Update::TerminalUpdate(
+                                v2::TerminalUpdate::new(terminal)
+                                    .exit_status(v2::TerminalExitStatus::new()),
+                            ),
+                        ))?,
+                    )?;
+                    if let Some(shown) = s.v2.delivery.shown.terminals.get_mut(&card) {
+                        shown.exited = true;
+                    }
+                }
             }
         }
-        outbox.notify(cx, "session/update", encode_native(&self.notification)?)?;
+        let mut params = None;
+        if !self.child
+            && let Update::ToolCallUpdate(call) = &self.notification.update
+        {
+            let key = call.tool_call_id.0.as_ref();
+            let display = self.display.map(|d| *d).or_else(|| {
+                let s = session.as_ref()?;
+                s.v2.tools.display(
+                    key,
+                    exec_output::supported(&s.config.methods)
+                        || s.v2.delivery.shown.terminals.contains_key(key),
+                )
+            });
+            if let Some(display) = display {
+                let previous = session
+                    .as_ref()
+                    .and_then(|s| s.samples.sent.get(key))
+                    .map(|(_, text)| text.clone());
+                if let Some(shown) = replayed
+                    .as_deref_mut()
+                    .or_else(|| session.as_mut().map(|s| &mut s.v2.delivery.shown))
+                {
+                    let mut card = call.clone();
+                    display.publish(cx, outbox, id, shown, &mut card, previous.as_deref())?;
+                    params = Some(encode_native(v2::UpdateSessionNotification::new(
+                        id.as_ref(),
+                        Update::ToolCallUpdate(card),
+                    ))?);
+                }
+            }
+        }
+        outbox.notify(
+            cx,
+            "session/update",
+            match params {
+                Some(params) => params,
+                None => encode_native(&self.notification)?,
+            },
+        )?;
         if self.child {
             return Ok(());
         }
@@ -2143,7 +2211,7 @@ enum ReplayItem {
         turn: Option<String>,
         text: String,
     },
-    Update(Box<Update>, usize),
+    Update(Box<Encoded>, usize),
     Image(String, Box<prompts::ImageRead>, usize),
 }
 
@@ -2200,8 +2268,9 @@ impl ReplayQueue {
         Ok(())
     }
 
-    fn defer(&mut self, update: Update) -> Result<(), Error> {
-        let size = size(&update)?;
+    fn defer(&mut self, update: Encoded) -> Result<(), Error> {
+        let size =
+            size(&update.notification.update)? + update.display.as_ref().map_or(0, |d| d.bytes());
         self.reserve(size)?;
         self.items
             .push_back(ReplayItem::Update(Box::new(update), size));
@@ -2300,7 +2369,7 @@ impl Publisher {
                 }
                 ReplayItem::Update(update, size) => {
                     queue.bytes -= size;
-                    self.emit(id, *update, None).await?;
+                    self.send(id, *update, None).await?;
                 }
                 ReplayItem::Text {
                     request,
@@ -2416,6 +2485,7 @@ impl Replay {
                     let mut updates = s.project_v2(&event, &mut images);
                     s.v2.subagents
                         .replay_event(id, branch, &event, &mut updates);
+                    let mut displays = HashMap::new();
                     for update in updates
                         .iter()
                         .filter(|u| {
@@ -2434,14 +2504,22 @@ impl Replay {
                                 .filter_map(|(_, read)| read.clone().interrupted()),
                         )
                     {
+                        let mut outcome = None;
                         if let Update::ToolCallUpdate(call) = &update {
+                            let key = call.tool_call_id.0.as_ref();
+                            if exec_output::supported(&s.config.methods) {
+                                if let Some(display) = s.v2.tools.display(key, true) {
+                                    displays.insert(key.to_owned(), Box::new(display));
+                                }
+                                outcome = s.v2.tools.outcome(key);
+                            }
                             s.v2.tools.observe(call, None);
                         }
                         if standalone {
                             continue;
                         }
                         let mut data = publisher.outbox.encode_update(id, update)?;
-                        data.fact = Some(event.sequence);
+                        data.fact = Some((event.sequence, outcome));
                         publisher.send(id, data, None).await?;
                     }
                     if !standalone {
@@ -2466,10 +2544,14 @@ impl Replay {
                             }
                             continue;
                         }
+                        let mut data = publisher.outbox.encode_update(id, update)?;
+                        if let Update::ToolCallUpdate(call) = &data.notification.update {
+                            data.display = displays.remove(call.tool_call_id.0.as_ref());
+                        }
                         if queue.items.is_empty() {
-                            publisher.emit(id, update, None).await?;
+                            publisher.send(id, data, None).await?;
                         } else {
-                            queue.defer(update)?;
+                            queue.defer(data)?;
                         }
                     }
                     for (input, read) in images {
@@ -2501,9 +2583,11 @@ impl Replay {
                 .await?;
             let ancestor = index != chain.current();
             for record in s.v2.tools.finish_replay() {
-                publisher
-                    .send(id, Encoded::open(id, record, ancestor)?, None)
-                    .await?;
+                let display =
+                    record.display(!ancestor && exec_output::supported(&s.config.methods));
+                let mut data = Encoded::open(id, record, ancestor)?;
+                data.display = display.map(Box::new);
+                publisher.send(id, data, None).await?;
             }
             if ancestor {
                 for update in s.cancel_active_compactions("Cancelled: branch ended") {
@@ -2609,10 +2693,12 @@ impl Gateway {
                 let Some(pending) = self.resumes.get_mut(id).filter(|p| p.preparing(*token)) else {
                     return Ok(());
                 };
-                if let Some(seq) = frame.data.fact {
+                if let Some((seq, outcome)) = frame.data.fact.take() {
                     if let Some(Slot::Ready(s)) = self.sessions.get_mut(id) {
                         match frame.data.notification.update {
-                            Update::ToolCallUpdate(call) if s.v2.tools.remember(&call) => {
+                            Update::ToolCallUpdate(call)
+                                if s.v2.tools.remember(&call, outcome.clone()) =>
+                            {
                                 pending.update(Update::ToolCallUpdate(call), Some(seq))?;
                             }
                             Update::CompactionUpdate(end) => {
@@ -2844,6 +2930,9 @@ impl Gateway {
                             branch,
                             tree.as_ref().map_or(0, default_through),
                             pages,
+                            step(Config::session_methods(&rpc, &id))
+                                .await
+                                .unwrap_or_default(),
                         ))
                     }
                     Some(Reconnect::History(through)) => {
@@ -2976,7 +3065,14 @@ impl Gateway {
                     return Ok(());
                 }
                 Ok(SyncResult::Attached(..)) if switch.closed() => {}
-                Ok(SyncResult::Attached(attached, branch, confirmed, pages)) => {
+                Ok(SyncResult::Attached(attached, branch, confirmed, pages, methods)) => {
+                    for method in exec_output::METHODS {
+                        if methods.contains(method) {
+                            s.config.methods.insert(method.into());
+                        } else {
+                            s.config.methods.remove(method);
+                        }
+                    }
                     s.v2.default_through = s.v2.default_through.max(confirmed);
                     let Some(Reconnect::Attach(same)) = switch.reconnect else {
                         unreachable!()
@@ -3632,6 +3728,10 @@ impl Gateway {
                                 v2::BackgroundWork::ToolCall(t) => {
                                     shown.card(&t.tool_call_id.0).is_some()
                                 }
+                                v2::BackgroundWork::Terminal(t) => shown
+                                    .terminals
+                                    .values()
+                                    .any(|shown| !shown.exited && shown.id == t.terminal_id),
                                 v2::BackgroundWork::Subagent(_) => false,
                                 _ => true,
                             });
@@ -4238,9 +4338,6 @@ impl Gateway {
                     crate::lookup_gate::pause(&format!("fork:{source}")).await;
                     return Err(v2::Error::session_not_found(source).into());
                 };
-                if found.cwd != cwd {
-                    return Err(Error::invalid_params());
-                }
                 let (created, _route_admission) = fork::create(
                     &rpc,
                     found,
@@ -4248,7 +4345,7 @@ impl Gateway {
                     fork_turn.as_deref(),
                     None,
                     admission,
-                    (prompt, &roots),
+                    (&cwd, prompt, &roots),
                 )
                 .await?;
                 let id = created.session_id;

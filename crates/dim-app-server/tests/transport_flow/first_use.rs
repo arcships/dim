@@ -179,6 +179,59 @@ async fn reload_paused_goal_finishes_its_evaluator() {
     server.join().await.unwrap();
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_during_reloaded_evaluator_end_finishes_cleanly() {
+    let store = Store::new();
+    let (id, _) = create_stored(&store).await;
+    let paused = ExtensionEvent::new(
+        "goal",
+        "state",
+        json!({
+            "schema":"goal-state/v1", "operation":"pause", "objective":"finish",
+            "state":{"kind":"paused","text":"user"}, "judge":"evaluator","input_id":null
+        }),
+    )
+    .unwrap();
+    seed(
+        store.database(),
+        &id,
+        2,
+        vec![("paused", EventKind::Extension(paused))],
+    )
+    .await;
+    let mut held =
+        dim_agent_capabilities::timeline_tree::testing::hold_end_record(&id, "evaluator");
+    let (server, agent) = launch(&store).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let loaded = agent.get_session(&id).unwrap();
+    let tree = dim_agent_capabilities::timeline_tree::session_tree(&loaded).unwrap();
+    assert!(loaded.line("paused").is_ok());
+    settled("reloaded evaluator reaches end record", held.arrived()).await;
+    drop(client);
+    server.shutdown();
+    settled("session starts closing", loaded.closing()).await;
+    settled("tree begins closing", async {
+        while !matches!(
+            tree.end(
+                "main".into(),
+                BranchSource::Host {
+                    operation_id: "probe".into(),
+                },
+                None,
+            )
+            .await,
+            Err(dim_agent_runtime::AgentError::Closed(_))
+        ) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    tokio::task::yield_now().await;
+    held.release();
+    server.join().await.unwrap();
+}
+
 async fn launch(store: &Store) -> (RunningServer, dim_agent_runtime::Agent) {
     launch_with(
         Arc::new(MockTools),
@@ -598,6 +651,243 @@ async fn stopping_a_stored_branch_during_a_default_retry() {
     }
     assert!(session.line("idle-0").is_ok());
     drop((client, stopper));
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fork_into_another_directory_starts_an_unstarted_ancestor_branch() {
+    let store = Store::new();
+    let destination = store.0.join("destination");
+    std::fs::create_dir_all(&destination).unwrap();
+    let destination = destination.canonicalize().unwrap();
+    let (id, _) = create_stored(&store).await;
+    seed(store.database(), &id, 1, vec![]).await;
+    let db = SqliteStorage::open(store.database()).unwrap();
+    let native = SqliteTimelineStore::new(db.clone());
+    let root = Timeline::restore(
+        rutis::Ctx::root().unwrap(),
+        TimelineKey {
+            session_id: id.clone(),
+            branch_id: "main".into(),
+        },
+        vec![],
+        native.clone(),
+    )
+    .await
+    .unwrap();
+    let ancestor = seed_child(
+        &native,
+        &id,
+        &root,
+        "ancestor".into(),
+        BranchSource::User {
+            operation_id: "ancestor".into(),
+        },
+    )
+    .await;
+    let at = ancestor.committed();
+    let leaf = seed_child(
+        &native,
+        &id,
+        &ancestor,
+        "leaf".into(),
+        BranchSource::User {
+            operation_id: "leaf".into(),
+        },
+    )
+    .await;
+    ancestor.published(ancestor.committed()).await.unwrap();
+    leaf.published(leaf.committed()).await.unwrap();
+    native.close().await.unwrap();
+    db.close().await.unwrap();
+
+    let (server, _) = launch(&store).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    assert_ok(
+        &client
+            .rpc(
+                "session.branch_set_default",
+                json!({"sessionId":id,"branchId":"leaf"}),
+            )
+            .await,
+    );
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    let (server, agent) = launch(&store).await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let loaded = agent.get_session(&id).unwrap();
+    assert!(loaded.line("leaf").is_ok());
+    assert!(matches!(
+        loaded.line("ancestor"),
+        Err(dim_agent_runtime::AgentError::Reloading(_))
+    ));
+    sleeping(&loaded, 1);
+
+    let forked = client
+        .rpc(
+            "session.fork",
+            json!({
+                "sessionId":id,
+                "branchId":"ancestor",
+                "at":at,
+                "cwd":destination
+            }),
+        )
+        .await;
+    assert_ok(&forked);
+    let fork_id = forked["result"]["sessionId"].as_str().unwrap();
+    assert!(loaded.line("ancestor").is_ok());
+    sleeping(&loaded, 1);
+    assert_ok(
+        &client
+            .rpc(
+                "session.attach",
+                json!({"sessionId":fork_id,"expectedCwd":destination}),
+            )
+            .await,
+    );
+    let history = client
+        .rpc(
+            "session.history",
+            json!({"sessionId":fork_id,"branchId":"main"}),
+        )
+        .await;
+    assert_ok(&history);
+    assert!(history.to_string().contains("ancestor"), "{history}");
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_discovery_keeps_unstarted_branch_idle_and_matches_output_errors() {
+    use dim_agent_capabilities::{
+        model_provider::ModelProviderPlugin, workspace_tools::WorkspaceToolsConfig,
+    };
+    use dim_agent_types::BranchEndData;
+    use std::os::unix::fs::PermissionsExt;
+
+    let store = Store::new();
+    let launch_workspace = || {
+        let store_dir = store.0.clone();
+        let config = store.config();
+        async move {
+            let socket_dir = tempfile::Builder::new()
+                .prefix("dim-server-test-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+                .expect("a socket directory under /tmp");
+            let mut builder = AgentBuilder::new(AgentConfig::default());
+            defaults::install_local_execution(
+                &mut builder,
+                ModelProviderPlugin::new,
+                WorkspaceToolsConfig {
+                    boundary: None,
+                    output_root: store_dir.join("outputs"),
+                },
+                dim_agent_capabilities::timeline_tree::BranchToolConfig::default(),
+            );
+            dim_app_server::permissions::rules::install(&mut builder);
+            defaults::mock_model_hosts(&mut builder);
+            let server = serve(
+                builder,
+                ServerConfig {
+                    product_home: Some(store_dir.join("home")),
+                    unix_path: Some(socket_dir.path().join("server.sock")),
+                    startup_timeout: FLOW_GUARD,
+                    ..config
+                },
+            )
+            .await
+            .unwrap();
+            let agent = server.agent().unwrap();
+            (server, agent, socket_dir)
+        }
+    };
+
+    let (server, _, _sock1) = launch_workspace().await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    let provider = reasoning_provider(&mut client, "http://127.0.0.1:1/v1").await;
+    assert_ok(
+        &client
+            .rpc(
+                "provider.select",
+                json!({"providerId":provider,"modelId":"alpha"}),
+            )
+            .await,
+    );
+    let opened = client
+        .rpc("session.create", json!({"cwd":store.0,"tools":["exec"]}))
+        .await;
+    assert_ok(&opened);
+    let id = opened["result"]["sessionId"].as_str().unwrap().to_owned();
+    drop(client);
+    server.shutdown();
+    server.join().await.unwrap();
+
+    seed(
+        store.database(),
+        &id,
+        1,
+        vec![(
+            "ended",
+            EventKind::BranchEnd(BranchEndData {
+                source: BranchSource::User {
+                    operation_id: "end".into(),
+                },
+                ancestor: Some("main".into()),
+                final_message: None,
+            }),
+        )],
+    )
+    .await;
+
+    let (server, agent, _sock2) = launch_workspace().await;
+    let mut client = Client::new_version(&server, false, 3).await;
+    assert_ok(&client.rpc("session.attach", json!({"sessionId":id})).await);
+    let loaded = agent.get_session(&id).unwrap();
+    sleeping(&loaded, 1);
+
+    let foreground = client
+        .rpc(
+            "session.exec.foreground",
+            json!({"sessionId":id,"branchId":"idle-0"}),
+        )
+        .await;
+    assert_ok(&foreground);
+    assert_eq!(foreground["result"], json!({"tasks":[]}), "{foreground}");
+    sleeping(&loaded, 1);
+
+    for (branch, expected_code) in [
+        ("missing", "session_invalid_input"),
+        ("ended", "branch_ended"),
+    ] {
+        let fg_err = client
+            .rpc(
+                "session.exec.foreground",
+                json!({"sessionId":id,"branchId":branch}),
+            )
+            .await;
+        let out_err = client
+            .rpc(
+                "session.exec.output",
+                json!({"sessionId":id,"branchId":branch,"taskId":"task-1"}),
+            )
+            .await;
+        assert_eq!(
+            fg_err["error"]["data"]["appError"], expected_code,
+            "{branch}: {fg_err}"
+        );
+        assert_eq!(fg_err["error"], out_err["error"], "{branch}");
+    }
+    sleeping(&loaded, 1);
+
+    drop(client);
     server.shutdown();
     server.join().await.unwrap();
 }

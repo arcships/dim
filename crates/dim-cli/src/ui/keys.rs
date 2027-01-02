@@ -96,6 +96,10 @@ pub fn report(fullscreen: bool, mouse: bool, default_send_mode: SubmitMode) -> V
         ),
         format!("  {}", t("Ctrl+L models · F2 / Shift+F2 cycle models")),
         format!("  {}", t("Shift+Tab cycle permissions (composer focused)")),
+        format!(
+            "  {}",
+            t("In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all")
+        ),
     ];
     if fullscreen {
         rows.push(t("Fullscreen").to_owned());
@@ -167,6 +171,12 @@ mod tests {
                     "{report}"
                 );
                 assert!(report.contains("Shift+Tab cycle permissions"), "{report}");
+                assert!(
+                    report.contains(
+                        "In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all"
+                    ),
+                    "{report}"
+                );
                 if fullscreen {
                     assert!(
                         report.contains("Home/End top or bottom (empty draft)"),
@@ -192,6 +202,10 @@ mod tests {
                 for (key, visible) in [
                     ("Ctrl+L models · F2 / Shift+F2 cycle models", true),
                     ("Shift+Tab cycle permissions (composer focused)", true),
+                    (
+                        "In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all",
+                        true,
+                    ),
                     (
                         "Shift+Tab newer target while picked · Esc return to composer",
                         fullscreen,

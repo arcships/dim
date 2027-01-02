@@ -44,6 +44,8 @@ pub(in crate::gateway) struct Record {
     branch: String,
     turn: String,
     task: Option<String>,
+    preview: Option<String>,
+    outcome: Option<exec_output::Outcome>,
     pub(in crate::gateway) sequence: u64,
     origin: Origin,
     exited: bool,
@@ -455,10 +457,55 @@ impl Tools {
         }
     }
 
+    pub(in crate::gateway) fn commands(
+        &self,
+        branch: &str,
+        shown: &resume::Shown,
+    ) -> HashMap<String, Option<String>> {
+        self.records
+            .iter()
+            .filter(|(id, r)| {
+                r.branch == branch
+                    && !r.deferred
+                    && !r.exited
+                    && !terminal(&r.call)
+                    && shown.card(id).is_some()
+                    && (r.task.is_some()
+                        || (r.outcome.is_none()
+                            && r.before_history.is_none()
+                            && r.call.raw_input.is_value()
+                            && matches!(
+                                r.call.name.value().map(String::as_str),
+                                Some("exec" | "execute")
+                            )))
+            })
+            .map(|(id, r)| (id.clone(), r.task.clone()))
+            .collect()
+    }
+
+    pub(in crate::gateway) fn previewed(&mut self, card: &str, task: &str) {
+        if let Some(r) = self.records.get_mut(card) {
+            r.preview = Some(task.into());
+        }
+    }
+
+    pub(in crate::gateway) fn outcome(&self, card: &str) -> Option<exec_output::Outcome> {
+        self.records.get(card)?.outcome.clone()
+    }
+
+    pub(in crate::gateway) fn display(
+        &self,
+        card: &str,
+        enabled: bool,
+    ) -> Option<exec_output::Display> {
+        self.records.get(card)?.display(enabled)
+    }
+
     pub(in crate::gateway) fn background(
         &self,
         branch: &str,
         shown: &resume::Shown,
+        enabled: bool,
     ) -> Vec<v2::BackgroundWork> {
         self.records
             .values()
@@ -467,9 +514,38 @@ impl Tools {
                     && (r.branch == branch || shown.card(&r.call.tool_call_id.0).is_some())
             })
             .map(|r| {
+                if let Some(task) = &r.task
+                    && (enabled || shown.terminals.contains_key(r.call.tool_call_id.0.as_ref()))
+                {
+                    return v2::BackgroundWork::Terminal(v2::BackgroundTerminal::new(
+                        exec_output::terminal_id(&r.branch, task),
+                    ));
+                }
                 v2::BackgroundWork::ToolCall(v2::BackgroundToolCall::new(
                     r.call.tool_call_id.clone(),
                 ))
+            })
+            .collect()
+    }
+
+    pub(in crate::gateway) fn exited_terminals(
+        &self,
+        shown: &resume::Shown,
+        list: &[v2::BackgroundWork],
+    ) -> Vec<(String, v2::TerminalId)> {
+        self.records
+            .iter()
+            .filter_map(|(card, r)| {
+                if !r.exited || terminal(&r.call) {
+                    return None;
+                }
+                let terminal = shown.terminals.get(card).filter(|t| !t.exited)?;
+                if list.iter().any(|item| {
+                    matches!(item, v2::BackgroundWork::Terminal(t) if t.terminal_id == terminal.id)
+                }) {
+                    return None;
+                }
+                Some((card.clone(), terminal.id.clone()))
             })
             .collect()
     }
@@ -479,8 +555,25 @@ impl Tools {
         shown: &resume::Shown,
         list: &[v2::BackgroundWork],
     ) -> Vec<Record> {
+        let mut missing = HashMap::new();
+        if list
+            .iter()
+            .any(|item| matches!(item, v2::BackgroundWork::Terminal(_)))
+        {
+            for (card, r) in &self.records {
+                if let Some(task) = &r.task
+                    && !terminal(&r.call)
+                    && !shown.terminals.contains_key(card)
+                {
+                    missing.insert(exec_output::terminal_id(&r.branch, task), r);
+                }
+            }
+        }
         list.iter()
             .filter_map(|item| {
+                if let v2::BackgroundWork::Terminal(t) = item {
+                    return missing.get(&t.terminal_id).copied().cloned();
+                }
                 let v2::BackgroundWork::ToolCall(t) = item else {
                     return None;
                 };
@@ -543,6 +636,10 @@ impl Tools {
             && let Some((status, result)) = self.exits.remove(&(r.branch.clone(), task.clone()))
         {
             let patch = Call::new(r.call.tool_call_id.clone()).status(status);
+            r.outcome = Some(exec_output::Outcome::from_result(
+                &result,
+                r.task.as_deref(),
+            ));
             let output = render(&result.content, None, "[Loading image…]");
             r.call.apply_update(patch.content(output.content));
         }
@@ -557,6 +654,7 @@ impl Tools {
             current.call.apply_update(record.call);
             current.sequence = record.sequence;
             current.task = record.task.or(current.task.take());
+            current.outcome = record.outcome.or(current.outcome.take());
         }
         current
     }
@@ -576,6 +674,7 @@ impl Tools {
             if terminal(&found.call) || found.task.is_some() {
                 r.before_history = None;
                 r.task = found.task;
+                r.outcome = found.outcome;
                 r.call = found.call;
                 r.sequence = found.sequence;
                 continue;
@@ -679,7 +778,11 @@ impl Tools {
         record.call.clone()
     }
 
-    pub(in crate::gateway) fn remember(&mut self, call: &Call) -> bool {
+    pub(in crate::gateway) fn remember(
+        &mut self,
+        call: &Call,
+        outcome: Option<exec_output::Outcome>,
+    ) -> bool {
         self.sent_approvals();
         let Some(r) = self
             .records
@@ -689,6 +792,7 @@ impl Tools {
             return false;
         };
         r.before_history = None;
+        r.outcome = outcome.or(r.outcome.take());
         r.call.apply_update(call.clone());
         true
     }
@@ -961,6 +1065,16 @@ impl Tools {
                 result
             };
             if let Some(result) = result {
+                if (r.task.is_some()
+                    || matches!(
+                        r.call.name.value().map(String::as_str),
+                        Some("exec" | "execute")
+                    ))
+                    && (terminal(&patch)
+                        || matches!(event, EventContent::ToolCompleted(_)) && r.task.is_none())
+                {
+                    r.outcome = Some(exec_output::Outcome::from_result(result, r.task.as_deref()));
+                }
                 let diff = if matches!(event, EventContent::ToolResult(_))
                     && patch.status.value() == Some(&Status::Completed)
                     && matches!(
@@ -1107,6 +1221,20 @@ impl Tools {
 }
 
 impl Record {
+    pub(in crate::gateway) fn display(&self, enabled: bool) -> Option<exec_output::Display> {
+        let task = self
+            .task
+            .as_ref()
+            .filter(|_| enabled)
+            .or(self.preview.as_ref())?;
+        Some(exec_output::Display::new(
+            &self.branch,
+            task,
+            &self.call,
+            self.outcome.clone(),
+        ))
+    }
+
     fn running_in_background(&self) -> bool {
         self.task.is_some() && !self.exited && !self.deferred && !terminal(&self.call)
     }
@@ -1123,6 +1251,8 @@ impl Record {
             branch: branch.into(),
             turn: turn.into(),
             task: None,
+            preview: None,
+            outcome: None,
             sequence: 0,
             origin,
             exited: false,

@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) fn normalize_provider_name(display_name: &str) -> Option<String> {
+    let clean = crate::sanitize::safe_line(display_name);
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 impl Worker {
     pub(super) fn tool_modes(&self) -> Vec<String> {
         let mut modes = vec!["normal".to_owned()];
@@ -196,6 +202,7 @@ impl Worker {
             model: None,
             model_cycle: None,
             ready_submits: std::collections::VecDeque::new(),
+            provider_names: Default::default(),
             line_configurations: Default::default(),
             unreadable_line: None,
             preview: None,
@@ -361,7 +368,8 @@ impl Worker {
         };
         self.notice_elevation(preview.auto_compact_window_elevation);
         self.preview = Some(configuration.clone());
-        self.send(Update::Ready(configuration));
+        self.send_ready(configuration);
+        self.poll_provider_name().await;
         Ok(())
     }
 
@@ -600,7 +608,7 @@ impl Worker {
             self.poll_task_history().await?;
             if seeded {
                 self.model = Some(configuration.clone());
-                self.send(Update::Ready(configuration));
+                self.send_ready(configuration);
             } else {
                 self.model = None;
                 self.send(Update::NoModel);
@@ -641,6 +649,7 @@ impl Worker {
                     Err(error) => self.send(Update::Notice(format!("{method}: {error}"))),
                 }
             }
+            self.poll_provider_name().await;
             self.read_skills().await;
             self.context_stale = true;
             self.publish();
@@ -653,6 +662,93 @@ impl Worker {
             self.pending_switch = None;
         }
         result
+    }
+
+    pub(super) fn send_ready(&self, configuration: Configuration) {
+        let display_name = self
+            .provider_names
+            .get(&configuration.provider_id)
+            .and_then(|name| name.clone());
+        let provider_id = configuration.provider_id.clone();
+        self.send(Update::Ready(configuration));
+        if display_name.is_some() {
+            self.send(Update::ProviderName {
+                provider_id,
+                display_name,
+            });
+        }
+    }
+
+    pub(super) fn set_provider_name(&mut self, provider_id: &str, display_name: Option<String>) {
+        self.opening_reads.retain(
+            |(_, read)| !matches!(read, OpeningRead::ProviderName(id) if id == provider_id),
+        );
+        let previous = self
+            .provider_names
+            .insert(provider_id.to_owned(), display_name.clone())
+            .flatten();
+        if previous != display_name {
+            self.send(Update::ProviderName {
+                provider_id: provider_id.to_owned(),
+                display_name,
+            });
+        }
+    }
+
+    pub(super) fn remember_provider_name(&mut self, provider_id: &str, display_name: &str) {
+        let normalized = normalize_provider_name(display_name);
+        self.set_provider_name(provider_id, normalized);
+    }
+
+    pub(super) fn clear_provider_names(&mut self) {
+        self.opening_reads
+            .retain(|(_, read)| !matches!(read, OpeningRead::ProviderName(_)));
+        let cleared: Vec<String> = self
+            .provider_names
+            .drain()
+            .filter_map(|(provider_id, name)| name.map(|_| provider_id))
+            .collect();
+        for provider_id in cleared {
+            self.send(Update::ProviderName {
+                provider_id,
+                display_name: None,
+            });
+        }
+    }
+
+    pub(super) async fn poll_provider_name(&mut self) {
+        let Some(provider_id) = self
+            .model
+            .as_ref()
+            .or(self.preview.as_ref())
+            .map(|configuration| configuration.provider_id.clone())
+        else {
+            return;
+        };
+        if !self.client.offers("provider.management.list")
+            || self.provider_names.contains_key(&provider_id)
+            || self.opening_reads.iter().any(
+                |(_, read)| matches!(read, OpeningRead::ProviderName(id) if id == &provider_id),
+            )
+        {
+            return;
+        }
+        match self
+            .client
+            .send(
+                "provider.management.list",
+                json!({"providerId": provider_id}),
+            )
+            .await
+        {
+            Ok(id) => self
+                .opening_reads
+                .push((id, OpeningRead::ProviderName(provider_id))),
+            Err(error) if client::is_reconnectable_error(&error) => {}
+            Err(_) => {
+                self.set_provider_name(&provider_id, None);
+            }
+        }
     }
 
     pub(super) async fn read_skills(&mut self) {
@@ -698,6 +794,28 @@ impl Worker {
                             .find(|entry| entry.id == model.model_id)
                     });
                 self.send(catalog_features(entry));
+            }
+            OpeningRead::ProviderName(provider_id) => {
+                #[derive(Deserialize)]
+                struct ProviderNamePage {
+                    providers: Vec<ProviderNameInfo>,
+                }
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ProviderNameInfo {
+                    provider_id: String,
+                    display_name: String,
+                }
+                let display_name = result
+                    .ok()
+                    .and_then(|value| serde_json::from_value::<ProviderNamePage>(value).ok())
+                    .and_then(|page| {
+                        page.providers
+                            .into_iter()
+                            .find(|provider| provider.provider_id == provider_id)
+                    })
+                    .and_then(|provider| normalize_provider_name(&provider.display_name));
+                self.set_provider_name(&provider_id, display_name);
             }
             OpeningRead::Permissions { line, generation } => {
                 if generation != self.moves || line != self.default_branch {
@@ -982,6 +1100,7 @@ impl Worker {
         let same_instance = self.client.instance_id() == old_instance;
         self.opening_reads.clear();
         self.cancel_model_cycle_for_reconnect();
+        self.clear_provider_names();
         self.catalog_request = None;
         self.active_sessions_request = None;
         self.requeue_interrupted_reads();
@@ -1216,7 +1335,7 @@ impl Worker {
             .retain(|(_, read)| !matches!(read, OpeningRead::Permissions { .. }));
         if seeded_root && let Some(configuration) = root_configuration {
             self.model = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
+            self.send_ready(configuration);
         } else {
             self.model = None;
             self.send(Update::NoModel);
@@ -1257,7 +1376,8 @@ impl Worker {
                         configuration: configuration.clone(),
                     },
                 );
-                self.send(Update::Ready(configuration));
+                self.send_ready(configuration);
+                self.poll_provider_name().await;
             }
         }
         if self.model.is_none() {
@@ -1328,6 +1448,7 @@ impl Worker {
         self.session_cwd = attached.cwd;
         let attached_has_default = attached.default_branch.is_some();
         self.adopt_default(next_default, configuration, attached_has_default);
+        self.poll_provider_name().await;
         let mut chain = None;
         if let Some(directory) = directory {
             if self.default_branch != ROOT_BRANCH_ID {
@@ -1617,6 +1738,7 @@ impl Worker {
         self.watch_task_output(None);
         self.unreadable_line = None;
         self.adopt_default(next_default, configuration, attached_has_default);
+        self.poll_provider_name().await;
         if let Some(directory) = directory {
             self.register_directory(directory);
         }

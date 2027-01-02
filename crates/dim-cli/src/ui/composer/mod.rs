@@ -2438,6 +2438,35 @@ mod tests {
     }
 
     #[test]
+    fn a_still_gif_shows_its_conversion_to_png_without_resizing() {
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            encoder
+                .encode_frame(image::Frame::new(image::RgbaImage::from_pixel(
+                    20,
+                    10,
+                    image::Rgba([0, 0, 0, 0]),
+                )))
+                .unwrap();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("still.gif");
+        std::fs::write(&path, &gif).unwrap();
+        let loaded = crate::media::images::load(std::slice::from_ref(&path)).unwrap();
+        assert_eq!(
+            loaded.notes,
+            vec!["Re-encoded still.gif as image/png (20×10 px)"]
+        );
+        let image = loaded.images.into_iter().next().unwrap();
+        assert!(image.scaled && !image.resized() && !image.animated);
+        assert_eq!(image.source.media_type, "image/png");
+        let mut c = Composer::new(Vec::new());
+        c.attach_image(image).unwrap();
+        assert_eq!(c.display_text(), "[Image #1 · image/gif → image/png]");
+    }
+
+    #[test]
     fn an_animated_image_says_its_first_frame_is_sent() {
         let image = crate::media::images::from_bytes(animated_gif()).unwrap();
         assert!(image.animated && image.scaled && !image.resized());

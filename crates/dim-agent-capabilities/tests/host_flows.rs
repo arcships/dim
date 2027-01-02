@@ -5025,17 +5025,18 @@ async fn a_native_xai_request_turns_an_unsupported_image_into_its_reference() {
             let images = sent_image_sources(sent);
             assert_eq!(
                 images.len(),
-                1,
-                "only the PNG stays pixels on {protocol:?}: {sent:?}"
+                2,
+                "WebP and PNG stay pixels on {protocol:?}: {sent:?}"
             );
-            assert_eq!(images[0].media_type, "image/png", "{sent:?}");
+            assert_eq!(images[0].media_type, "image/webp", "{sent:?}");
+            assert_eq!(images[1].media_type, "image/png", "{sent:?}");
             assert_eq!(
                 sent_texts(sent)
                     .iter()
                     .filter(|text| text.starts_with("img:"))
                     .count(),
-                2,
-                "the WebP and the GIF become references: {sent:?}"
+                1,
+                "the GIF becomes its reference: {sent:?}"
             );
         }
         agent.close().await.unwrap();
@@ -5163,17 +5164,18 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
         let images = sent_image_sources(sent);
         assert_eq!(
             images.len(),
-            1,
-            "only the PNG stays pixels on the compatible xAI route: {sent:?}"
+            2,
+            "WebP and PNG stay pixels on the compatible xAI route: {sent:?}"
         );
-        assert_eq!(images[0].media_type, "image/png", "{sent:?}");
+        assert_eq!(images[0].media_type, "image/webp", "{sent:?}");
+        assert_eq!(images[1].media_type, "image/png", "{sent:?}");
         assert_eq!(
             sent_texts(sent)
                 .iter()
                 .filter(|text| text.starts_with("img:"))
                 .count(),
-            2,
-            "the WebP and the GIF become references: {sent:?}"
+            1,
+            "the GIF becomes its reference: {sent:?}"
         );
     }
     agent.close().await.unwrap();

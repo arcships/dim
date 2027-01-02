@@ -1,5 +1,6 @@
 use crate::workspace_tools::background::{
-    AdoptRefusal, AdoptRequest, BackgroundExec, WaitError, adopt_target, stop_remote_without_wait,
+    AdoptRefusal, AdoptRequest, BackgroundExec, ForegroundGuard, WaitError, adopt_target,
+    stop_remote_without_wait,
 };
 use crate::workspace_tools::exec::{disconnected_result, start_failed};
 use crate::workspace_tools::files::{
@@ -1583,6 +1584,14 @@ impl ShellSession {
         self.start_command(&command_id, &start_marker, &end_marker, &wrapped)
             .await
             .map_err(|e| e.to_string())?;
+        let foreground = ForegroundGuard::register(
+            &self.background,
+            &command_id,
+            &command_id,
+            &context.request_id,
+            &context.call_id,
+            self.host.remote_client(),
+        );
         match self
             .host
             .wait(
@@ -1595,6 +1604,7 @@ impl ShellSession {
             .await
         {
             Ok(reply) if reply.status != WaitStatus::Running => {
+                drop(foreground);
                 if let ShellBackend::Remote { target, .. } = &self.host
                     && matches!(reply.failure, Some(TaskFailure::OwnerUnloaded))
                 {

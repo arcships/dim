@@ -515,7 +515,10 @@ pub enum ModelCycleDirection {
 
 #[derive(Clone)]
 pub enum ModelCycleNotice {
-    Switched(Box<Configuration>),
+    Switched {
+        configuration: Box<Configuration>,
+        provider_name: Option<String>,
+    },
     OnlyOne,
     NoneAvailable,
 }
@@ -1298,6 +1301,10 @@ pub enum Update {
     },
     Ready(Configuration),
     NoModel,
+    ProviderName {
+        provider_id: String,
+        display_name: Option<String>,
+    },
     ModelFeatures {
         images: bool,
         service_tiers: bool,

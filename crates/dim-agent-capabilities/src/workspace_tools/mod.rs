@@ -47,6 +47,7 @@ pub const TOOL_NAMES: [&str; 8] = [
     "exec_stop",
     REQUEST_RESOURCE_ACCESS_TOOL,
 ];
+const FOREGROUND_METHOD: &str = "session.exec.foreground";
 const OUTPUT_METHOD: &str = "session.exec.output";
 const PAGE_OUTPUT_METHOD: &str = "session.exec.output.page";
 const FILES_NAMESPACE: &str = "session.files";
@@ -155,16 +156,7 @@ fn tool_concurrency(name: &str) -> ToolConcurrency {
 }
 
 impl WorkspaceTools {
-    async fn output_owner(
-        &self,
-        branch: &str,
-    ) -> Result<Arc<background::BackgroundExec>, RpcError> {
-        if matches!(
-            self.tree.published(branch),
-            Err(dim_agent_runtime::AgentError::Reloading(_))
-        ) {
-            self.tree.ensure_published(branch).await?;
-        }
+    fn background_owner(&self, branch: &str) -> Result<Arc<background::BackgroundExec>, RpcError> {
         line_owner(&self.scope, branch).map_err(|error| {
             match dim_agent_runtime::line_selection(&self.scope, branch) {
                 dim_agent_runtime::LineSelection::Ended => RpcError::from(
@@ -179,6 +171,19 @@ impl WorkspaceTools {
                 | dim_agent_runtime::LineSelection::Closing => RpcError::from(error),
             }
         })
+    }
+
+    async fn output_owner(
+        &self,
+        branch: &str,
+    ) -> Result<Arc<background::BackgroundExec>, RpcError> {
+        if matches!(
+            self.tree.published(branch),
+            Err(dim_agent_runtime::AgentError::Reloading(_))
+        ) {
+            self.tree.ensure_published(branch).await?;
+        }
+        self.background_owner(branch)
     }
 
     pub(crate) async fn local_sandbox_grants(
@@ -735,6 +740,42 @@ impl DynPlugin for WorkspaceToolsPlugin {
                             }
                         };
                         reply(serde_json::json!({"candidates": candidates}))
+                    })
+                }),
+            )?;
+            let foreground_tools = tools.clone();
+            SessionMethods::register_handler(
+                &methods,
+                ctx,
+                FOREGROUND_METHOD,
+                vec![MethodDecl::new(
+                    FOREGROUND_METHOD,
+                    false,
+                    Interruption::Report,
+                )],
+                Arc::new(move |call, _, _| {
+                    let tools = foreground_tools.clone();
+                    Box::pin(async move {
+                        #[derive(serde::Deserialize)]
+                        #[serde(rename_all = "camelCase", deny_unknown_fields)]
+                        struct Params {
+                            session_id: String,
+                            branch_id: String,
+                        }
+                        let Params {
+                            session_id,
+                            branch_id,
+                        } = params(call.params)?;
+                        if session_id != tools.scope.session_id() || branch_id.is_empty() {
+                            return Err(RpcError::invalid("invalid sessionId or branchId"));
+                        }
+                        if crate::timeline_tree::read::unstarted_head(&tools.tree, &branch_id)
+                            .is_some()
+                        {
+                            return reply(background::ForegroundTasks::default());
+                        }
+                        let owner = tools.background_owner(&branch_id)?;
+                        reply(owner.foreground())
                     })
                 }),
             )?;

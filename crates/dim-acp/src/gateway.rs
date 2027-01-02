@@ -1,4 +1,6 @@
 mod close;
+mod exec_output;
+pub(crate) use exec_output::PREVIEW_BYTES;
 mod fork;
 mod history_tools;
 mod prompts;
@@ -862,6 +864,7 @@ enum Removal {
 
 #[derive(Default)]
 struct Session {
+    samples: exec_output::Samples,
     followers: Option<HashMap<String, resume::Follower>>,
     v2: prompts::State,
     turn_ids: bool,
@@ -2669,12 +2672,7 @@ impl Gateway {
                     let mut cwd = args.cwd.to_string_lossy().into_owned();
                     let result = async {
                         check_roots(&args.additional_directories).await?;
-                        cwd = tokio::fs::canonicalize(&args.cwd)
-                            .await
-                            .map_err(|_| Error::invalid_params())?
-                            .into_os_string()
-                            .into_string()
-                            .map_err(|_| Error::invalid_params())?;
+                        cwd = canonical(&args.cwd).await?;
                         let listed: Vec<SessionInfo> = rpc
                             .typed(
                                 if rpc.supports("session.summaries") {
@@ -2687,7 +2685,7 @@ impl Gateway {
                             .await?;
                         let found = listed
                             .into_iter()
-                            .find(|session| session.session_id == source && session.cwd == cwd)
+                            .find(|session| session.session_id == source)
                             .ok_or_else(Error::invalid_params)?;
                         fork::create(
                             &rpc,
@@ -2696,7 +2694,7 @@ impl Gateway {
                             controls.fork_turn.as_deref(),
                             expected_config,
                             admission,
-                            (fork_prompt, &args.additional_directories),
+                            (&cwd, fork_prompt, &args.additional_directories),
                         )
                         .await
                     }
@@ -4184,6 +4182,9 @@ impl Gateway {
                                     self.send_step(&id, update, ToolSource::Other, sink).await?;
                                 }
                             }
+                        }
+                        if !resume && !replay {
+                            session.projection.commands.clear();
                         }
                         for input in prepared.inputs {
                             if self.protocol == ProtocolVersion::V1 {
@@ -7254,8 +7255,10 @@ impl Gateway {
         let work_stop = self.work_stop.clone();
         let outbox = self.outbox.clone();
         let run = async {
+            let mut previews = exec_output::Sampler::new();
             loop {
                 self.follow_children();
+                previews.synchronize(&mut self);
                 tokio::select! {
                     message = incoming.recv() => match message {
                         Some(Incoming::Request(request, reply)) => {
@@ -7292,6 +7295,12 @@ impl Gateway {
                         None => return Ok(()),
                     },
                     message = native.recv() => self.handle_native(message).await?,
+                    sample = previews.next() => {
+                        for message in native.pending() {
+                            self.handle_native(Some(message)).await?;
+                        }
+                        previews.apply(&mut self, sample)?;
+                    }
                 }
             }
         };

@@ -4,25 +4,50 @@ use serde_json::Value;
 
 use super::atomic;
 
-const MODEL_SHORTLIST_KEY: &str = "tuiModelShortlist";
+pub(crate) const MODEL_SHORTLIST_KEY: &str = "tuiModelShortlist";
 
 pub(crate) fn saved_model_shortlist(home: &Path) -> Vec<dim_agent_types::ModelId> {
-    let Some(entries) = read(home, MODEL_SHORTLIST_KEY).and_then(|value| value.as_array().cloned())
-    else {
+    read(home, MODEL_SHORTLIST_KEY)
+        .map(parse_model_shortlist)
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_model_shortlist(value: Value) -> Vec<dim_agent_types::ModelId> {
+    let Value::Array(entries) = value else {
         return Vec::new();
     };
-    let mut unique = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let Ok(mut model) = serde_json::from_value::<dim_agent_types::ModelId>(entry) else {
+    normalize_model_shortlist(
+        entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value::<dim_agent_types::ModelId>(entry).ok()),
+    )
+}
+
+pub(crate) fn contains_model_shortlist(
+    shortlist: &[dim_agent_types::ModelId],
+    provider_id: &str,
+    model_id: &str,
+) -> bool {
+    shortlist
+        .iter()
+        .any(|entry| entry.provider_id == provider_id && entry.model_id == model_id)
+}
+
+fn normalize_model_shortlist(
+    entries: impl IntoIterator<Item = dim_agent_types::ModelId>,
+) -> Vec<dim_agent_types::ModelId> {
+    let mut normalized = Vec::new();
+    for mut entry in entries {
+        entry.provider_id = entry.provider_id.trim().to_owned();
+        entry.model_id = entry.model_id.trim().to_owned();
+        if entry.provider_id.is_empty() || entry.model_id.is_empty() {
             continue;
-        };
-        model.provider_id = model.provider_id.trim().to_owned();
-        model.model_id = model.model_id.trim().to_owned();
-        if !model.provider_id.is_empty() && !model.model_id.is_empty() && !unique.contains(&model) {
-            unique.push(model);
+        }
+        if !contains_model_shortlist(&normalized, &entry.provider_id, &entry.model_id) {
+            normalized.push(entry);
         }
     }
-    unique
+    normalized
 }
 
 pub(crate) fn read(home: &Path, key: &str) -> Option<Value> {
@@ -32,32 +57,45 @@ pub(crate) fn read(home: &Path, key: &str) -> Option<Value> {
 }
 
 pub(crate) fn write(home: &Path, key: &str, value: Value) -> Option<String> {
-    let file = path(home);
-    atomic::update(&file, None, |current| {
-        let mut config = match stored(current, &file)? {
-            Some(config) => config,
-            None => serde_json::json!({}),
-        };
-        config[key] = value;
-        Ok(Some(text(config)?))
-    })
-    .err()
-    .map(|error| error.to_string())
+    update(home, key, |_| Ok((Some(value), ()))).err()
 }
 
 pub(crate) fn remove(home: &Path, key: &str) -> Option<String> {
+    update(home, key, |_| Ok((None, ()))).err()
+}
+
+pub(crate) fn update<T>(
+    home: &Path,
+    key: &str,
+    transform: impl FnOnce(Option<Value>) -> std::io::Result<(Option<Value>, T)>,
+) -> Result<T, String> {
     let file = path(home);
+    let mut output = None;
     atomic::update(&file, None, |current| {
-        let Some(mut config) = stored(current, &file)? else {
-            return Ok(None);
-        };
-        if let Some(map) = config.as_object_mut() {
-            map.remove(key);
+        let existing = stored(current, &file)?;
+        let value = existing
+            .as_ref()
+            .and_then(|config| config.get(key))
+            .cloned();
+        let (next, result) = transform(value)?;
+        output = Some(result);
+        match (existing, next) {
+            (None, None) => Ok(None),
+            (Some(mut config), None) => {
+                if let Some(map) = config.as_object_mut() {
+                    map.remove(key);
+                }
+                Ok(Some(text(config)?))
+            }
+            (existing, Some(value)) => {
+                let mut config = existing.unwrap_or_else(|| serde_json::json!({}));
+                config[key] = value;
+                Ok(Some(text(config)?))
+            }
         }
-        Ok(Some(text(config)?))
     })
-    .err()
-    .map(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    Ok(output.expect("atomic update ran transform"))
 }
 
 fn stored(current: Option<&[u8]>, file: &Path) -> std::io::Result<Option<Value>> {

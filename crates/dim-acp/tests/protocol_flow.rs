@@ -67,6 +67,7 @@ enum Daemon {
     CloseCommands,
     Archive(ArchiveServer),
     ToolRead,
+    ExecOutput(&'static [&'static str]),
     ResumeConfig,
     V2Parity {
         branch_forks: bool,
@@ -189,6 +190,7 @@ async fn greeted(
             | Daemon::CloseCommands
             | Daemon::Archive(_)
             | Daemon::ToolRead
+            | Daemon::ExecOutput(..)
             | Daemon::Questions
             | Daemon::ToolLive
             | Daemon::ToolLiveHoldDetach
@@ -220,6 +222,7 @@ async fn greeted(
         | Daemon::CloseCommands
         | Daemon::Archive(_)
         | Daemon::ToolRead
+        | Daemon::ExecOutput(..)
         | Daemon::Questions
         | Daemon::ToolLive
         | Daemon::ToolLiveHoldDetach
@@ -256,6 +259,7 @@ async fn greeted(
                 features.extend([
                     "session.host_config.get",
                     "session.host_config.update",
+                    "session.fork.cwd",
                     "session.fork",
                     "session.fork.appendSystemPrompt",
                     "mcp.temporary.stdio",
@@ -492,6 +496,7 @@ async fn start_at(
                 | Daemon::CloseCommands
                 | Daemon::Archive(_)
                 | Daemon::ToolRead
+                | Daemon::ExecOutput(..)
                 | Daemon::Questions
                 | Daemon::ToolLive
                 | Daemon::ToolLiveHoldDetach
@@ -506,6 +511,7 @@ async fn start_at(
             );
             let mut lines = read.lines();
             let mut scoped = daemon == Daemon::GoalRuns(true);
+            let mut legacy_output = false;
             loop {
                 tokio::select! {
                     line=lines.next_line()=>{
@@ -554,6 +560,10 @@ async fn start_at(
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::PendingInputs {
                             send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":[{"name":"session.input.pending","mutating":false}]}})).await;
+                        } else if frame["method"]=="session.methods" && let Daemon::ExecOutput(names) = daemon {
+                            let methods = names.iter().filter(|name| !legacy_output || **name != "session.exec.foreground")
+                                .map(|name| json!({"name":name,"mutating":false})).collect::<Vec<_>>();
+                            send(&mut write,json!({"jsonrpc":"2.0","id":frame["id"],"result":{"methods":methods}})).await;
                         } else if frame["method"]=="session.methods" && daemon == Daemon::ToolRead {
                             let methods = ["session.exec.pending", "session.tool.get"]
                                 .map(|name|json!({"name":name,"mutating":false}));
@@ -614,6 +624,7 @@ async fn start_at(
                             lines=read.lines();
                             let _=method_sink.send("reconnected".into());
                         }else if let Some(instance)=frame.as_str(){
+                            legacy_output = instance == "legacy";
                             scoped = daemon == Daemon::GoalRuns(true) && instance != "legacy";
                             drop((lines,write));
                             (read,write)=greeted(daemon,instance,&listener,deadline).await;

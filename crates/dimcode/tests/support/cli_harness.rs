@@ -236,6 +236,9 @@ impl Wire {
             Some("session.turn.get") => {
                 json!({"branchId":branch,"through":through,"turn":null,"output":null})
             }
+            Some("provider.management.list") if request["params"].get("providerId").is_some() => {
+                json!({"drivers":[],"providers":[],"errors":[],"next":null})
+            }
             _ => return false,
         };
         self.reply(request, result);

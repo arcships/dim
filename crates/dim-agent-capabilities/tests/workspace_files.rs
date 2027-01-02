@@ -3171,6 +3171,47 @@ async fn read_keeps_a_scaled_screenshot_png() {
 }
 
 #[tokio::test]
+async fn read_converts_a_still_gif_to_png_without_resizing_and_keeps_transparency() {
+    let workspace = Workspace::new();
+    let reads = branch();
+    let mut gif = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        encoder
+            .encode_frame(image::Frame::new(RgbaImage::from_fn(20, 10, |x, _| {
+                if x < 10 {
+                    Rgba([0, 0, 0, 0])
+                } else {
+                    Rgba([255, 0, 0, 255])
+                }
+            })))
+            .unwrap();
+    }
+    workspace.put("still.gif", &gif);
+    let result = workspace.read(&reads, "still.gif").await;
+    assert_eq!(result.is_error, None);
+    let (line, source) = image_blocks(&result);
+    assert!(
+        line.starts_with("Read image: still.gif (20x10 px). Sent 20x10 px as image/png ("),
+        "{line}"
+    );
+    assert!(!line.contains("Animated"), "{line}");
+    assert_eq!(source.media_type, "image/png");
+    let image = decoded(source);
+    assert_eq!(image.dimensions(), (20, 10));
+    assert_eq!(image.get_pixel(0, 0)[3], 0);
+    assert_eq!(*image.get_pixel(15, 5), Rgba([255, 0, 0, 255]));
+    let structured = structured(&result);
+    assert_eq!(structured["format"], "GIF");
+    assert_eq!(structured["mediaType"], "image/png");
+    assert_eq!(structured["width"], 20);
+    assert_eq!(structured["height"], 10);
+    assert_eq!(structured["sentWidth"], 20);
+    assert_eq!(structured["sentHeight"], 10);
+    assert!(structured.get("animated").is_none());
+}
+
+#[tokio::test]
 async fn read_returns_the_first_frame_of_an_animated_gif() {
     let workspace = Workspace::new();
     let reads = branch();

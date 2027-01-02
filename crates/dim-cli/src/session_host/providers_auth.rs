@@ -24,6 +24,7 @@ const CATALOG_CYCLE_PAGE_LIMIT: u32 = 128;
 #[derive(Clone)]
 pub(super) struct CycleCandidate {
     provider_id: String,
+    provider_name: String,
     model_id: String,
     effort: Option<String>,
     images: bool,
@@ -212,6 +213,9 @@ impl Worker {
                 break;
             }
         }
+        for entry in &providers {
+            self.remember_provider_name(&entry.provider_id, &entry.display_name);
+        }
         Ok(providers)
     }
 
@@ -264,6 +268,7 @@ impl Worker {
                     }),
                 )
                 .await?;
+            self.remember_provider_name(&provider_id, &name);
             Ok(format!("Added {name}"))
         }
         .await;
@@ -341,6 +346,7 @@ impl Worker {
                 listing_unsupported = true;
             }
             let updated: ManagementUpdateSummary = self.client.typed("provider.update", json!({"providerId":provider_id,"expectedVersion":expected_version,"patch":patch,"reply":"summary"})).await?;
+            self.remember_provider_name(&updated.info.provider_id, &updated.info.display_name);
             let mut message = format!("{notice} {}", updated.info.display_name);
             match updated.models_listed {
                 Some(ModelsListed::Listed) => message.push_str("; listed its models"),
@@ -411,6 +417,12 @@ impl Worker {
                 json!({"query":query,"after":after}),
             )
             .await?;
+        for row in &page.models {
+            self.remember_provider_name(&row.provider_id, &row.provider_name);
+        }
+        for entry in &page.empty {
+            self.remember_provider_name(&entry.provider_id, &entry.provider_name);
+        }
         let mut empty = page.empty;
         let mut limits = std::collections::BTreeMap::<String, NeedsLimitsProvider>::new();
         let mut unavailable = std::collections::BTreeMap::<String, (String, usize, usize)>::new();
@@ -729,7 +741,8 @@ impl Worker {
         if self.model.is_some() {
             self.model = Some(configuration.clone());
         }
-        self.send(Update::Ready(configuration));
+        self.send_ready(configuration);
+        self.poll_provider_name().await;
     }
 
     fn branch_configuration(&self, branch_id: &str) -> Option<&Configuration> {
@@ -749,6 +762,12 @@ impl Worker {
         }
     }
 
+    fn provider_name_for(&self, provider_id: &str) -> Option<String> {
+        self.provider_names
+            .get(provider_id)
+            .and_then(|name| name.clone())
+    }
+
     fn apply_adopted_configuration(
         &mut self,
         branch_id: &str,
@@ -760,7 +779,7 @@ impl Worker {
             self.pending = None;
             self.model = Some(configuration.clone());
             self.preview = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
+            self.send_ready(configuration);
             if let Some(features) = features {
                 self.send(features);
             }
@@ -779,7 +798,7 @@ impl Worker {
         );
         if branch_id == self.default_branch {
             self.model = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
+            self.send_ready(configuration);
             if let Some(features) = features {
                 self.send(features);
             }
@@ -806,6 +825,7 @@ impl Worker {
             let features = self.model_features(&model).await;
             let configuration = build_adopted_configuration(None, &model, effort_hint);
             self.apply_adopted_configuration(&branch_id, configuration, Some(features));
+            self.poll_provider_name().await;
             return Ok(model);
         }
         let target = (provider_id.clone(), model_id.clone());
@@ -830,6 +850,9 @@ impl Worker {
         let configuration =
             build_adopted_configuration(existing.as_ref(), &updated.model, effort_hint);
         self.apply_adopted_configuration(&branch_id, configuration, features);
+        if branch_id == self.default_branch {
+            self.poll_provider_name().await;
+        }
         Ok(updated.model)
     }
 
@@ -1141,6 +1164,9 @@ impl Worker {
                         return self.fail_model_cycle(error);
                     }
                 };
+                for candidate in &page.candidates {
+                    self.remember_provider_name(&candidate.provider_id, &candidate.provider_name);
+                }
                 if let Some(wanted) = shortlist.get(slot) {
                     resolved[slot] = page.candidates.into_iter().find(|candidate| {
                         candidate.provider_id == wanted.provider_id
@@ -1232,6 +1258,9 @@ impl Worker {
                         return self.fail_model_cycle(error);
                     }
                 };
+                for candidate in &page.candidates {
+                    self.remember_provider_name(&candidate.provider_id, &candidate.provider_name);
+                }
                 state.candidates.extend(page.candidates);
                 if let Some(next) = page.next
                     && seen.insert((next.provider_id.clone(), next.model_id.clone()))
@@ -1300,10 +1329,15 @@ impl Worker {
                     target.effort.clone(),
                 );
                 let features = (state.branch_id == self.default_branch).then(|| target.features());
+                let provider_name = self.provider_name_for(&configuration.provider_id);
                 self.apply_adopted_configuration(&state.branch_id, configuration.clone(), features);
-                self.send(Update::ModelCycled(ModelCycleNotice::Switched(Box::new(
-                    configuration,
-                ))));
+                if state.branch_id == self.default_branch {
+                    self.poll_provider_name().await;
+                }
+                self.send(Update::ModelCycled(ModelCycleNotice::Switched {
+                    configuration: Box::new(configuration),
+                    provider_name,
+                }));
                 if !state.after_adopt.is_empty() {
                     state.directions = std::mem::take(&mut state.after_adopt);
                     return self.dispatch_cycle_target(state).await;
@@ -1341,7 +1375,11 @@ impl Worker {
                 let configuration = current_config.unwrap_or_else(|| {
                     build_adopted_configuration(None, &model, target.effort.clone())
                 });
-                ModelCycleNotice::Switched(Box::new(configuration))
+                let provider_name = self.provider_name_for(&configuration.provider_id);
+                ModelCycleNotice::Switched {
+                    configuration: Box::new(configuration),
+                    provider_name,
+                }
             };
             self.send(Update::ModelCycled(notice));
             self.ready_submits.extend(state.deferred_submits);
@@ -1353,14 +1391,17 @@ impl Worker {
                 model_id: target.model_id.clone(),
             };
             let configuration = build_adopted_configuration(None, &model, target.effort.clone());
+            let provider_name = self.provider_name_for(&configuration.provider_id);
             self.apply_adopted_configuration(
                 &state.branch_id,
                 configuration.clone(),
                 Some(target.features()),
             );
-            self.send(Update::ModelCycled(ModelCycleNotice::Switched(Box::new(
-                configuration,
-            ))));
+            self.poll_provider_name().await;
+            self.send(Update::ModelCycled(ModelCycleNotice::Switched {
+                configuration: Box::new(configuration),
+                provider_name,
+            }));
             self.ready_submits.extend(state.deferred_submits);
             return Ok(());
         }
@@ -1867,6 +1908,8 @@ fn parse_cycle_page(value: serde_json::Value) -> crate::Result<CyclePage> {
     #[serde(rename_all = "camelCase")]
     struct Row {
         provider_id: String,
+        #[serde(default)]
+        provider_name: String,
         model: crate::wire::CatalogModel,
         disabled: bool,
         preferences: serde_json::Value,
@@ -1907,6 +1950,7 @@ fn parse_cycle_page(value: serde_json::Value) -> crate::Result<CyclePage> {
             };
             Some(CycleCandidate {
                 provider_id: row.provider_id,
+                provider_name: row.provider_name,
                 model_id,
                 effort: saved_effort.or(default_effort),
                 images,

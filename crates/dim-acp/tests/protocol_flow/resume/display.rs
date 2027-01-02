@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "display/exec_output.rs"]
+mod exec_output;
+
 fn warned(mut receipt: Value) -> Value {
     receipt["warnings"] = json!([
         {"check":"references","message":"A referenced thread is unavailable."},

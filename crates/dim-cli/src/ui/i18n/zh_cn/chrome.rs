@@ -909,8 +909,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{unavailable} unavailable, {disabled} disabled" => {
             "{unavailable} 个不可用、{disabled} 个已禁用"
         }
-        "Enter select + default · ←/→ effort · Tab section · Esc clear/close" => {
-            "Enter 选择并设为默认 · ←/→ 推理强度 · Tab 切换分区 · Esc 清除/关闭"
+        "Models · Shortlist" => "模型 · 常用列表",
+        "Models · All" => "模型 · 全部",
+        "No shortlisted models available. Ctrl+L shows all." => {
+            "暂无可用的常用模型。按 Ctrl+L 查看全部。"
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Tab · Esc" => {
+            "Enter 选择并设为默认 · ←/→ 推理强度 · Ctrl+S 常用列表 · Tab · Esc"
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Ctrl+L all/shortlist · Tab · Esc" => {
+            "Enter 选择并设为默认 · ←/→ 推理强度 · Ctrl+S 常用列表 · Ctrl+L 全部/常用 · Tab · Esc"
+        }
+        "Model shortlist not saved: {error}" => "模型常用列表未保存：{error}",
+        "In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all" => {
+            "在 /models 中：Ctrl+S 切换常用列表 · Ctrl+L 切换常用/全部"
         }
         "Enter change · Tab section · Esc clear/close" => {
             "Enter 更改 · Tab 切换分区 · Esc 清除/关闭"

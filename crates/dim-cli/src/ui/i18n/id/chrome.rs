@@ -815,8 +815,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{unavailable} unavailable, {disabled} disabled" => {
             "{unavailable} tidak tersedia, {disabled} nonaktif"
         }
-        "Enter select + default · ←/→ effort · Tab section · Esc clear/close" => {
-            "Enter pilih + default · ←/→ upaya · Tab bagian · Esc hapus/tutup"
+        "Models · Shortlist" => "Model · Daftar pilihan",
+        "Models · All" => "Model · Semua",
+        "No shortlisted models available. Ctrl+L shows all." => {
+            "Tidak ada model daftar pilihan yang tersedia. Ctrl+L menampilkan semua."
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Tab · Esc" => {
+            "Enter pilih + default · ←/→ upaya · Ctrl+S daftar pilihan · Tab · Esc"
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Ctrl+L all/shortlist · Tab · Esc" => {
+            "Enter pilih + default · ←/→ upaya · Ctrl+S daftar pilihan · Ctrl+L semua/pilihan · Tab · Esc"
+        }
+        "Model shortlist not saved: {error}" => "Daftar pilihan model tidak tersimpan: {error}",
+        "In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all" => {
+            "Di /models: Ctrl+S ubah daftar pilihan · Ctrl+L beralih pilihan/semua"
         }
         "Enter change · Tab section · Esc clear/close" => {
             "Enter ubah · Tab bagian · Esc hapus/tutup"
