@@ -68,6 +68,7 @@ enum Daemon {
     Archive(ArchiveServer),
     ToolRead,
     ExecOutput(&'static [&'static str]),
+    Skills(bool),
     ResumeConfig,
     V2Parity {
         branch_forks: bool,
@@ -191,6 +192,7 @@ async fn greeted(
             | Daemon::Archive(_)
             | Daemon::ToolRead
             | Daemon::ExecOutput(..)
+            | Daemon::Skills(_)
             | Daemon::Questions
             | Daemon::ToolLive
             | Daemon::ToolLiveHoldDetach
@@ -223,6 +225,7 @@ async fn greeted(
         | Daemon::Archive(_)
         | Daemon::ToolRead
         | Daemon::ExecOutput(..)
+        | Daemon::Skills(_)
         | Daemon::Questions
         | Daemon::ToolLive
         | Daemon::ToolLiveHoldDetach
@@ -297,6 +300,12 @@ async fn greeted(
                     "provider.models.query",
                     "session.model.update",
                 ]);
+            }
+            if let Daemon::Skills(supported) = daemon {
+                features.extend(["session.close", "session.fork", "session.list"]);
+                if supported && instance != "legacy" {
+                    features.push("session.skills");
+                }
             }
             if matches!(
                 daemon,
@@ -497,6 +506,7 @@ async fn start_at(
                 | Daemon::Archive(_)
                 | Daemon::ToolRead
                 | Daemon::ExecOutput(..)
+                | Daemon::Skills(_)
                 | Daemon::Questions
                 | Daemon::ToolLive
                 | Daemon::ToolLiveHoldDetach

@@ -1405,6 +1405,7 @@ pub(super) async fn launch_configured(
     let server = serve(
         builder,
         ServerConfig {
+            platform_home: Some(store.0.clone()),
             target_home: Some(store.0.clone()),
             model_catalog: Some(models.clone()),
             unix_path: Some(socket_dir.path().join("server.sock")),
