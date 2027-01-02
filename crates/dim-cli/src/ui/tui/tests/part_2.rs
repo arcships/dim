@@ -1278,11 +1278,8 @@ pub(super) fn model_labels_share_highlighting_and_fullscreen_clicks_open_the_pic
 }
 
 #[test]
-pub(super) fn composer_label_uses_provider_display_name_with_fallback_sanitization_and_updates() {
-    use crate::model::session::{ModelItem, ModelList, ModelOutcome, ProviderEntry};
-
+pub(super) fn composer_label_uses_provider_display_name_with_fallback_and_updates() {
     const UUID_A: &str = "018ec73f-0000-7000-8000-000000000001";
-    const UUID_B: &str = "018ec73f-0000-7000-8000-000000000002";
 
     let (mut app, _home) = status_app(UUID_A, "deepseek-v4-1-flash-261214", Some("high"));
 
@@ -1297,14 +1294,14 @@ pub(super) fn composer_label_uses_provider_display_name_with_fallback_sanitizati
 
     app.apply(Update::ProviderName {
         provider_id: UUID_A.into(),
-        display_name: "  Volcengine\nArk\x1b[31m  ".into(),
+        display_name: Some("Volcengine Ark".into()),
     });
     for fullscreen in [false, true] {
         app.fullscreen = fullscreen;
         let (top, _, _) = composer_chrome(&mut app, 110);
         assert!(
             top.contains("Volcengine Ark / deepseek-v4-1-flash-261214 · high"),
-            "sanitized display name replaces UUID: {top}"
+            "display name replaces UUID: {top}"
         );
         assert!(!top.contains(UUID_A), "UUID no longer rendered: {top}");
         let (narrow, _, _) = composer_chrome(&mut app, 54);
@@ -1317,38 +1314,18 @@ pub(super) fn composer_label_uses_provider_display_name_with_fallback_sanitizati
 
     app.apply(Update::ProviderName {
         provider_id: UUID_A.into(),
-        display_name: "  \x1b[31m\n\t\x1b[0m  ".into(),
+        display_name: None,
     });
     let (top, _, _) = composer_chrome(&mut app, 110);
     assert!(
         top.contains(&format!("{UUID_A} / deepseek-v4-1-flash-261214 · high")),
-        "blank sanitized display name falls back to provider_id: {top}"
+        "cleared display name falls back to provider_id: {top}"
     );
 
-    let provider_entry = |id: &str, name: &str| ProviderEntry {
-        id: id.into(),
-        version: Some(2),
-        name: name.into(),
-        driver: "openai-compatible".into(),
-        status: "connected".into(),
-        is_current: true,
-        enabled: true,
-        custom: true,
-        base_url: Some("https://ark.example/v1".into()),
-        api_key_preview: Some("••••••••".into()),
-        glued_prefix: None,
-        account: None,
-    };
-    app.apply(Update::Providers(Ok(vec![provider_entry(
-        UUID_A,
-        "Volcengine Ark",
-    )])));
-    let (top, _, _) = composer_chrome(&mut app, 110);
-    assert!(
-        top.contains("Volcengine Ark / deepseek-v4-1-flash-261214 · high"),
-        "providers list refreshes active label: {top}"
-    );
-
+    app.apply(Update::ProviderName {
+        provider_id: UUID_A.into(),
+        display_name: Some("Volcengine Ark".into()),
+    });
     app.apply(Update::Switched {
         session_id: "s1".into(),
         kind: SwitchKind::Resumed,
@@ -1359,56 +1336,14 @@ pub(super) fn composer_label_uses_provider_display_name_with_fallback_sanitizati
         kind: SwitchKind::New,
         cwd: None,
     });
-    app.apply(Update::ProviderResult {
-        result: Ok("Updated".into()),
-        providers: Ok(vec![provider_entry(UUID_A, "Ark Prod")]),
+    app.apply(Update::ProviderName {
+        provider_id: UUID_A.into(),
+        display_name: Some("Ark Prod".into()),
     });
     let (top, _, _) = composer_chrome(&mut app, 110);
     assert!(
         top.contains("Ark Prod / deepseek-v4-1-flash-261214") && !top.contains("· high"),
         "provider update renames active label without restoring cleared effort: {top}"
-    );
-
-    app.apply(Update::Models {
-        query: String::new(),
-        after: None,
-        result: Ok(vec![ModelList {
-            query: String::new(),
-            models: vec![ModelItem {
-                provider_id: UUID_B.into(),
-                provider_name: "SiliconFlow".into(),
-                provider_version: 1,
-                model_id: "deepseek-r1".into(),
-                display_name: "DeepSeek R1".into(),
-                zdr: false,
-                efforts: vec!["medium".into()],
-                default_effort: Some("medium".into()),
-                saved_effort: None,
-                outcome: ModelOutcome::Unidentified,
-            }],
-            next: None,
-            manage: true,
-            current: None,
-            empty: Vec::new(),
-            limits: Vec::new(),
-        }]),
-    });
-    app.apply(Update::Ready(Configuration {
-        catalog_provider_id: None,
-        provider_id: UUID_B.into(),
-        model_id: "deepseek-r1".into(),
-        model_preferences: Some(dim_agent_types::ModelPreferences {
-            reasoning_effort: Some("medium".into()),
-            ..Default::default()
-        }),
-        capability_snapshot: None,
-        auto_compact_window: None,
-        auto_compact_window_explicit: false,
-    }));
-    let (top, _, _) = composer_chrome(&mut app, 110);
-    assert!(
-        top.contains("SiliconFlow / deepseek-r1 · medium") && !top.contains(UUID_B),
-        "selecting a model seen in /models uses its display name immediately: {top}"
     );
 
     app.apply(Update::Ready(Configuration {
@@ -1427,13 +1362,351 @@ pub(super) fn composer_label_uses_provider_display_name_with_fallback_sanitizati
     );
     app.apply(Update::ProviderName {
         provider_id: crate::commands::login::LEGACY_CODEX_ID.into(),
-        display_name: "OpenAI Codex".into(),
+        display_name: Some("OpenAI Codex".into()),
     });
     let (top, _, _) = composer_chrome(&mut app, 110);
     assert!(
         top.contains("OpenAI Codex / gpt-5.3-codex · Legacy"),
         "resolved legacy codex preserves Legacy suffix: {top}"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+pub(super) async fn live_tui_provider_name_invalidates_on_reconnect_and_ignores_stale_reply() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const UUID_A: &str = "018ec73f-0000-7000-8000-000000000021";
+
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (drop_conn1_tx, drop_conn1_rx) = tokio::sync::oneshot::channel::<()>();
+    let (drop_conn2_tx, drop_conn2_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_stale_tx, release_stale_rx) = tokio::sync::oneshot::channel::<()>();
+    let gen2_missing_replied = std::sync::Arc::new(AtomicBool::new(false));
+    let gen2_missing_server = std::sync::Arc::clone(&gen2_missing_replied);
+    let gen3_lookup_held = std::sync::Arc::new(AtomicBool::new(false));
+    let gen3_lookup_server = std::sync::Arc::clone(&gen3_lookup_held);
+    let stale_sent = std::sync::Arc::new(AtomicBool::new(false));
+    let stale_sent_server = std::sync::Arc::clone(&stale_sent);
+
+    let server = tokio::spawn(async move {
+        let mut drops = vec![Some(drop_conn1_rx), Some(drop_conn2_rx), None];
+        let mut release_stale = Some(release_stale_rx);
+        let features = serde_json::json!([
+            "session.create",
+            "session.attach",
+            "session.branches",
+            "session.history",
+            "session.history.latestTurn",
+            "session.input.pending.blockPresence",
+            "session.methods",
+            "provider.management",
+            "provider.management.list",
+            "provider.create",
+            "provider.update",
+            "provider.probe"
+        ]);
+        let provider_entry = |name: &str, version: u32| {
+            serde_json::json!({
+                "providerId":UUID_A,"displayName":name,"source":"custom",
+                "credentialAuthority":"static","version":version,"enabled":true,"actions":[],
+                "connection":{"driverKind":"openai-compatible","auth":{"type":"bearer"},"baseUrl":"https://ark.example/v1","credentialConfigured":true,"headerNames":[],"proxyUrl":null,"proxyAuthConfigured":false,"timeoutMs":null}
+            })
+        };
+
+        for (index, drop_rx) in drops.drain(..).enumerate() {
+            let generation = index + 1;
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (reader, mut writer) = stream.into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut drop_rx = drop_rx;
+            let mut held_lookup_id: Option<serde_json::Value> = None;
+
+            loop {
+                let next_line = tokio::select! {
+                    line = lines.next_line() => match line {
+                        Ok(Some(line)) => line,
+                        _ => break,
+                    },
+                    _ = async {
+                        if let Some(rx) = drop_rx.as_mut() {
+                            let _ = rx.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        drop(writer);
+                        break;
+                    }
+                    _ = async {
+                        if held_lookup_id.is_some()
+                            && let Some(rx) = release_stale.as_mut()
+                        {
+                            let _ = rx.await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        release_stale = None;
+                        if let Some(delayed_id) = held_lookup_id.take() {
+                            let stale = serde_json::json!({"jsonrpc":"2.0","id":delayed_id,"result":{
+                                "drivers":[],"errors":[],"next":null,
+                                "providers":[provider_entry("Old Delayed Name", 1)]
+                            }});
+                            let _ = writer.write_all(format!("{stale}\n").as_bytes()).await;
+                            stale_sent_server.store(true, Ordering::SeqCst);
+                        }
+                        continue;
+                    }
+                };
+                let Ok(request) = serde_json::from_str::<serde_json::Value>(&next_line) else {
+                    break;
+                };
+                let method = request["method"].as_str().unwrap_or("");
+                let mut mark_gen2_missing = false;
+                let reply = match method {
+                    "hello" => serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "instanceId":format!("live-tui-{generation}"),"serverVersion":"test","protocolVersion":4,
+                        "features":features,"daemonProfile":{"kind":"product"}
+                    }}),
+                    "session.attach" => {
+                        serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "sequence":1,"cwd":"/tmp",
+                            "model":{"providerId":UUID_A,"modelId":"deepseek-v4-1-flash-261214"},
+                            "modelPreferences":{"reasoningEffort":"high"}
+                        }})
+                    }
+                    "session.branches" => {
+                        serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "defaultBranchId":"main",
+                            "branches":[{"branchId":"main","state":"open","head":1}]
+                        }})
+                    }
+                    "session.methods" => {
+                        serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "methods":[]
+                        }})
+                    }
+                    "session.history" => {
+                        serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "events":[],"through":1,"nextAfter":1,"done":true
+                        }})
+                    }
+                    "account.providers" => {
+                        serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":[]})
+                    }
+                    "provider.management.list" => {
+                        match request["params"].get("providerId").and_then(|v| v.as_str()) {
+                            Some(UUID_A) if generation == 1 => {
+                                serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                    "drivers":[],"errors":[],"next":null,
+                                    "providers":[provider_entry("  Volcengine\nArk\x1b[31m  ", 2)]
+                                }})
+                            }
+                            Some(UUID_A) if generation == 2 => {
+                                mark_gen2_missing = true;
+                                serde_json::json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                                    "code":-32000,"message":"Provider not found","data":{"code":"provider_not_found"}
+                                }})
+                            }
+                            Some(UUID_A) => {
+                                held_lookup_id = Some(request["id"].clone());
+                                gen3_lookup_server.store(true, Ordering::SeqCst);
+                                continue;
+                            }
+                            _ => serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                                "drivers":[],"errors":[],"next":null,
+                                "providers":[provider_entry("Ark Renamed", 3)]
+                            }}),
+                        }
+                    }
+                    "provider.update" => {
+                        let mut updated = provider_entry("Ark Renamed", 3);
+                        updated["modelsListed"] = serde_json::json!("listed");
+                        serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":updated})
+                    }
+                    _ => serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+                };
+                if writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if mark_gen2_missing {
+                    gen2_missing_server.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+
+    let mut options = crate::args::Options::parse(
+        [
+            "--home".into(),
+            home.path().to_str().unwrap().to_owned(),
+            "--resume".into(),
+            "s-live".into(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    options.resolve_workspace().unwrap();
+    let client = crate::client::Client::connect(&dim_client::ConnectionConfig {
+        endpoint,
+        server: dim_client::Server {
+            program: std::env::current_exe().unwrap(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "cli",
+        client_name: "dim-cli-test",
+        protocol_version: 4,
+    })
+    .await
+    .unwrap();
+    let host = crate::session_host::SessionHost::start(options, client, "en", None);
+    let theme = test_theme();
+    let mut app = App::new(
+        Box::new(host),
+        MarkdownRenderer::new(&theme),
+        theme.palette.clone(),
+        home.path().to_path_buf(),
+        "/tmp".into(),
+    );
+
+    async fn wait_chrome(app: &mut App, needle: &str) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            for update in app.host.drain() {
+                app.apply(update);
+            }
+            let (top, _, _) = composer_chrome(app, 110);
+            if top.contains(needle) {
+                return top;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {needle:?} in composer chrome: {top}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    let shown = wait_chrome(
+        &mut app,
+        "Volcengine Ark / deepseek-v4-1-flash-261214 · high",
+    )
+    .await;
+    assert!(!shown.contains(UUID_A), "{shown}");
+
+    let _ = drop_conn1_tx.send(());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reconnected_2 = false;
+    while std::time::Instant::now() < deadline {
+        for update in app.host.drain() {
+            if matches!(update, Update::Reconnected { .. }) {
+                reconnected_2 = true;
+            }
+            app.apply(update);
+        }
+        if reconnected_2 && gen2_missing_replied.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        reconnected_2 && gen2_missing_replied.load(Ordering::SeqCst),
+        "worker did not reconnect and receive missing provider response on generation 2"
+    );
+    let fallback = wait_chrome(
+        &mut app,
+        &format!("{UUID_A} / deepseek-v4-1-flash-261214 · high"),
+    )
+    .await;
+    assert!(!fallback.contains("Volcengine Ark"), "{fallback}");
+
+    let _ = drop_conn2_tx.send(());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut reconnected_3 = false;
+    while std::time::Instant::now() < deadline {
+        for update in app.host.drain() {
+            if matches!(update, Update::Reconnected { .. }) {
+                reconnected_3 = true;
+            }
+            app.apply(update);
+        }
+        if reconnected_3 && gen3_lookup_held.load(Ordering::SeqCst) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        reconnected_3 && gen3_lookup_held.load(Ordering::SeqCst),
+        "worker did not reconnect with held opening lookup on generation 3"
+    );
+
+    app.host.send(Command::Provider(
+        crate::model::session::ProviderAction::Configure {
+            provider_id: UUID_A.into(),
+            expected_version: 2,
+            api_key: None,
+            base_url: None,
+            enabled: Some(true),
+            glued_prefix: None,
+        },
+    ));
+    let renamed = wait_chrome(&mut app, "Ark Renamed / deepseek-v4-1-flash-261214 · high").await;
+    assert!(!renamed.contains(UUID_A), "{renamed}");
+
+    let _ = release_stale_tx.send(());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !stale_sent.load(Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "delayed reply was never sent"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    app.host.send(Command::ListProviders);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut settled = false;
+    while std::time::Instant::now() < deadline {
+        for update in app.host.drain() {
+            assert!(
+                !matches!(update, Update::ProviderName { .. }),
+                "delayed opening reply must not emit any provider name update"
+            );
+            if matches!(update, Update::Providers(_)) {
+                settled = true;
+            }
+            app.apply(update);
+        }
+        if settled {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(settled, "follow-up provider list did not settle");
+
+    let (top, _, _) = composer_chrome(&mut app, 110);
+    assert!(
+        top.contains("Ark Renamed / deepseek-v4-1-flash-261214 · high"),
+        "delayed opening reply must not overwrite newer display name in live TUI: {top}"
+    );
+    assert!(!top.contains("Old Delayed Name"), "{top}");
+
+    app.host.shutdown();
+    server.abort();
 }
 
 #[test]

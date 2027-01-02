@@ -32,22 +32,6 @@ impl App {
         }
     }
 
-    fn record_provider_name(&mut self, provider_id: &str, display_name: &str) {
-        let clean = crate::sanitize::safe_line(display_name);
-        let trimmed = clean.trim();
-        if trimmed.is_empty() {
-            self.provider_names.remove(provider_id);
-        } else {
-            self.provider_names
-                .insert(provider_id.to_owned(), trimmed.to_owned());
-        }
-        if let Some(label) = &mut self.label
-            && label.provider_id == provider_id
-        {
-            label.set_provider_name(self.provider_names.get(provider_id).map(String::as_str));
-        }
-    }
-
     pub(super) fn apply(&mut self, update: Update) {
         let menu_panel = self.prompt.as_ref().is_some_and(Self::command_panel);
         self.apply_update(update);
@@ -142,12 +126,7 @@ impl App {
                         || configuration.model_id != shown.model_id
                 });
                 self.compaction_adopted = Some(configuration.clone());
-                self.label = Some(ModelLabel::new(
-                    &configuration,
-                    self.provider_names
-                        .get(&configuration.provider_id)
-                        .map(String::as_str),
-                ));
+                self.label = Some(ModelLabel::new(&configuration, None));
                 let open = matches!(&self.prompt, Some(Prompt::Settings(_)));
                 if switched {
                     self.compaction_setting = None;
@@ -179,7 +158,13 @@ impl App {
             Update::ProviderName {
                 provider_id,
                 display_name,
-            } => self.record_provider_name(&provider_id, &display_name),
+            } => {
+                if let Some(label) = &mut self.label
+                    && label.provider_id == provider_id
+                {
+                    label.set_provider_name(display_name.as_deref());
+                }
+            }
             Update::ModelFeatures {
                 images,
                 service_tiers,
@@ -529,11 +514,6 @@ impl App {
                 }
             }
             Update::Providers(providers) => {
-                if let Ok(providers) = &providers {
-                    for entry in providers {
-                        self.record_provider_name(&entry.id, &entry.name);
-                    }
-                }
                 if let Some(Prompt::Providers(panel)) = &mut self.prompt {
                     panel.set_providers(providers);
                 }
@@ -836,11 +816,6 @@ impl App {
                 self.apply_effect(effect);
             }
             Update::ProviderResult { result, providers } => {
-                if let Ok(providers) = &providers {
-                    for entry in providers {
-                        self.record_provider_name(&entry.id, &entry.name);
-                    }
-                }
                 if let Some(Prompt::Providers(panel)) = &mut self.prompt {
                     panel.set_result(result);
                     panel.set_providers(providers);
@@ -851,19 +826,6 @@ impl App {
                 after,
                 result,
             } => {
-                if let Ok(pages) = &result {
-                    for page in pages {
-                        for model in &page.models {
-                            self.record_provider_name(&model.provider_id, &model.provider_name);
-                        }
-                        for empty in &page.empty {
-                            self.record_provider_name(&empty.provider_id, &empty.provider_name);
-                        }
-                        for limits in &page.limits {
-                            self.record_provider_name(&limits.provider_id, &limits.provider_name);
-                        }
-                    }
-                }
                 if let Some(Prompt::Models(panel)) = &mut self.prompt {
                     let effect = panel.page(&query, after, result);
                     self.apply_effect(effect);

@@ -1286,7 +1286,7 @@ pub enum Update {
     NoModel,
     ProviderName {
         provider_id: String,
-        display_name: String,
+        display_name: Option<String>,
     },
     ModelFeatures {
         images: bool,

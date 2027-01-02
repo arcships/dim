@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) fn normalize_provider_name(display_name: &str) -> Option<String> {
+    let clean = crate::sanitize::safe_line(display_name);
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 impl Worker {
     pub(super) fn tool_modes(&self) -> Vec<String> {
         let mut modes = vec!["normal".to_owned()];
@@ -360,7 +366,7 @@ impl Worker {
         };
         self.notice_elevation(preview.auto_compact_window_elevation);
         self.preview = Some(configuration.clone());
-        self.send(Update::Ready(configuration));
+        self.send_ready(configuration);
         self.poll_provider_name().await;
         Ok(())
     }
@@ -599,7 +605,7 @@ impl Worker {
             self.poll_task_history().await?;
             if seeded {
                 self.model = Some(configuration.clone());
-                self.send(Update::Ready(configuration));
+                self.send_ready(configuration);
             } else {
                 self.model = None;
                 self.send(Update::NoModel);
@@ -655,17 +661,54 @@ impl Worker {
         result
     }
 
-    pub(super) fn remember_provider_name(&mut self, provider_id: &str, display_name: &str) {
-        let clean = crate::sanitize::safe_line(display_name);
-        let trimmed = clean.trim();
-        let normalized = (!trimmed.is_empty()).then(|| trimmed.to_owned());
-        let changed = self.provider_names.get(provider_id) != Some(&normalized);
-        self.provider_names
-            .insert(provider_id.to_owned(), normalized.clone());
-        if changed {
+    pub(super) fn send_ready(&self, configuration: Configuration) {
+        let display_name = self
+            .provider_names
+            .get(&configuration.provider_id)
+            .and_then(|name| name.clone());
+        let provider_id = configuration.provider_id.clone();
+        self.send(Update::Ready(configuration));
+        if display_name.is_some() {
+            self.send(Update::ProviderName {
+                provider_id,
+                display_name,
+            });
+        }
+    }
+
+    pub(super) fn set_provider_name(&mut self, provider_id: &str, display_name: Option<String>) {
+        self.opening_reads.retain(
+            |(_, read)| !matches!(read, OpeningRead::ProviderName(id) if id == provider_id),
+        );
+        let previous = self
+            .provider_names
+            .insert(provider_id.to_owned(), display_name.clone())
+            .flatten();
+        if previous != display_name {
             self.send(Update::ProviderName {
                 provider_id: provider_id.to_owned(),
-                display_name: normalized.unwrap_or_default(),
+                display_name,
+            });
+        }
+    }
+
+    pub(super) fn remember_provider_name(&mut self, provider_id: &str, display_name: &str) {
+        let normalized = normalize_provider_name(display_name);
+        self.set_provider_name(provider_id, normalized);
+    }
+
+    pub(super) fn clear_provider_names(&mut self) {
+        self.opening_reads
+            .retain(|(_, read)| !matches!(read, OpeningRead::ProviderName(_)));
+        let cleared: Vec<String> = self
+            .provider_names
+            .drain()
+            .filter_map(|(provider_id, name)| name.map(|_| provider_id))
+            .collect();
+        for provider_id in cleared {
+            self.send(Update::ProviderName {
+                provider_id,
+                display_name: None,
             });
         }
     }
@@ -698,8 +741,9 @@ impl Worker {
             Ok(id) => self
                 .opening_reads
                 .push((id, OpeningRead::ProviderName(provider_id))),
+            Err(error) if client::is_reconnectable_error(&error) => {}
             Err(_) => {
-                self.provider_names.insert(provider_id, None);
+                self.set_provider_name(&provider_id, None);
             }
         }
     }
@@ -767,15 +811,8 @@ impl Worker {
                             .into_iter()
                             .find(|provider| provider.provider_id == provider_id)
                     })
-                    .map(|provider| provider.display_name);
-                match display_name {
-                    Some(display_name) => {
-                        self.remember_provider_name(&provider_id, &display_name);
-                    }
-                    None => {
-                        self.provider_names.insert(provider_id, None);
-                    }
-                }
+                    .and_then(|provider| normalize_provider_name(&provider.display_name));
+                self.set_provider_name(&provider_id, display_name);
             }
             OpeningRead::Permissions { line, generation } => {
                 if generation != self.moves || line != self.default_branch {
@@ -1054,7 +1091,7 @@ impl Worker {
     ) -> crate::Result<()> {
         let same_instance = self.client.instance_id() == old_instance;
         self.opening_reads.clear();
-        self.provider_names.clear();
+        self.clear_provider_names();
         self.catalog_request = None;
         self.active_sessions_request = None;
         self.requeue_interrupted_reads();
@@ -1288,7 +1325,7 @@ impl Worker {
             .retain(|(_, read)| !matches!(read, OpeningRead::Permissions { .. }));
         if seeded_root && let Some(configuration) = root_configuration {
             self.model = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
+            self.send_ready(configuration);
         } else {
             self.model = None;
             self.send(Update::NoModel);
@@ -1329,7 +1366,7 @@ impl Worker {
                         configuration: configuration.clone(),
                     },
                 );
-                self.send(Update::Ready(configuration));
+                self.send_ready(configuration);
                 self.poll_provider_name().await;
             }
         }

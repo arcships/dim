@@ -684,7 +684,7 @@ impl Worker {
         if self.model.is_some() {
             self.model = Some(configuration.clone());
         }
-        self.send(Update::Ready(configuration));
+        self.send_ready(configuration);
         self.poll_provider_name().await;
     }
 
@@ -722,7 +722,7 @@ impl Worker {
             };
             self.model = Some(configuration.clone());
             self.preview = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
+            self.send_ready(configuration);
             self.poll_provider_name().await;
             self.send(features);
             model
@@ -772,7 +772,7 @@ impl Worker {
                 auto_compact_window_explicit: inherited.is_some_and(|(_, explicit)| explicit),
             };
             self.model = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
+            self.send_ready(configuration);
             self.poll_provider_name().await;
             self.send(features);
             self.context_stale = true;
