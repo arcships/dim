@@ -2,10 +2,10 @@ use super::launch::{LaunchStart, validate_launch_id};
 use super::{AgentHost, AgentIndex, Session};
 use crate::protocol::{PROTOCOL_VERSION, SessionOrigin, session_cwd};
 pub use dim_agent_capabilities::{
-    CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, LaunchModelRequest,
-    LaunchOrigin, LaunchReply, LaunchRequest, SessionPermissions, SessionPermissionsService,
-    SessionRef, SessionRequest, Sessions, SessionsError, SessionsErrorKind, SessionsService,
-    make_session_permissions, make_sessions,
+    CallRequest, DefaultBranchReply, ExistsReply, HistoryPage, HistoryRequest, InputResultReply,
+    InputResultRequest, LaunchModelRequest, LaunchOrigin, LaunchReply, LaunchRequest,
+    SessionPermissions, SessionPermissionsService, SessionRef, SessionRequest, Sessions,
+    SessionsError, SessionsErrorKind, SessionsService, make_session_permissions, make_sessions,
 };
 use dim_agent_capabilities::{
     host::ModelPortError, model_provider::service::ResolveRequest, permission::PermissionState,
@@ -655,6 +655,111 @@ impl AgentIndex {
         })
         .await
     }
+
+    pub async fn input_result(
+        &self,
+        request: InputResultRequest,
+    ) -> Result<InputResultReply, SessionsError> {
+        self.until_unloaded(async {
+            if request.input_id.is_empty() {
+                return Err(SessionsError::rejected("inputId must not be empty"));
+            }
+            let (deleted, live_session, unavailable) = {
+                let inner = self.directory.inner.lock().expect("agent index");
+                let deleted = inner
+                    .sessions
+                    .get(&request.session_id)
+                    .is_some_and(|slot| slot.deleted.load(Ordering::Acquire));
+                let unavailable = inner.unavailable_sessions.get(&request.session_id).cloned();
+                let live_session = if deleted {
+                    None
+                } else {
+                    inner.agents.values().find_map(|entry| {
+                        entry
+                            .host
+                            .agent
+                            .get_session(&request.session_id)
+                            .filter(|session| !session.is_unloading())
+                    })
+                };
+                (deleted, live_session, unavailable)
+            };
+            if deleted {
+                return Err(SessionsError::SessionClosed {
+                    message: format!("Session {} is closed", request.session_id),
+                });
+            }
+            if let Some(reason) = unavailable {
+                return Err(SessionsError::Failed { message: reason });
+            }
+            if let Some(session) = live_session {
+                let result = match session.session_service::<TimelineTree>() {
+                    Ok(tree) => {
+                        dim_agent_capabilities::agent_loop::read::input_result(
+                            dim_agent_capabilities::timeline_tree::read::HistorySource::Live(&tree),
+                            &request.branch_id,
+                            &request.input_id,
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(reply) => return Ok(reply),
+                    Err(AgentError::Closed(_) | AgentError::Reloading(_))
+                        if self.session_store.is_some() && !self.stopping.is_cancelled() =>
+                    {
+                        let deleted_now = self
+                            .directory
+                            .inner
+                            .lock()
+                            .expect("agent index")
+                            .sessions
+                            .get(&request.session_id)
+                            .is_some_and(|slot| slot.deleted.load(Ordering::Acquire));
+                        if deleted_now {
+                            return Err(SessionsError::SessionClosed {
+                                message: format!("Session {} is closed", request.session_id),
+                            });
+                        }
+                    }
+                    Err(error) => return Err(SessionsError::from(error)),
+                }
+            }
+            let Some(store) = &self.session_store else {
+                return Err(SessionsError::SessionClosed {
+                    message: format!("Session {} is closed", request.session_id),
+                });
+            };
+            if !store
+                .has_records(&request.session_id)
+                .await
+                .map_err(SessionsError::from)?
+            {
+                return Err(SessionsError::SessionClosed {
+                    message: format!("Session {} is closed", request.session_id),
+                });
+            }
+            let stored = dim_agent_capabilities::timeline_tree::read::stored_history(
+                self.admission_ctx().clone(),
+                dim_agent_runtime::TimelineKey {
+                    session_id: request.session_id,
+                    branch_id: request.branch_id.clone(),
+                },
+                store.timeline_store(),
+            )
+            .await
+            .map_err(SessionsError::from)?;
+            dim_agent_capabilities::agent_loop::read::input_result(
+                dim_agent_capabilities::timeline_tree::read::HistorySource::Stored(&stored),
+                &request.branch_id,
+                &request.input_id,
+            )
+            .await
+            .map_err(SessionsError::from)
+        })
+        .await
+    }
 }
 
 #[cfg(feature = "testing")]
@@ -756,6 +861,13 @@ impl SessionsService for SessionsBackend {
         request: HistoryRequest,
     ) -> BoxFuture<'_, Result<HistoryPage, SessionsError>> {
         Box::pin(async move { self.index()?.history(request).await })
+    }
+
+    fn input_result(
+        &self,
+        request: InputResultRequest,
+    ) -> BoxFuture<'_, Result<InputResultReply, SessionsError>> {
+        Box::pin(async move { self.index()?.input_result(request).await })
     }
 
     fn call(

@@ -400,6 +400,12 @@ pub async fn stored_history(
         Vec::new()
     } else {
         let branches = store.branches(&key.session_id).await?;
+        if !branches
+            .iter()
+            .any(|branch| branch.info.id == key.branch_id)
+        {
+            return Err(AgentError::UnknownBranch(key.branch_id));
+        }
         lifecycle::StoredPaths::new(&branches).ancestors(&key.branch_id)?
     };
     Timeline::restore(ctx, key, ancestors, store).await

@@ -23,14 +23,14 @@ pub mod workspace_tools;
 pub use host::port_faces::process_activity_with_shutdown;
 pub use host::port_faces::{
     CallRequest, CreateWorktree, CreatedWorktreeReply, DefaultBranchReply, Empty, ExistsReply,
-    HistoryPage, HistoryRequest, LaunchModelRequest, LaunchOrigin, LaunchReply, LaunchRequest,
-    MetadataError, ProcessActivity, ProcessActivityError, ProcessFault, ProcessPublication,
-    SessionDeleted, SessionMetadata, SessionPermissions, SessionPermissionsService, SessionRef,
-    SessionRequest, Sessions, SessionsError, SessionsErrorKind, SessionsService, ShutdownError,
-    ShutdownReply, ShutdownRequest, Title, TitleReply, TitleRequest, TitleSource,
-    TitleUnavailableReason, closing_token, forced, is_ready, is_shutdown_requested,
-    make_session_permissions, make_sessions, open, optional_worktree, request_shutdown,
-    settle_shutdown, settled, shutdown_requested, take_fault, try_pause,
+    HistoryPage, HistoryRequest, InputResultReply, InputResultRequest, LaunchModelRequest,
+    LaunchOrigin, LaunchReply, LaunchRequest, MetadataError, ProcessActivity, ProcessActivityError,
+    ProcessFault, ProcessPublication, SessionDeleted, SessionMetadata, SessionPermissions,
+    SessionPermissionsService, SessionRef, SessionRequest, Sessions, SessionsError,
+    SessionsErrorKind, SessionsService, ShutdownError, ShutdownReply, ShutdownRequest, Title,
+    TitleReply, TitleRequest, TitleSource, TitleUnavailableReason, closing_token, forced, is_ready,
+    is_shutdown_requested, make_session_permissions, make_sessions, open, optional_worktree,
+    request_shutdown, settle_shutdown, settled, shutdown_requested, take_fault, try_pause,
 };
 pub use tool_registry::host_config;
 

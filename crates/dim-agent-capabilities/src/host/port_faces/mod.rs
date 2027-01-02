@@ -11,10 +11,10 @@ pub use process_activity::{
 };
 pub use sessions::{
     CallRequest, CreateWorktree, CreatedWorktreeReply, DefaultBranchReply, ExistsReply,
-    HistoryPage, HistoryRequest, LaunchModelRequest, LaunchOrigin, LaunchReply, LaunchRequest,
-    SessionDeleted, SessionPermissions, SessionPermissionsService, SessionRef, SessionRequest,
-    Sessions, SessionsError, SessionsErrorKind, SessionsService, make_session_permissions,
-    make_sessions, optional_worktree,
+    HistoryPage, HistoryRequest, InputResultReply, InputResultRequest, LaunchModelRequest,
+    LaunchOrigin, LaunchReply, LaunchRequest, SessionDeleted, SessionPermissions,
+    SessionPermissionsService, SessionRef, SessionRequest, Sessions, SessionsError,
+    SessionsErrorKind, SessionsService, make_session_permissions, make_sessions, optional_worktree,
 };
 pub use title::{
     MetadataError, SessionMetadata, Title, TitleReply, TitleRequest, TitleSource,
