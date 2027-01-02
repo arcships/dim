@@ -3377,18 +3377,24 @@ impl DynPlugin for HooksBranchPlugin {
                     Arc::new(move || startup_state.gate()),
                 )?;
             }
-            let owner = branch.clone();
-            tracker.spawn(async move {
-                let startup = startup;
-                if !lifecycle.activated().await {
-                    return;
-                }
-                if let Some(guard) = startup
-                    && let Err(error) = owner.start_session(guard).await
-                {
-                    if !owner.cancel.is_cancelled() {
+            if let Some(guard) = startup {
+                let owner = branch.clone();
+                let lifecycle = lifecycle.clone();
+                tracker.spawn(async move {
+                    let guard = guard;
+                    if !lifecycle.activated().await {
+                        return;
+                    }
+                    if let Err(error) = owner.start_session(guard).await
+                        && !owner.cancel.is_cancelled()
+                    {
                         owner.dispatcher.fail(error.into());
                     }
+                });
+            }
+            let owner = branch.clone();
+            tracker.spawn(async move {
+                if !lifecycle.activated().await {
                     return;
                 }
                 Branch::drain(owner, receiver).await;

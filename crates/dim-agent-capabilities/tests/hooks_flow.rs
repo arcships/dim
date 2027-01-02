@@ -8397,3 +8397,75 @@ async fn closing_session_reaps_background_child_of_session_start_hook() {
     );
     env.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_tool_use_and_stop_hooks_run_while_session_start_is_blocked() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+    let _cap = override_session_start_wait_cap(&cwd, Duration::from_millis(50));
+    let entered = env.path("drain-start-entered");
+    let gate = env.path("drain-start-gate");
+    let finished = env.path("drain-start-finished");
+    let stop_once = env.path("drain-stop-once");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'LATE_START_CTX'; printf 'f' > {}",
+                entered.display(),
+                gate.display(),
+                finished.display(),
+            ),
+        }))],
+        "PostToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": "printf '{\"hookSpecificOutput\":{\"additionalContext\":\"POST_TOOL_WHILE_START_BLOCKED\"}}'",
+        }))],
+        "Stop": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "if [ ! -f {} ]; then touch {}; printf '{{\"decision\":\"block\",\"reason\":\"STOP_FOLLOWUP_WHILE_START_BLOCKED\"}}'; fi",
+                stop_once.display(),
+                stop_once.display(),
+            ),
+        }))],
+    })));
+
+    let mut settled = watch_settled(&cwd, "user");
+    let session = env.session().await;
+    wait_file(&entered, "SessionStart entered").await;
+    let note = env.path("work/note.txt");
+    std::fs::write(&note, "note\n").unwrap();
+    turn(
+        &session,
+        &format!("tool:read {{\"path\":{:?}}}", note.to_str().unwrap()),
+    )
+    .await;
+
+    let post_tool = wait_blocks(&session, "post-tool", 1).await;
+    assert!(
+        post_tool[0].contains("POST_TOOL_WHILE_START_BLOCKED"),
+        "{post_tool:?}"
+    );
+    let follow_up = wait_blocks(&session, "follow-up", 1).await;
+    assert!(
+        follow_up[0].contains("STOP_FOLLOWUP_WHILE_START_BLOCKED"),
+        "{follow_up:?}"
+    );
+    session.idle("main").await.unwrap();
+    assert!(
+        !finished.exists(),
+        "SessionStart should still be blocked while PostToolUse and Stop completed"
+    );
+
+    std::fs::write(&gate, "").unwrap();
+    wait_file(&finished, "late SessionStart finished").await;
+    assert_eq!(settled.settled().await, "success");
+    turn(&session, "after").await;
+    let late = hook_blocks(&session, "session-start").await;
+    assert!(
+        late.is_empty(),
+        "late SessionStart context must still be dropped: {late:?}"
+    );
+    env.close().await;
+}
