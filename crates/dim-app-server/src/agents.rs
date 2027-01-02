@@ -40,7 +40,7 @@ use rutis::host::{
 };
 use rutis::{Ctx, Event, Plugin};
 use rutis_loader::Loader;
-use rutis_loader::edit::{Instance, InstanceResult};
+use rutis_loader::edit::Instance;
 use rutis_loader::resolve::Build;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -4837,7 +4837,7 @@ impl AgentIndex {
         };
         let ready = tokio::time::timeout_at(
             deadline,
-            wait_for_agent_rows(loader, &instance, &self.stopping),
+            dim_agent_runtime::wait_instance_rows(loader, &instance, &self.stopping),
         )
         .await
         .unwrap_or_else(|_| Err(timed_out()));
@@ -5217,39 +5217,6 @@ pub(crate) fn group_row(
         serde_json::json!({ "id": "AgentScope", "name": "AgentScope" }),
         session_row,
     ])
-}
-
-async fn wait_for_agent_rows(
-    loader: &Loader,
-    instance: &Instance,
-    stopping: &CancellationToken,
-) -> Result<(), AgentError> {
-    let mut waiting = Vec::new();
-    for (name, result) in &instance.report {
-        match result {
-            InstanceResult::Active => {}
-            InstanceResult::Waiting => waiting.push(name),
-            InstanceResult::Failed(rutis_loader::LoaderError::Rejected { error, .. }) => {
-                return Err(error.clone().into());
-            }
-            InstanceResult::Failed(error) => return Err(AgentError::Build(error.to_string())),
-            InstanceResult::Skipped => return Err(AgentError::Build(format!("{name}: Skipped"))),
-        }
-    }
-    if waiting.is_empty() {
-        return Ok(());
-    }
-    dim_agent_runtime::active_rows(std::slice::from_ref(&instance.view), stopping).await?;
-    let rows = loader.instance_rows(instance.view.instance());
-    let mut views = Vec::with_capacity(waiting.len());
-    for name in waiting {
-        let (_, view) = rows
-            .iter()
-            .find(|(id, _)| id == name)
-            .ok_or_else(|| AgentError::Build(format!("{name} did not start")))?;
-        views.push(view.clone());
-    }
-    dim_agent_runtime::active_rows(&views, stopping).await
 }
 
 struct AgentSpec {

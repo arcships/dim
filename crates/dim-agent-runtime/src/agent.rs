@@ -3,6 +3,7 @@ use crate::{
     assembly::{
         Assembly, BuiltSession, Extension, Factory, Placement, SessionInitialization,
         build_session, check_scope, loader_error, row, scope_diagnostics, shutdown_scope,
+        timed_out,
     },
     core::TailLock,
     lifecycle::{CloseOnce, guarded},
@@ -37,11 +38,25 @@ impl EmbeddedHost {
         builder: &AgentBuilder,
         prepare: impl FnOnce(&Ctx, &mut Modules) -> Result<()>,
     ) -> Result<Self> {
-        let root = Ctx::root_with_sink(
+        struct ShutdownOnDrop(Option<Ctx>);
+        impl Drop for ShutdownOnDrop {
+            fn drop(&mut self) {
+                if let Some(root) = self.0.take() {
+                    drop(root.shutdown());
+                }
+            }
+        }
+
+        let mut guard = ShutdownOnDrop(Some(Ctx::root_with_sink(
             tokio::runtime::Handle::current(),
             Arc::new(|error| tracing::error!(%error, "Agent runtime error")),
-        );
-        match assemble_embedded(builder, &root, prepare).await {
+        )));
+        let assembled = {
+            let root = guard.0.as_ref().unwrap();
+            assemble_embedded(builder, root, prepare).await
+        };
+        let root = guard.0.take().unwrap();
+        match assembled {
             Ok((agent, loader, _rows)) => Ok(Self {
                 agent,
                 root,
@@ -175,16 +190,34 @@ async fn assemble_embedded(
         )));
     }
     let slot = AnchorSlot::default();
-    loader
+    let instance = loader
         .create_instance(root, AGENT_GROUP)
         .with(slot.clone())
         .await
         .map_err(loader_error)?;
-    let anchor = slot
-        .0
-        .get()
-        .cloned()
-        .ok_or_else(|| AgentError::Build("Agent anchor did not load".into()))?;
+    let mut progress = StartupProgress::new(root, builder.opening_timeout())?;
+    progress
+        .wait(wait_instance_rows(&loader, &instance, &cancel), || {
+            vec![instance.view.id]
+        })
+        .await
+        .unwrap_or_else(|| Err(timed_out(root, std::slice::from_ref(&instance.view), None)))?;
+    let anchor = slot.0.get().cloned().ok_or_else(|| {
+        let state = loader
+            .instance_rows(instance.view.instance())
+            .into_iter()
+            .find(|(id, _)| id == "AgentAnchor")
+            .map(|(_, view)| format!("{:?}", view.state().state))
+            .or_else(|| {
+                instance
+                    .report
+                    .iter()
+                    .find(|(id, _)| id == "AgentAnchor")
+                    .map(|(_, result)| format!("{result:?}"))
+            })
+            .unwrap_or_else(|| format!("missing (group {:?})", instance.view.state().state));
+        AgentError::Build(format!("Agent anchor did not load (AgentAnchor: {state})"))
+    })?;
     let agent = builder.build(loader.clone(), &anchor);
     Ok((agent, loader, assembly))
 }
@@ -1313,5 +1346,278 @@ mod tests {
         })
         .await
         .expect("root shutdown completed after close future was cancelled");
+    }
+
+    #[tokio::test]
+    async fn wait_instance_rows_waits_for_group_and_row_activation() {
+        use futures_util::FutureExt;
+
+        struct Gate;
+        struct SlowAnchor {
+            slot: AnchorSlot,
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl DynPlugin for SlowAnchor {
+            fn name(&self) -> &str {
+                "SlowAnchor"
+            }
+            fn apply<'a>(
+                &'a self,
+                ctx: &'a Ctx,
+            ) -> RutisFuture<'a, std::result::Result<Effect, Error>> {
+                Box::pin(async move {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                    let _ = self.slot.0.set(ctx.clone());
+                    Ok(Effect::Done)
+                })
+            }
+        }
+
+        let root = Ctx::root().unwrap();
+        let mut catalog = rutis_loader::ServiceCatalog::default();
+        catalog.register::<Gate>("gate");
+        let anchor_entered = Arc::new(tokio::sync::Notify::new());
+        let release_anchor = Arc::new(tokio::sync::Notify::new());
+
+        let mut builtins = Modules::new();
+        builtins.register("SlowAnchor", {
+            let (entered, release) = (anchor_entered.clone(), release_anchor.clone());
+            move |build| {
+                let slot = build.value::<AnchorSlot>().unwrap();
+                let (entered, release) = (entered.clone(), release.clone());
+                Factory::new(move || {
+                    Box::new(SlowAnchor {
+                        slot: (*slot).clone(),
+                        entered: entered.clone(),
+                        release: release.clone(),
+                    }) as Box<dyn DynPlugin>
+                })
+            }
+        });
+        let plugin = rutis_loader::LoaderPlugin::new(
+            builtins,
+            rutis_loader::LoaderOptions {
+                catalog,
+                ..Default::default()
+            },
+        );
+        let loader = plugin.handle();
+        let view = root.plugin(plugin);
+        wait_active(
+            &root,
+            std::slice::from_ref(&view),
+            std::time::Duration::from_secs(5),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let layer = json!([{
+            "insert": [{
+                "id": AGENT_GROUP,
+                "group": true,
+                "instanced": true,
+                "inject": ["gate"],
+                "config": [{
+                    "id": "inner",
+                    "group": true,
+                    "config": [
+                        { "id": "SlowAnchor", "name": "SlowAnchor" }
+                    ]
+                }]
+            }]
+        }]);
+        let patches: Vec<rutis_loader::Patch> = serde_json::from_value(layer).unwrap();
+        loader
+            .reconcile(vec![rutis_loader::Layer::new("assembly", patches)], None)
+            .await
+            .unwrap();
+
+        let slot = AnchorSlot::default();
+        let instance = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            loader
+                .create_instance(&root, AGENT_GROUP)
+                .with(slot.clone()),
+        )
+        .await
+        .expect("create_instance timed out")
+        .unwrap();
+        assert!(
+            instance.rows.is_empty(),
+            "the group has not activated yet so instance.rows is empty"
+        );
+        assert!(
+            instance.report.iter().any(|(id, result)| id == "SlowAnchor"
+                && matches!(result, rutis_loader::edit::InstanceResult::Waiting)),
+            "expected SlowAnchor to be reported as Waiting, got: {:?}",
+            instance.report
+        );
+
+        let cancel = CancellationToken::new();
+        let mut waiting = Box::pin(wait_instance_rows(&loader, &instance, &cancel));
+        assert!(
+            waiting.as_mut().now_or_never().is_none(),
+            "wait_instance_rows must wait while the group dependency is unmet"
+        );
+        assert!(
+            slot.0.get().is_none(),
+            "anchor must not load before Gate is provided"
+        );
+
+        root.provide(Gate).unwrap();
+        let entered = tokio::select! {
+            result = &mut waiting => panic!(
+                "wait_instance_rows must wait until SlowAnchor finishes: {result:?}"
+            ),
+            entered = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                anchor_entered.notified(),
+            ) => entered,
+        };
+        entered.expect("SlowAnchor starts once the group activates");
+        assert!(
+            waiting.as_mut().now_or_never().is_none(),
+            "wait_instance_rows must still wait while SlowAnchor is blocked"
+        );
+        assert!(
+            slot.0.get().is_none(),
+            "anchor must not have completed before release"
+        );
+
+        release_anchor.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("wait_instance_rows timed out")
+            .unwrap();
+        assert!(
+            slot.0.get().is_some(),
+            "anchor must be loaded once wait_instance_rows completes"
+        );
+        root.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn embedded_host_shuts_down_root_when_start_is_dropped() {
+        struct BlockedAnchor {
+            entered: Arc<tokio::sync::Notify>,
+            cleaned: Arc<tokio::sync::Notify>,
+        }
+        impl DynPlugin for BlockedAnchor {
+            fn name(&self) -> &str {
+                "AgentAnchor"
+            }
+            fn apply<'a>(
+                &'a self,
+                ctx: &'a Ctx,
+            ) -> RutisFuture<'a, std::result::Result<Effect, Error>> {
+                Box::pin(async move {
+                    let cleaned = self.cleaned.clone();
+                    ctx.effect(move || async move {
+                        cleaned.notify_one();
+                        Ok(())
+                    })?;
+                    self.entered.notify_one();
+                    ctx.cancelled().await;
+                    Ok(Effect::Done)
+                })
+            }
+        }
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let cleaned = Arc::new(tokio::sync::Notify::new());
+        let builder = AgentBuilder::new(AgentConfig::default());
+        let mut start = Box::pin(EmbeddedHost::start_with(&builder, {
+            let (entered, cleaned) = (entered.clone(), cleaned.clone());
+            move |_, builtins| {
+                let (entered, cleaned) = (entered.clone(), cleaned.clone());
+                builtins.register("AgentAnchor", move |_| {
+                    let (entered, cleaned) = (entered.clone(), cleaned.clone());
+                    Factory::new(move || {
+                        Box::new(BlockedAnchor {
+                            entered: entered.clone(),
+                            cleaned: cleaned.clone(),
+                        }) as Box<dyn DynPlugin>
+                    })
+                });
+                Ok(())
+            }
+        }));
+        let started = tokio::select! {
+            result = &mut start => panic!(
+                "start_with must stay pending while AgentAnchor is blocked: {:?}",
+                result.err()
+            ),
+            started = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                entered.notified(),
+            ) => started,
+        };
+        started.expect("AgentAnchor started");
+        drop(start);
+        tokio::time::timeout(std::time::Duration::from_secs(5), cleaned.notified())
+            .await
+            .expect("AgentAnchor cleanup ran after start future was dropped");
+    }
+
+    #[tokio::test]
+    async fn embedded_host_reports_row_and_reason_when_anchor_fails() {
+        struct FailingAnchor;
+        impl DynPlugin for FailingAnchor {
+            fn name(&self) -> &str {
+                "AgentAnchor"
+            }
+            fn apply<'a>(
+                &'a self,
+                _: &'a Ctx,
+            ) -> RutisFuture<'a, std::result::Result<Effect, Error>> {
+                Box::pin(async { Err(rutis::Error::msg("anchor setup failed")) })
+            }
+        }
+
+        let builder = AgentBuilder::new(AgentConfig::default());
+        let error = EmbeddedHost::start_with(&builder, |_, builtins| {
+            builtins.register("AgentAnchor", |_| {
+                Factory::new(|| Box::new(FailingAnchor) as Box<dyn DynPlugin>)
+            });
+            Ok(())
+        })
+        .await
+        .err()
+        .expect("failing anchor must fail startup");
+        let message = error.to_string();
+        assert!(
+            message.contains("AgentAnchor") && message.contains("anchor setup failed"),
+            "expected row name and failure reason, got: {message}"
+        );
+
+        struct SilentAnchor;
+        impl DynPlugin for SilentAnchor {
+            fn name(&self) -> &str {
+                "AgentAnchor"
+            }
+            fn apply<'a>(
+                &'a self,
+                _: &'a Ctx,
+            ) -> RutisFuture<'a, std::result::Result<Effect, Error>> {
+                Box::pin(async { Ok(Effect::Done) })
+            }
+        }
+
+        let error = EmbeddedHost::start_with(&builder, |_, builtins| {
+            builtins.register("AgentAnchor", |_| {
+                Factory::new(|| Box::new(SilentAnchor) as Box<dyn DynPlugin>)
+            });
+            Ok(())
+        })
+        .await
+        .err()
+        .expect("anchor that never fills its slot must fail startup");
+        let message = error.to_string();
+        assert!(
+            message.contains("AgentAnchor") && message.contains("Active"),
+            "expected row name and state when slot stays empty, got: {message}"
+        );
     }
 }
