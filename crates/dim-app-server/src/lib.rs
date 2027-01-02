@@ -128,6 +128,8 @@ pub struct ServerConfig {
     #[cfg(feature = "testing")]
     pub image_decode_budget:
         Option<Arc<dim_agent_capabilities::file_storage::images::ImageDecodeBudget>>,
+    #[cfg(feature = "testing")]
+    pub chatgpt_api_base: Option<url::Url>,
 }
 impl Default for ServerConfig {
     fn default() -> Self {
@@ -192,6 +194,8 @@ impl Default for ServerConfig {
             testing_startup_clock: None,
             #[cfg(feature = "testing")]
             image_decode_budget: None,
+            #[cfg(feature = "testing")]
+            chatgpt_api_base: None,
         }
     }
 }
@@ -1507,6 +1511,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
         Ok(Box::new(connection::CallChannelPlugin))
     })?);
     let host_account_methods = product_root.is_some();
+    #[cfg(feature = "testing")]
+    let chatgpt_api_base = config.chatgpt_api_base.clone();
     rows.push(register_part(
         &mut builtins,
         builder.catalog(),
@@ -1521,6 +1527,8 @@ pub async fn serve(mut builder: AgentBuilder, mut config: ServerConfig) -> Resul
                 Some(root) => owner.with_native_accounts(names.key()?, root),
                 None => owner,
             };
+            #[cfg(feature = "testing")]
+            let owner = owner.with_chatgpt_api_base(chatgpt_api_base.clone());
             Ok(Box::new(owner))
         },
     )?);

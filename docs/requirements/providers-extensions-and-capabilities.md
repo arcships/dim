@@ -14,7 +14,7 @@ Product requirements, trust boundaries, and non-goals for model providers, manag
 
 ### 1.2 Managed Accounts and Coexistence
 - **Dim Account:** public OAuth (PKCE / device flow; build-time secret client IDs), `0600` cross-process serialized storage, proactive renewal (30 s margin) + single 401 retry (explicit rejection signs out only that grant; transient errors keep it), on-demand relay catalog/search, optional server titles, usage/plan diagnostics, referrals, and credit resets. Corrupt records remain errors (explicit reset backs up original bytes once).
-- **ChatGPT Plan:** browser loopback OAuth (PKCE, strict OIDC verification) strictly limited to local interactive CLI sessions (disallowed for auxiliary calls, automated launches, or public endpoints); reasoning/vision come solely from the account endpoint; never reuses legacy Codex credentials.
+- **ChatGPT Plan:** browser loopback OAuth (PKCE, strict OIDC verification) limited to sessions created by local native or ACP clients and subagents delegated from them (disallowed for automated launches and their subagents, sessionless auxiliary calls, or public endpoints); reasoning/vision come solely from the account endpoint; never reuses legacy Codex credentials.
 - **Google AI Ultra:** browser loopback OAuth (PKCE, nonce, DPoP refresh token) targeting per-user quota inference; excluded from public release/nightly builds until approved; HTTP 401 renews once, HTTP 403 fails without renewing; local-only sign-out.
 - **Strict isolation:** account plans and API-key providers never cross-fallback on auth/quota failure. Secrets and raw upstream error bodies never appear in management replies, logs, or model context. Provider/account management requires protected local access (never paired remote devices).
 

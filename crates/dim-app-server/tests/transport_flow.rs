@@ -3133,6 +3133,8 @@ async fn model_configuration_errors_exit_before_listening() {
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[path = "transport_flow/chatgpt_admission.rs"]
+mod chatgpt_admission;
 #[path = "transport_flow/managed_provider.rs"]
 mod managed_provider;
 
