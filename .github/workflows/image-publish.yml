@@ -10,6 +10,10 @@ on:
         description: Push the accepted image to ghcr.io
         default: false
         type: boolean
+      digest:
+        description: Existing published index digest (sha256:...) to verify and promote without rebuilding
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
@@ -27,7 +31,7 @@ jobs:
       contents: read
       packages: write
     outputs:
-      digest: ${{ steps.image.outputs.digest }}
+      digest: ${{ inputs.digest || steps.image.outputs.digest }}
       sha: ${{ steps.release.outputs.sha }}
       channel: ${{ steps.release.outputs.channel }}
     steps:
@@ -150,8 +154,51 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Verify the existing version tag digest
+        if: ${{ inputs.digest != '' }}
+        env:
+          PUBLISH: ${{ inputs.publish }}
+          EXISTING_DIGEST: ${{ inputs.digest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$PUBLISH" != true ]]; then
+            echo "digest input requires publish=true." >&2
+            exit 1
+          fi
+          if [[ ! "$EXISTING_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Invalid digest input: ${EXISTING_DIGEST:-<empty>} (expected sha256:<64 lowercase hex>)." >&2
+            exit 1
+          fi
+          ref="$IMAGE:$VERSION"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          err_file="$tmp_dir/stderr"
+          if actual=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>"$err_file"); then
+            err=$(cat "$err_file")
+          else
+            status=$?
+            err=$(cat "$err_file")
+            echo "Failed to inspect $ref (exit $status): stdout=${actual:-<empty>}" >&2
+            if [[ -n "$err" ]]; then
+              printf 'stderr:\n%s\n' "$err" >&2
+            fi
+            exit 1
+          fi
+          if [[ ! "$actual" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "Unexpected digest reading $ref: stdout=${actual:-<empty>}" >&2
+            if [[ -n "$err" ]]; then
+              printf 'stderr:\n%s\n' "$err" >&2
+            fi
+            exit 1
+          fi
+          if [[ "$actual" != "$EXISTING_DIGEST" ]]; then
+            echo "Existing $ref points to $actual, not requested digest $EXISTING_DIGEST." >&2
+            exit 1
+          fi
+          echo "Verified existing $ref ($actual); skipping build and push."
       - name: Refuse an existing version tag
-        if: ${{ inputs.publish }}
+        if: ${{ inputs.publish && inputs.digest == '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -182,7 +229,7 @@ jobs:
           docker run --rm --entrypoint /bin/sh "dim-image:$VERSION" -c \
             'test -x /opt/dim/bin/dimcode && test -x /usr/local/bin/dim && test -x /usr/local/bin/dimcode && test -f /opt/dim/default-plugins.json && test -f /opt/dim/web/index.html && test "$(id -u)" = 1000'
       - name: Build and push the multi-platform image
-        if: ${{ inputs.publish }}
+        if: ${{ inputs.publish && inputs.digest == '' }}
         id: image
         shell: bash
         run: |
@@ -288,25 +335,80 @@ jobs:
             version_pattern="^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-$CHANNEL\.(0|[1-9][0-9]*)$"
           fi
           [[ "$version" =~ $version_pattern ]]
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
           channel_digest() {
-            local output
-            if output=$(docker buildx imagetools inspect "$IMAGE:$CHANNEL" --format '{{.Manifest.Digest}}' 2>&1); then
-              [[ "$output" =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
-              printf '%s\n' "$output"
-            elif ! grep -qiE 'manifest unknown|not found|no such manifest' <<<"$output"; then
-              printf '%s\n' "$output" >&2
+            local allow_missing="${1:-false}"
+            local ref="$IMAGE:$CHANNEL"
+            local err_file="$tmp_dir/channel.stderr"
+            local out err status
+            if out=$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>"$err_file"); then
+              err=$(cat "$err_file")
+              if [[ ! "$out" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+                echo "Unexpected digest reading $ref: stdout=${out:-<empty>}" >&2
+                if [[ -n "$err" ]]; then
+                  printf 'stderr:\n%s\n' "$err" >&2
+                fi
+                return 1
+              fi
+              printf '%s\n' "$out"
+            else
+              status=$?
+              err=$(cat "$err_file")
+              if [[ "$allow_missing" == true && -z "$out" ]] && grep -qF -- "$ref: not found" <<<"$err"; then
+                return 0
+              fi
+              echo "Failed to inspect $ref (exit $status): stdout=${out:-<empty>}" >&2
+              if [[ -n "$err" ]]; then
+                printf 'stderr:\n%s\n' "$err" >&2
+              fi
               return 1
             fi
           }
-          current=$(channel_digest)
+          current=$(channel_digest true)
           if [[ "$current" == "$DIGEST" ]]; then
             exit 0
           fi
           if [[ -n "$current" ]]; then
-            current_version=$(docker buildx imagetools inspect "$IMAGE@$current" --format '{{json .Image}}' |
-              jq -er '(."linux/amd64" // .).config.Labels["org.opencontainers.image.version"]') || exit 1
+            image_ref="$IMAGE@$current"
+            image_err_file="$tmp_dir/image.stderr"
+            if image_json=$(docker buildx imagetools inspect "$image_ref" --format '{{json .Image}}' 2>"$image_err_file"); then
+              image_err=$(cat "$image_err_file")
+            else
+              status=$?
+              image_err=$(cat "$image_err_file")
+              image_preview="${image_json:0:2000}"
+              if (( ${#image_json} > 2000 )); then
+                image_preview="${image_preview}... (truncated from ${#image_json} chars)"
+              fi
+              echo "Failed to inspect image config for $image_ref (exit $status): stdout=${image_preview:-<empty>}" >&2
+              if [[ -n "$image_err" ]]; then
+                printf 'stderr:\n%s\n' "$image_err" >&2
+              fi
+              exit 1
+            fi
+            jq_err_file="$tmp_dir/jq.stderr"
+            if current_version=$(jq -er '(."linux/amd64" // .).config.Labels["org.opencontainers.image.version"]' <<<"$image_json" 2>"$jq_err_file"); then
+              :
+            else
+              jq_status=$?
+              jq_err=$(cat "$jq_err_file")
+              image_preview="${image_json:0:2000}"
+              if (( ${#image_json} > 2000 )); then
+                image_preview="${image_preview}... (truncated from ${#image_json} chars)"
+              fi
+              echo "Failed to read org.opencontainers.image.version from $image_ref (jq exit $jq_status): got=${current_version:-<empty>}" >&2
+              printf 'image json:\n%s\n' "${image_preview:-<empty>}" >&2
+              if [[ -n "$image_err" ]]; then
+                printf 'docker stderr:\n%s\n' "$image_err" >&2
+              fi
+              if [[ -n "$jq_err" ]]; then
+                printf 'jq stderr:\n%s\n' "$jq_err" >&2
+              fi
+              exit 1
+            fi
             [[ "$current_version" =~ $version_pattern ]] || {
-              echo "Cannot verify $IMAGE:$CHANNEL version: $current_version" >&2
+              echo "Cannot verify $IMAGE:$CHANNEL ($image_ref) version: $current_version" >&2
               exit 1
             }
             if [[ "$current_version" == "$version" ]]; then
@@ -318,8 +420,15 @@ jobs:
               exit 0
             fi
           fi
-          observed=$(channel_digest) || exit 1
-          [[ "$observed" == "$current" ]] || { echo "$IMAGE:$CHANNEL changed during promotion." >&2; exit 1; }
+          observed=$(channel_digest true)
+          if [[ "$observed" != "$current" ]]; then
+            echo "$IMAGE:$CHANNEL changed during promotion: expected ${current:-<missing>}, got ${observed:-<missing>}" >&2
+            exit 1
+          fi
           docker buildx imagetools create -t "$IMAGE:$CHANNEL" "$IMAGE@$DIGEST"
-          test "$(docker buildx imagetools inspect "$IMAGE:$CHANNEL" --format '{{.Manifest.Digest}}')" = "$DIGEST"
+          promoted=$(channel_digest)
+          if [[ "$promoted" != "$DIGEST" ]]; then
+            echo "Expected $IMAGE:$CHANNEL to point to $DIGEST after promotion, got ${promoted:-<missing>}" >&2
+            exit 1
+          fi
           docker buildx imagetools inspect "$IMAGE:$CHANNEL"

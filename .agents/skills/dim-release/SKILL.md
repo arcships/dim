@@ -42,7 +42,7 @@ Provider catalog syncing (`node scripts/update-provider-catalog.ts --sync`) is a
    - Publish: add `-f publish=true` (or `-f source_commit=FULL_MAIN_SHA -f channel=alpha|beta -f publish=true` to repair dist-tags for a complete publication on `main`). Alpha converges `alpha` and `latest` on `dimcode-alpha`; beta converges only `beta` on `dimcode` and leaves `dimcode@latest`, `dimcode@stable`, and `dimcode@alpha` untouched; stable converges `stable` and `latest` on `dimcode` (the first stable moves `latest` off legacy `0.5.38` — enabling `NPM_STABLE_PUBLISH_ENABLED=true` is that decision).
 4. **Dispatch container image verification / publication:**
    - Dry run: `gh workflow run image-publish.yml --ref main -f release_tag=vVERSION`
-   - Publish: add `-f publish=true`. Stable releases promote the `stable` container pointer beside the version tag.
+   - Publish: add `-f publish=true` (to retry channel promotion for an already-published version tag without rebuilding, also pass `-f digest=sha256:...` from the original publish run so the workflow verifies the existing version tag matches before running acceptance and promotion). Stable releases promote the `stable` container pointer beside the version tag.
 5. **Local Mac build / publication (explicit `alpha` route only):**
    - `node scripts/publish-alpha.mjs [VERSION] [--dry-run] [--platform <target>]`
    - Account-enabled builds require both `DIM_OAUTH_CLIENT_ID_CN` and `DIM_OAUTH_CLIENT_ID_GLOBAL` in the environment; never commit secrets.
