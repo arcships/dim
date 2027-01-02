@@ -2804,7 +2804,12 @@ impl Connection {
                         }
                         (None, None) => {}
                     }
-                    apply_external_reasoning_preference(&mut next, &p.model_preferences);
+                    apply_external_model_preferences(&mut next, &p.model_preferences);
+                    let mut metadata = next.metadata.take().unwrap_or_default();
+                    metadata.agent_id = Some(crate::agents::external_agents::external_agent_id(
+                        &driver.driver_id,
+                    ));
+                    next.metadata = Some(metadata);
                     let id = dim_agent_types::ModelId {
                         provider_id: next.provider_id.clone(),
                         model_id: next.model_id.clone(),
@@ -3351,10 +3356,15 @@ impl Connection {
                     .unwrap_or_default(),
                 capability_snapshot: None,
                 config: None,
-                metadata: None,
+                metadata: Some(dim_agent_types::RequestMetadata {
+                    agent_id: Some(crate::agents::external_agents::external_agent_id(
+                        &driver.driver_id,
+                    )),
+                    ..Default::default()
+                }),
             };
             if let Some(preferences) = &params.model_preferences {
-                apply_external_reasoning_preference(&mut config.model, preferences);
+                apply_external_model_preferences(&mut config.model, preferences);
             }
             let launch_input = match reserve_create_launch(rpc, &mut launch).await? {
                 CreateLaunchReservation::None => None,
@@ -4202,7 +4212,7 @@ pub(crate) fn configuration_outcome(
     }
 }
 
-fn apply_external_reasoning_preference(
+fn apply_external_model_preferences(
     model: &mut dim_agent_types::ModelSelection,
     preferences: &ModelPreferenceUpdate,
 ) {
@@ -4217,6 +4227,29 @@ fn apply_external_reasoning_preference(
                 && let Some(reasoning) = config.reasoning.as_mut()
             {
                 reasoning.effort = None;
+            }
+        }
+        None => {}
+    }
+    match &preferences.service_tier {
+        Some(PreferenceUpdate::Value(tier)) => {
+            let config = model.config.get_or_insert_with(Default::default);
+            let options = config.provider_options.get_or_insert_with(Default::default);
+            options
+                .openai
+                .get_or_insert_with(Default::default)
+                .service_tier = Some(tier.clone());
+        }
+        Some(PreferenceUpdate::Clear(_)) => {
+            if let Some(config) = model.config.as_mut()
+                && let Some(options) = config.provider_options.as_mut()
+            {
+                if let Some(openai) = options.openai.as_mut() {
+                    openai.service_tier = None;
+                }
+                if let Some(compat) = options.openai_compatible.as_mut() {
+                    compat.service_tier = None;
+                }
             }
         }
         None => {}

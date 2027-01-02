@@ -4458,11 +4458,60 @@ pub(crate) fn provider_protocol(
     metadata?.provider_protocol()
 }
 
+pub(crate) fn external_selection_preferences(config: &ModelConfig) -> Option<ModelPreferences> {
+    let options = config.provider_options.as_ref();
+    let reasoning_effort = config
+        .reasoning
+        .as_ref()
+        .and_then(|reasoning| reasoning.effort.clone())
+        .filter(|effort| !effort.is_empty() && effort != "provider-default")
+        .or_else(|| {
+            options.and_then(|options| {
+                options
+                    .openai
+                    .as_ref()
+                    .and_then(|openai| openai.reasoning_effort.clone())
+                    .or_else(|| {
+                        options
+                            .openai_compatible
+                            .as_ref()
+                            .and_then(|compat| compat.reasoning_effort.clone())
+                    })
+            })
+        });
+    let service_tier = options.and_then(|options| {
+        options
+            .openai
+            .as_ref()
+            .and_then(|openai| openai.service_tier.clone())
+            .or_else(|| {
+                options
+                    .openai_compatible
+                    .as_ref()
+                    .and_then(|compat| compat.service_tier.clone())
+            })
+    });
+    (reasoning_effort.is_some() || service_tier.is_some()).then_some(ModelPreferences {
+        reasoning_effort,
+        service_tier,
+    })
+}
+
 pub(crate) fn adopted_selection_preferences(
     config: Option<&ModelConfig>,
     metadata: Option<&dim_agent_types::RequestMetadata>,
 ) -> Option<ModelPreferences> {
-    dim_agent_capabilities::host::adopted_preferences(config?, provider_protocol(metadata)?)
+    let config = config?;
+    if let Some(protocol) = provider_protocol(metadata) {
+        dim_agent_capabilities::host::adopted_preferences(config, protocol)
+    } else if metadata
+        .and_then(|meta| meta.agent_id.as_deref())
+        .is_some_and(crate::agents::external_agents::is_external_agent_id)
+    {
+        external_selection_preferences(config)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn declared_reasoning_effort(

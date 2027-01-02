@@ -23,11 +23,7 @@ impl From<dim_agent_types::ModelConfiguration> for ModelConfigurationView {
 fn external_model_preferences(
     config: Option<&dim_agent_types::ModelConfig>,
 ) -> Option<dim_agent_types::ModelPreferences> {
-    let effort = config?.reasoning.as_ref()?.effort.clone()?;
-    Some(dim_agent_types::ModelPreferences {
-        reasoning_effort: Some(effort),
-        service_tier: None,
-    })
+    crate::provider::external_selection_preferences(config?)
 }
 
 impl From<dim_agent_types::ModelSelection> for ModelConfigurationView {
@@ -1569,15 +1565,18 @@ impl RpcService {
                     .unwrap_or_default(),
                 capability_snapshot: None,
                 config: None,
-                metadata: None,
+                metadata: Some(dim_agent_types::RequestMetadata {
+                    agent_id: Some(crate::agents::external_agents::external_agent_id(
+                        &driver.driver_id,
+                    )),
+                    ..Default::default()
+                }),
             };
             if let Some(preferences) = params.model_preferences {
                 let update: ModelPreferenceUpdate = preferences.into();
-                super::apply_external_reasoning_preference(&mut config.model, &update);
+                super::apply_external_model_preferences(&mut config.model, &update);
             }
-            let prefs = external_model_preferences(config.model.config.as_ref());
-            let mut view = ModelConfigurationView::from(config.model);
-            view.model_preferences = prefs;
+            let view = ModelConfigurationView::from(config.model);
             return Ok(Reply::ModelPreview(ModelPreviewResult::selection(
                 None,
                 view,
