@@ -2929,3 +2929,103 @@ pub(super) fn report_cancel_drops_pending_intents_and_allows_the_control_write()
         }
     }
 }
+
+#[test]
+pub(super) fn models_panel_ctrl_s_toggles_shortlist_instead_of_steering_and_persists() {
+    use crate::model::session::{ModelItem, ModelList, ModelOutcome};
+    use dim_agent_types::ModelId;
+
+    let (mut app, sent, home) = session_with_queue(true, &[("input-1", "queued-1")]);
+    typed(&mut app, "/models");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+
+    let model = |provider: &str, name: &str, id: &str| ModelItem {
+        provider_id: provider.into(),
+        provider_name: name.into(),
+        provider_version: 1,
+        model_id: id.into(),
+        display_name: id.into(),
+        zdr: false,
+        efforts: Vec::new(),
+        default_effort: None,
+        saved_effort: None,
+        outcome: ModelOutcome::Identified {
+            provider_id: provider.into(),
+            model_id: id.into(),
+            inferred: false,
+        },
+    };
+    let catalog = vec![
+        model("openai", "OpenAI", "gpt-5"),
+        model("openrouter", "OpenRouter", "gpt-5"),
+        model("anthropic", "Anthropic", "claude-sonnet-4"),
+    ];
+    app.apply(Update::Models {
+        query: String::new(),
+        after: None,
+        result: Ok(vec![ModelList {
+            models: catalog.clone(),
+            ..Default::default()
+        }]),
+    });
+
+    let before = sent.borrow().len();
+    press(&mut app, KeyCode::Down);
+    app.handle(InputEvent::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        Modifiers::CTRL,
+    )));
+    assert_eq!(
+        sent.borrow().len(),
+        before,
+        "Ctrl+S in /models must not steer or send any host command"
+    );
+    assert!(
+        !sent
+            .borrow()
+            .iter()
+            .any(|command| matches!(command, Command::InputControl { .. })),
+        "queued messages stay untouched while /models handles Ctrl+S"
+    );
+    assert_eq!(
+        crate::ui::config::saved_model_shortlist(home.path()),
+        vec![ModelId {
+            provider_id: "openrouter".into(),
+            model_id: "gpt-5".into(),
+        }]
+    );
+
+    press(&mut app, KeyCode::Esc);
+    assert!(app.prompt.is_none());
+    press(&mut app, KeyCode::Esc);
+    typed(&mut app, "/models");
+    press(&mut app, KeyCode::Enter);
+    app.apply(Update::Models {
+        query: String::new(),
+        after: None,
+        result: Ok(vec![ModelList {
+            models: catalog,
+            ..Default::default()
+        }]),
+    });
+    let screen = match &app.prompt {
+        Some(Prompt::Models(panel)) => crate::ui::render::panel::strip_escapes(
+            &panel
+                .render(
+                    80,
+                    24,
+                    &crate::ui::theme::palette::terminal_palette(
+                        crate::ui::theme::ColorMode::TrueColor,
+                        crate::ui::theme::Appearance::Dark,
+                    ),
+                    false,
+                )
+                .join("\n"),
+        ),
+        _ => panic!("expected models panel"),
+    };
+    assert!(screen.contains("Models · Shortlist"), "{screen}");
+    assert!(screen.contains("OpenRouter / gpt-5"), "{screen}");
+    assert!(!screen.contains("OpenAI / gpt-5"), "{screen}");
+}
