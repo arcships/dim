@@ -324,6 +324,13 @@ impl ModelServiceTier {
         }
     }
 
+    pub fn supports_fast_mode(&self) -> bool {
+        self.supported
+            && ["priority", "default"]
+                .iter()
+                .all(|value| self.options.iter().any(|option| option == value))
+    }
+
     pub fn usable(self) -> Self {
         let Self {
             supported,

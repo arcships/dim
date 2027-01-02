@@ -6,12 +6,7 @@ pub(super) fn catalog_features(entry: Option<CatalogModel>) -> Update {
     });
     let service_tiers = entry
         .and_then(|entry| entry.metadata?.service_tier)
-        .is_some_and(|tier| {
-            tier.supported
-                && ["priority", "default"]
-                    .iter()
-                    .all(|value| tier.options.iter().any(|option| option == value))
-        });
+        .is_some_and(|tier| tier.supports_fast_mode());
     Update::ModelFeatures {
         images,
         service_tiers,
