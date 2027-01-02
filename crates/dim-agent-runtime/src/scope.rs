@@ -123,8 +123,14 @@ impl SessionLoader {
             .unwrap()
             .insert(instance.instance_id, created.view.clone());
         if self.extension_groups.contains(&group)
-            && let Err(error) =
-                deliver(self.startup_timeout, &self.closing, &self.anchor, &created).await
+            && let Err(error) = deliver(
+                &self.loader,
+                self.startup_timeout,
+                &self.closing,
+                &self.anchor,
+                &created,
+            )
+            .await
         {
             self.remove(instance).await?;
             return Err(error);
@@ -156,35 +162,60 @@ impl SessionLoader {
 }
 
 async fn deliver(
+    loader: &rutis_loader::Loader,
     startup_timeout: Duration,
     closing: &CancellationToken,
     anchor: &Ctx,
     created: &rutis_loader::edit::Instance,
 ) -> std::result::Result<(), SessionInstanceError> {
+    let mut needs_group = false;
     for (row, state) in &created.report {
         let handled = created.rows.iter().any(|(id, _)| id == row);
-        if !matches!(state, rutis_loader::edit::InstanceResult::Active)
-            && !(handled && matches!(state, rutis_loader::edit::InstanceResult::Waiting))
-        {
-            return Err(NotReady(format!("{row}: {state:?}")));
+        match state {
+            rutis_loader::edit::InstanceResult::Active => {}
+            rutis_loader::edit::InstanceResult::Waiting if handled => {}
+            rutis_loader::edit::InstanceResult::Waiting => needs_group = true,
+            _ => return Err(NotReady(format!("{row}: {state:?}"))),
         }
     }
     let session = anchor.cancellation_token();
     tokio::select! {
         biased;
-        outcome = settle(created, anchor) => outcome,
+        outcome = settle_instance(loader, created, anchor, needs_group) => outcome,
         _ = closing.cancelled() => Err(NotReady("session closing".into())),
         _ = session.cancelled() => Err(NotReady("session closing".into())),
         _ = tokio::time::sleep(startup_timeout) => Err(NotReady("startup timeout".into())),
     }
 }
 
-async fn settle(
+async fn settle_instance(
+    loader: &rutis_loader::Loader,
     created: &rutis_loader::edit::Instance,
     anchor: &Ctx,
+    needs_group: bool,
 ) -> std::result::Result<(), SessionInstanceError> {
-    let mut waiting: Vec<(&str, &FiberView, tokio::sync::watch::Receiver<Snapshot>)> = created
-        .rows
+    if !needs_group {
+        return settle(&created.rows, anchor).await;
+    }
+    let group = [(created.view.name().to_owned(), created.view.clone())];
+    settle(&group, anchor).await?;
+    let mut rows = loader.instance_rows(created.view.instance());
+    rows.retain(|(id, _)| created.report.iter().any(|(row, _)| row == id));
+    for (row, state) in &created.report {
+        if matches!(state, rutis_loader::edit::InstanceResult::Waiting)
+            && !rows.iter().any(|(id, _)| id == row)
+        {
+            return Err(NotReady(format!("{row}: {state:?}")));
+        }
+    }
+    settle(&rows, anchor).await
+}
+
+async fn settle(
+    rows: &[(String, FiberView)],
+    anchor: &Ctx,
+) -> std::result::Result<(), SessionInstanceError> {
+    let mut waiting: Vec<(&str, &FiberView, tokio::sync::watch::Receiver<Snapshot>)> = rows
         .iter()
         .map(|(row, view)| (row.as_str(), view, view.watch()))
         .collect();
@@ -431,14 +462,30 @@ mod tests {
         }
     }
 
+    async fn test_loader(root: &Ctx) -> rutis_loader::Loader {
+        let plugin = rutis_loader::LoaderPlugin::new(Modules::new(), Default::default());
+        let loader = plugin.handle();
+        let view = root.plugin(plugin);
+        wait_active(
+            root,
+            std::slice::from_ref(&view),
+            SETTLED,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        loader
+    }
+
     #[tokio::test]
     async fn deliver_stops_when_the_session_closes_or_any_row_fails() {
         let root = Ctx::root().unwrap();
+        let loader = test_loader(&root).await;
         let group = root.plugin(Ready);
         let (row, gate) = held(&root).await;
         let created = instance(&group, &row);
         let closing = CancellationToken::new();
-        let mut delivery = Box::pin(deliver(LONG, &closing, &root, &created));
+        let mut delivery = Box::pin(deliver(&loader, LONG, &closing, &root, &created));
         assert!(delivery.as_mut().now_or_never().is_none(), "deliver waits");
         closing.cancel();
         let error = tokio::time::timeout(SETTLED, delivery)
@@ -460,7 +507,7 @@ mod tests {
         )
         .await
         .unwrap();
-        deliver(LONG, &closing, &root, &instance(&group, &active))
+        deliver(&loader, LONG, &closing, &root, &instance(&group, &active))
             .await
             .expect("an active group is delivered even while closing");
         let (a, a_gate) = held(&root).await;
@@ -477,7 +524,7 @@ mod tests {
             .expect("the failing row starts");
         let two = two_rows(&group, &a, &b);
         let closing = CancellationToken::new();
-        let mut delivery = Box::pin(deliver(LONG, &closing, &root, &two));
+        let mut delivery = Box::pin(deliver(&loader, LONG, &closing, &root, &two));
         assert!(delivery.as_mut().now_or_never().is_none(), "deliver waits");
         b_gate.notify_one();
         let error = tokio::time::timeout(SETTLED, delivery)
@@ -502,7 +549,7 @@ mod tests {
         .unwrap();
         let two = two_rows(&group, &a, &b);
         let closing = CancellationToken::new();
-        let mut delivery = Box::pin(deliver(LONG, &closing, &root, &two));
+        let mut delivery = Box::pin(deliver(&loader, LONG, &closing, &root, &two));
         assert!(delivery.as_mut().now_or_never().is_none(), "deliver waits");
         b.shutdown().await.unwrap();
         let error = tokio::time::timeout(SETTLED, delivery)
@@ -520,6 +567,7 @@ mod tests {
     #[tokio::test]
     async fn deliver_waits_while_a_row_restarts() {
         let root = Ctx::root().unwrap();
+        let loader = test_loader(&root).await;
         let group = root.plugin(Ready);
         let (a, a_gate) = held(&root).await;
         let b_gate = Arc::new(Notify::new());
@@ -535,7 +583,7 @@ mod tests {
             .expect("the row starts");
         let two = two_rows(&group, &a, &b);
         let closing = CancellationToken::new();
-        let mut delivery = Box::pin(deliver(LONG, &closing, &root, &two));
+        let mut delivery = Box::pin(deliver(&loader, LONG, &closing, &root, &two));
         assert!(delivery.as_mut().now_or_never().is_none(), "deliver waits");
         let restarting = tokio::spawn({
             let b = b.clone();
@@ -603,5 +651,117 @@ mod tests {
         })
         .await
         .expect("the dropped instance is shut down");
+    }
+
+    #[tokio::test]
+    async fn deliver_waits_for_group_activation_before_reading_rows() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct GroupGate;
+        struct RowPlugin {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            loaded: Arc<AtomicBool>,
+        }
+        impl Plugin for RowPlugin {
+            type Deps = ();
+            fn name(&self) -> &str {
+                "ExtRow"
+            }
+            async fn apply(&self, _: &Ctx, (): Self::Deps) -> rutis::Result {
+                self.started.notify_one();
+                self.release.notified().await;
+                self.loaded.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let root = Ctx::root().unwrap();
+        let mut catalog = rutis_loader::ServiceCatalog::default();
+        catalog.register::<GroupGate>("groupGate");
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let loaded = Arc::new(AtomicBool::new(false));
+        let mut builtins = Modules::new();
+        builtins
+            .builtins
+            .register_with::<serde_json::Value, _, _>("ExtRow", {
+                let (started, release, loaded) = (started.clone(), release.clone(), loaded.clone());
+                move |_, _| {
+                    Ok(RowPlugin {
+                        started: started.clone(),
+                        release: release.clone(),
+                        loaded: loaded.clone(),
+                    })
+                }
+            });
+        let plugin = rutis_loader::LoaderPlugin::new(
+            builtins,
+            rutis_loader::LoaderOptions {
+                catalog,
+                ..Default::default()
+            },
+        );
+        let loader = plugin.handle();
+        let view = root.plugin(plugin);
+        wait_active(
+            &root,
+            std::slice::from_ref(&view),
+            SETTLED,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        let patches: Vec<rutis_loader::Patch> = serde_json::from_value(serde_json::json!([{
+            "insert": [{
+                "id": "Ext",
+                "group": true,
+                "instanced": true,
+                "inject": ["groupGate"],
+                "config": [{ "id": "ExtRow", "name": "ExtRow" }]
+            }]
+        }]))
+        .unwrap();
+        loader
+            .reconcile(vec![rutis_loader::Layer::new("test", patches)], None)
+            .await
+            .unwrap();
+
+        let created = loader.create_instance(&root, "Ext").await.unwrap();
+        assert!(
+            created.rows.is_empty(),
+            "the group has not activated yet so created.rows is empty"
+        );
+        let closing = CancellationToken::new();
+        let unmet =
+            tokio::time::timeout(SETTLED, deliver(&loader, LONG, &closing, &root, &created))
+                .await
+                .expect("an unmet group dependency fails immediately")
+                .expect_err("groupGate is not provided yet");
+        assert!(
+            matches!(unmet, SessionInstanceError::NotReady(_)),
+            "{unmet:?}"
+        );
+
+        root.provide(GroupGate).unwrap();
+        let mut delivery = Box::pin(deliver(&loader, LONG, &closing, &root, &created));
+        assert!(
+            delivery.as_mut().now_or_never().is_none(),
+            "deliver must wait for group activation and its spawned row"
+        );
+        tokio::time::timeout(SETTLED, started.notified())
+            .await
+            .expect("ExtRow starts once the group activates");
+        assert!(
+            delivery.as_mut().now_or_never().is_none(),
+            "deliver must wait while ExtRow is loading"
+        );
+        release.notify_one();
+        tokio::time::timeout(SETTLED, delivery)
+            .await
+            .expect("deliver finishes after ExtRow activates")
+            .unwrap();
+        assert!(loaded.load(Ordering::SeqCst), "ExtRow finished loading");
+        root.shutdown().await.unwrap();
     }
 }
