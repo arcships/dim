@@ -276,6 +276,20 @@ pub(crate) async fn permission(rpc: &Rpc, id: &str, branch: &str) -> Result<Poli
 }
 
 impl Config {
+    pub(crate) async fn session_methods(rpc: &Rpc, id: &str) -> Result<HashSet<String>, Error> {
+        if !rpc.supports("session.methods") {
+            return Ok(HashSet::new());
+        }
+        let methods: dim_client::wire::MethodTable = rpc
+            .typed("session.methods", json!({"sessionId":id}))
+            .await?;
+        Ok(methods
+            .methods
+            .into_iter()
+            .map(|method| method.name)
+            .collect())
+    }
+
     pub(crate) async fn read(
         rpc: &Rpc,
         id: &str,
@@ -284,18 +298,9 @@ impl Config {
     ) -> Result<Self, Error> {
         let mut config = Self {
             model,
+            methods: Self::session_methods(rpc, id).await?,
             ..Self::default()
         };
-        if rpc.supports("session.methods") {
-            let methods: dim_client::wire::MethodTable = rpc
-                .typed("session.methods", json!({"sessionId":id}))
-                .await?;
-            config.methods = methods
-                .methods
-                .into_iter()
-                .map(|method| method.name)
-                .collect();
-        }
         config.methods.extend(
             [
                 "session.permission.get",

@@ -789,6 +789,7 @@ fn history(updates: &[Value]) -> &[Value] {
                 | "agent_thought"
                 | "agent_thought_chunk"
                 | "tool_call_update"
+                | "terminal_update"
                 | "compaction_update"
         )
     )));
@@ -1280,16 +1281,29 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     reader
         .updates
         .retain(|u| u["sessionUpdate"] != "session_info_update");
-    let [tool, state] = reader.updates.as_slice() else {
+    let [terminal, tool, state] = reader.updates.as_slice() else {
         panic!("unexpected updates: {:?}", reader.updates);
     };
+    assert_eq!(terminal["sessionUpdate"], "terminal_update");
+    let terminal_id = terminal["terminalId"].clone();
+    assert!(terminal_id.is_string());
+    assert_eq!(terminal["command"], "mkfifo gate && cat gate");
+    assert!(terminal.get("output").is_none());
+    assert!(terminal.get("exitStatus").is_none());
     assert_eq!(tool["sessionUpdate"], "tool_call_update");
     assert_eq!(tool["status"], "in_progress");
     assert_eq!(tool["name"], "exec");
     assert_eq!(tool["rawInput"]["runInBackground"], true);
+    assert_eq!(
+        tool["content"].as_array().unwrap().last().unwrap(),
+        &json!({"type":"terminal","terminalId":terminal_id})
+    );
     assert_eq!(state["sessionUpdate"], "state_update");
     assert_eq!(state["state"], "running");
-    assert_eq!(state["background"][0]["toolCallId"], tool["toolCallId"]);
+    assert_eq!(
+        state["background"],
+        json!([{"type":"terminal","terminalId":terminal_id}])
+    );
     let tool_id = tool["toolCallId"].clone();
     reader.finish().await;
     peer.ok("session/resume", replay.clone()).await;
@@ -1329,15 +1343,29 @@ async fn close_preserves_shared_commands_and_only_stops_the_callers_turn() {
     peer.ok("session/resume", replay.clone()).await;
     peer.updates.clear();
     peer.ok("session/close", id.clone()).await;
+    let exit = peer
+        .updates
+        .iter()
+        .position(|u| {
+            u["sessionUpdate"] == "terminal_update"
+                && u["terminalId"] == terminal_id
+                && u["exitStatus"].is_object()
+        })
+        .unwrap_or_else(|| panic!("missing terminal exit: {:?}", peer.updates));
+    let idle = peer
+        .updates
+        .iter()
+        .position(|u| {
+            u["sessionUpdate"] == "state_update"
+                && u["state"] == "idle"
+                && u["background"] == json!([])
+        })
+        .unwrap_or_else(|| panic!("missing empty idle state: {:?}", peer.updates));
+    assert!(exit < idle, "{:?}", peer.updates);
     assert!(
         peer.updates
             .iter()
             .any(|u| u["toolCallId"] == tool_id && u["status"] == "cancelled")
-    );
-    assert!(
-        peer.updates
-            .iter()
-            .any(|u| u["state"] == "idle" && u["background"] == json!([]))
     );
     assert_eq!(
         native.rpc("session.exec.pending", target).await["result"]["tasks"],

@@ -101,8 +101,11 @@ fn key(value: &Value) -> String {
             }
         )
     } else {
-        format!("notification:{}", value["method"])
+        notification_key(&value["method"])
     }
+}
+fn notification_key(method: &Value) -> String {
+    format!("notification:{method}")
 }
 impl Outbox {
     pub(crate) fn history(&self) -> Self {
@@ -221,6 +224,50 @@ impl Outbox {
             self.flushed.notify_waiters();
         }
     }
+    pub(crate) fn preview(
+        &self,
+        cx: &ConnectionTo<Client>,
+        updates: Vec<Value>,
+    ) -> Result<bool, Error> {
+        #[derive(serde::Serialize)]
+        struct Notification<'a> {
+            jsonrpc: &'static str,
+            method: &'static str,
+            params: &'a Value,
+        }
+        let method = "session/update";
+        let mut frames = Vec::new();
+        let mut bytes = 0;
+        for params in updates {
+            let frame = Notification {
+                jsonrpc: "2.0",
+                method,
+                params: &params,
+            };
+            let size = serde_json::to_vec(&frame)
+                .map_err(|_| Error::internal_error())?
+                .len()
+                + 1;
+            bytes += size;
+            frames.push((size, UntypedMessage::new(method, params)?));
+        }
+        let mut pending = self.pending.lock().unwrap();
+        let shared = &mut pending.bytes[Budget::Shared as usize];
+        if *shared + bytes > crate::gateway::PREVIEW_BYTES || self.failed.is_cancelled() {
+            return Ok(false);
+        }
+        *shared += bytes;
+        let queue = pending
+            .frames
+            .entry(notification_key(&Value::from(method)))
+            .or_default();
+        for (size, frame) in frames {
+            queue.push_back((Budget::Shared, size));
+            cx.send_notification(frame)?;
+        }
+        Ok(true)
+    }
+
     pub(crate) fn notify(
         &self,
         cx: &ConnectionTo<Client>,
