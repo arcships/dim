@@ -54,19 +54,15 @@ fn selection(model_id: &str, vision: bool) -> ModelSelection {
 
 const HISTORY_BODY_LIMIT: usize = 512 * 1024;
 const HISTORY_CALLS: [(&str, &str); 2] =
-    [("read-first", "first.gif"), ("read-second", "second.gif")];
+    [("read-first", "first.png"), ("read-second", "second.png")];
 
 fn history_image(seed: u8) -> Vec<u8> {
-    const GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00";
-    const COMMENT_EXTENSION: [u8; 2] = [0x21, 0xfe];
-    const TRAILER: u8 = 0x3b;
-    let mut image = GIF.to_vec();
-    image.extend(COMMENT_EXTENSION);
-    for _ in 0..80 {
-        image.push(255);
-        image.extend([seed; 255]);
-    }
-    image.extend([0, TRAILER]);
+    let mut image = solid_rgb_png(1, 1, [seed, seed.wrapping_mul(3), seed.wrapping_mul(7)]);
+    let iend = image.split_off(image.len() - 12);
+    let mut data = b"Comment\0".to_vec();
+    data.extend([seed; 20 * 1024]);
+    png_chunk(&mut image, b"tEXt", &data);
+    image.extend_from_slice(&iend);
     image
 }
 
@@ -283,7 +279,7 @@ async fn accumulated_user_and_read_images_follow_model_routing() {
                 source: ImageSource {
                     file_id: None,
                     source_type: ImageSourceType::Base64,
-                    media_type: "image/gif".into(),
+                    media_type: "image/png".into(),
                     data: Some(data.clone()),
                     url: None,
                 },
@@ -947,6 +943,48 @@ async fn all_three_image_decode_paths_share_process_decode_budget() {
     .await
     .expect("small store_result does not wait behind large images")
     .unwrap();
+    let mut still_gif_tool_result = ToolResult {
+        content: ToolContent::Blocks(vec![ToolContentBlock::Image {
+            source: ImageSource {
+                source_type: ImageSourceType::Base64,
+                media_type: "image/gif".into(),
+                data: Some("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7".into()),
+                url: None,
+                file_id: None,
+            },
+        }]),
+        ..Default::default()
+    };
+    dim_agent_capabilities::file_storage::session_files::store_result(
+        &session_files,
+        &session_a_id,
+        &mut still_gif_tool_result,
+        &server_budget,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let ToolContent::Blocks(ref still_blocks) = still_gif_tool_result.content else {
+        panic!("expected image block");
+    };
+    let ToolContentBlock::Image {
+        source: still_source,
+    } = &still_blocks[0]
+    else {
+        panic!("expected image block");
+    };
+    assert_eq!(still_source.source_type, ImageSourceType::File);
+    assert_eq!(still_source.media_type, "image/png");
+    let stored_still_png = AsRef::<dyn SessionFilesService>::as_ref(&*session_files)
+        .read(
+            session_a_id.clone(),
+            still_source.file_id.clone().unwrap(),
+            0,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(stored_still_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     drop(held);
 

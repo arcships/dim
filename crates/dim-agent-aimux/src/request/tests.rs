@@ -906,8 +906,8 @@ async fn an_unsupported_image_reaches_native_xai_as_its_reference() {
         let wire = body.to_string();
         assert!(wire.contains("image/png"), "{kind:?}: {body}");
         assert!(
-            !wire.contains("image/webp"),
-            "no WebP reaches the {kind:?} wire: {body}"
+            wire.contains("image/webp"),
+            "WebP reaches the {kind:?} wire as pixels: {body}"
         );
         assert!(
             !wire.contains("image/gif"),
@@ -915,8 +915,8 @@ async fn an_unsupported_image_reaches_native_xai_as_its_reference() {
         );
         assert_eq!(
             wire.matches("img:").count(),
-            2,
-            "both unsupported images reach the {kind:?} wire as references: {body}"
+            1,
+            "the GIF reaches the {kind:?} wire as its reference: {body}"
         );
     }
 }
@@ -972,8 +972,8 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
     let wire = body.to_string();
     assert!(wire.contains("image/png"), "{body}");
     assert!(
-        !wire.contains("image/webp"),
-        "no WebP reaches the wire: {body}"
+        wire.contains("image/webp"),
+        "WebP reaches the wire as pixels: {body}"
     );
     assert!(
         !wire.contains("image/gif"),
@@ -981,8 +981,8 @@ async fn a_compatible_xai_request_turns_an_unsupported_image_into_its_reference(
     );
     assert_eq!(
         wire.matches("img:").count(),
-        2,
-        "both unsupported images reach the wire as references: {body}"
+        1,
+        "the GIF reaches the wire as its reference: {body}"
     );
 }
 

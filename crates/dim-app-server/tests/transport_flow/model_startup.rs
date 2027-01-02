@@ -1767,25 +1767,40 @@ async fn a_temporary_route_on_the_builtin_xai_takes_only_the_native_xai_image_fo
         json!("xai"),
         "the temporary route is the execution identity: {selected}"
     );
-    let mut images = Vec::new();
-    for (name, data) in [("route.png", png), ("route.gif", gif)] {
-        let path = home.join(name);
-        std::fs::write(
-            &path,
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .unwrap(),
+    let png_path = home.join("route.png");
+    std::fs::write(
+        &png_path,
+        base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .unwrap(),
+    )
+    .unwrap();
+    let imported = client
+        .rpc(
+            "attachment.import",
+            json!({"sessionId":sid,"path":png_path,"image":true}),
         )
-        .unwrap();
-        let imported = client
-            .rpc(
-                "attachment.import",
-                json!({"sessionId":sid,"path":path,"image":true}),
-            )
-            .await;
-        assert_ok(&imported);
-        images.push(imported["result"]["image"].clone());
-    }
+        .await;
+    assert_ok(&imported);
+    let legacy_gif = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(
+        &*server
+            .service::<dim_agent_capabilities::host::SessionFiles>()
+            .unwrap(),
+    )
+    .put(
+        sid.clone(),
+        "route.gif".into(),
+        base64::engine::general_purpose::STANDARD
+            .decode(gif)
+            .unwrap(),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let images = [
+        imported["result"]["image"].clone(),
+        json!({"type":"file","fileId":legacy_gif.file_id,"mediaType":"image/gif"}),
+    ];
     assert_ok(
         &client
             .rpc(
