@@ -1,4 +1,6 @@
 mod close;
+mod exec_output;
+pub(crate) use exec_output::PREVIEW_BYTES;
 mod fork;
 mod history_tools;
 mod prompts;
@@ -862,6 +864,7 @@ enum Removal {
 
 #[derive(Default)]
 struct Session {
+    samples: exec_output::Samples,
     followers: Option<HashMap<String, resume::Follower>>,
     v2: prompts::State,
     turn_ids: bool,
@@ -4185,6 +4188,9 @@ impl Gateway {
                                 }
                             }
                         }
+                        if !resume && !replay {
+                            session.projection.commands.clear();
+                        }
                         for input in prepared.inputs {
                             if self.protocol == ProtocolVersion::V1 {
                                 session
@@ -7254,8 +7260,10 @@ impl Gateway {
         let work_stop = self.work_stop.clone();
         let outbox = self.outbox.clone();
         let run = async {
+            let mut previews = exec_output::Sampler::new();
             loop {
                 self.follow_children();
+                previews.synchronize(&mut self);
                 tokio::select! {
                     message = incoming.recv() => match message {
                         Some(Incoming::Request(request, reply)) => {
@@ -7292,6 +7300,12 @@ impl Gateway {
                         None => return Ok(()),
                     },
                     message = native.recv() => self.handle_native(message).await?,
+                    sample = previews.next() => {
+                        for message in native.pending() {
+                            self.handle_native(Some(message)).await?;
+                        }
+                        previews.apply(&mut self, sample)?;
+                    }
                 }
             }
         };

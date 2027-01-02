@@ -67,6 +67,7 @@ pub(crate) struct Projection {
     texts: HashMap<String, TextCursor>,
     thoughts: HashMap<String, TextCursor>,
     calls: HashMap<String, Call>,
+    pub(crate) commands: HashMap<String, Option<String>>,
     compactions: HashMap<u64, CompactionTrigger>,
     closed_requests: HashSet<String>,
 }
@@ -686,6 +687,7 @@ impl Projection {
     pub(crate) fn enter_branch(&mut self, branch: impl Into<String>) {
         self.discard_preview();
         self.tracked_request = None;
+        self.commands.clear();
         self.branch = branch.into();
         self.turn = None;
         self.compactions.clear();
@@ -760,6 +762,7 @@ impl Projection {
         task: &dim_agent_types::PendingExec,
     ) -> acp::SessionUpdate {
         let id = json!(["background", task.task_id]).to_string();
+        self.commands.insert(id.clone(), Some(task.task_id.clone()));
         let mut messages = Messages::default();
         self.tool(
             id,
@@ -794,6 +797,9 @@ impl Projection {
         fields: ToolFields,
         messages: &mut Messages,
     ) {
+        if matches!(tool.name, "exec" | "execute") && tool.mcp.is_none() && input.is_object() {
+            self.commands.insert(id.clone(), None);
+        }
         let presentation = presentation(&self.cwd, tool.name, &input, tool.mcp);
         let meta = messages.meta(fields.lody);
         let announced = self
@@ -994,6 +1000,7 @@ impl Projection {
             EventContent::ToolResult(data) => {
                 for call in &data.results {
                     let id = tool_id(&self.branch, &data.request_id, &call.call_id);
+                    self.commands.remove(&id);
                     if !self.calls.contains_key(&id) {
                         self.tool(
                             id.clone(),
@@ -1024,6 +1031,7 @@ impl Projection {
             }
             EventContent::ToolCompleted(data) => {
                 let id = tool_id(&self.branch, &data.request_id, &data.call_id);
+                self.commands.remove(&id);
                 Self::tool_update(
                     id.clone(),
                     acp::ToolCallStatus::InProgress,
@@ -1033,6 +1041,9 @@ impl Projection {
             }
             EventContent::ExecStarted(data) => {
                 let id = json!(["background", data.task_id]).to_string();
+                self.commands
+                    .remove(&tool_id(&self.branch, &data.request_id, &data.call_id));
+                self.commands.insert(id.clone(), Some(data.task_id.clone()));
                 self.tool(
                     id.clone(),
                     ToolIdentity::new(&data.description, None),
@@ -1044,6 +1055,7 @@ impl Projection {
             }
             EventContent::ExecEnded(data) => {
                 let id = json!(["background", data.task_id]).to_string();
+                self.commands.remove(&id);
                 let (status, state) = if matches!(data.status, ExecStatus::Completed) {
                     (acp::ToolCallStatus::Completed, "completed")
                 } else {
@@ -1200,7 +1212,10 @@ impl Projection {
                     );
                 }
             }
-            EventContent::TurnEnd(_) => self.turn = None,
+            EventContent::TurnEnd(_) => {
+                self.commands.retain(|_, task| task.is_some());
+                self.turn = None;
+            }
             _ => {}
         }
         self.through = event.sequence;

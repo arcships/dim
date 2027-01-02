@@ -819,10 +819,11 @@ impl Session {
         self.snapshot(None)
     }
     pub(in crate::gateway) fn background(&self) -> Vec<v2::BackgroundWork> {
-        let mut background = self
-            .v2
-            .tools
-            .background(&self.projection.branch, &self.v2.delivery.shown);
+        let mut background = self.v2.tools.background(
+            &self.projection.branch,
+            &self.v2.delivery.shown,
+            exec_output::supported(&self.config.methods),
+        );
         background.extend(self.v2.subagents.background());
         background
     }
