@@ -107,6 +107,7 @@ impl Declarations {
 #[derive(Default)]
 pub(crate) struct Controls {
     pub configuration: SessionConfigExpectation,
+    pub fast: Option<bool>,
     pub fork_turn: Option<String>,
     pub goal: Option<Action>,
 }
@@ -278,7 +279,7 @@ pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Contr
         if let Some(key) = startup
             .config_option_values
             .keys()
-            .find(|key| !matches!(key.as_str(), "model" | "mode" | "effort"))
+            .find(|key| !matches!(key.as_str(), "model" | "mode" | "effort" | "fast"))
         {
             return Err(unsupported(&format!(
                 "sessionConfig.configOptionValues.{key}"
@@ -316,6 +317,13 @@ pub(crate) fn controls(method: &str, value: &Value, goals: bool) -> Result<Contr
             Some(OptionValue::Text(effort)) if !effort.trim().is_empty() => {
                 Some(PreferenceUpdate::Value(effort.clone()))
             }
+            Some(_) => return Err(Error::invalid_params()),
+            None => None,
+        };
+        controls.fast = match startup.config_option_values.get("fast") {
+            Some(OptionValue::Boolean(value)) => Some(*value),
+            Some(OptionValue::Text(value)) if value == "on" => Some(true),
+            Some(OptionValue::Text(value)) if value == "off" => Some(false),
             Some(_) => return Err(Error::invalid_params()),
             None => None,
         };

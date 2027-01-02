@@ -5,6 +5,8 @@ use tokio::sync::oneshot;
 
 #[path = "acp_v2/directories.rs"]
 mod directories;
+#[path = "acp_v2/fast_mode.rs"]
+mod fast_mode;
 #[path = "acp_v2/tool_live.rs"]
 mod tool_live;
 #[path = "acp_v2/usage.rs"]
@@ -1272,7 +1274,9 @@ async fn fixed_model_options_apply_only_mode_on_create_resume_and_fork() {
     assert_eq!(preview["configOptions"], opened["configOptions"]);
     let options = json!([
         {"configId":"model","type":"id","value":"missing/model"},
-        {"configId":"effort","type":"id","value":"high"}, mode
+        {"configId":"effort","type":"id","value":"high"},
+        {"configId":"fast","type":"boolean","value":true},
+        mode
     ]);
     let id = &opened["sessionId"];
     let original = native

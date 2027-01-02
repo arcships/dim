@@ -1366,12 +1366,15 @@ async fn configure(
 ) -> Result<Config, Error> {
     let mut config = branch_config(rpc, id, branch, Some(attached)).await?;
     for option in options {
-        if let Some(value) = option.value.as_id() {
-            match step(
-                config
-                    .clone()
-                    .set(rpc, id, branch, &option.config_id.0, &value.0, true),
-            )
+        if let Some(value) = crate::config::ConfigValue::from_v2(&option.value) {
+            match step(config.clone().set(
+                rpc,
+                id,
+                branch,
+                &option.config_id.0,
+                &value,
+                crate::config::ConfigFormat::V2,
+            ))
             .await
             {
                 Ok(updated) => config = updated.config,
@@ -4343,7 +4346,7 @@ impl Gateway {
                     found,
                     viewed,
                     fork_turn.as_deref(),
-                    None,
+                    ExpectedConfig::default(),
                     admission,
                     (&cwd, prompt, &roots),
                 )
