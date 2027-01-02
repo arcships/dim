@@ -999,10 +999,12 @@ impl App {
                 );
             }
             Update::ModelPolicy(update) => {
-                if let Some(Prompt::Models(panel)) = &mut self.prompt
-                    && let Some(notice) = panel.set_policy(update)
-                {
-                    self.set_notice(notice);
+                if let Some(Prompt::Models(panel)) = &mut self.prompt {
+                    let (notice, effect) = panel.set_policy(update);
+                    if let Some(notice) = notice {
+                        self.set_notice(notice);
+                    }
+                    self.apply_effect(effect);
                 }
             }
             Update::ShellProgress {

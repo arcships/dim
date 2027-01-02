@@ -4,6 +4,7 @@ use crate::model::session::{
     Area, EmptyProvider, EmptyReason, ModelItem, ModelList, ModelOutcome, ModelPolicyUpdate,
     NeedsLimitsProvider, SubagentModelPolicy,
 };
+use crate::ui::config::{ModelShortlistChange, contains_model_shortlist, resolve_model_shortlist};
 use crate::ui::i18n::{t, tf};
 use crate::ui::list_panel::{Event, Item, ListPanel};
 use crate::ui::prompts::Effect;
@@ -15,7 +16,11 @@ use crate::ui::theme::Palette;
 use crate::ui::theme::ansi::{Paint, fg, paint};
 use dim_agent_types::ModelId;
 
-const HINT: &str = "Enter select + default · ←/→ effort · Tab section · Esc clear/close";
+const HINT: &str = "Enter select + default · ←/→ effort · Ctrl+S shortlist · Tab · Esc";
+const SHORTLIST_HINT: &str =
+    "Enter select + default · ←/→ effort · Ctrl+S shortlist · Ctrl+L all/shortlist · Tab · Esc";
+const EMPTY_MODELS: &str = "No models available. Connect a provider first.";
+const EMPTY_SHORTLIST: &str = "No shortlisted models available. Ctrl+L shows all.";
 const POLICY_SECTION_HINT: &str = "Enter change · Tab section · Esc clear/close";
 const MANAGEMENT_SECTION_HINT: &str = "Enter manage · Tab section · Esc clear/close";
 const POLICY_HINT: &str = "Enter select · Esc back";
@@ -56,14 +61,17 @@ pub struct ModelsPanel {
     pages: Vec<ModelList>,
     refill: usize,
     requesting: bool,
+    shortlist: Vec<ModelId>,
+    show_all: bool,
 }
 
 impl ModelsPanel {
-    pub fn new() -> Self {
-        Self {
+    pub fn new(shortlist: Vec<ModelId>) -> Self {
+        let show_all = shortlist.is_empty();
+        let mut panel = Self {
             view: View::Models,
-            root: list(View::Models, Section::Model),
-            list: list(View::Models, Section::Model),
+            root: list(View::Models),
+            list: list(View::Models),
             section: Section::Model,
             listed: None,
             policy: None,
@@ -71,7 +79,68 @@ impl ModelsPanel {
             pages: Vec::new(),
             refill: 0,
             requesting: false,
+            shortlist,
+            show_all,
+        };
+        panel.sync_chrome();
+        panel
+    }
+
+    fn root_query(&self) -> &str {
+        if self.view == View::Models {
+            self.list.query()
+        } else {
+            self.root.query()
         }
+    }
+
+    fn showing_shortlist(&self) -> bool {
+        self.view == View::Models
+            && !self.shortlist.is_empty()
+            && !self.show_all
+            && self.list.query().is_empty()
+    }
+
+    fn resolving_shortlist(&self) -> bool {
+        !self.shortlist.is_empty()
+            && !self.show_all
+            && self.query().is_empty()
+            && self.root_query().is_empty()
+            && self.has_unresolved_shortlist()
+    }
+
+    fn resume_shortlist(&mut self) -> Effect {
+        if !self.resolving_shortlist() {
+            return Effect::None;
+        }
+        let Some(next) = self.next_page() else {
+            return Effect::None;
+        };
+        if self.showing_shortlist() && self.visible_models().is_empty() {
+            self.list.loading();
+        }
+        if self.requesting {
+            return Effect::None;
+        }
+        self.request(Some(next))
+    }
+
+    fn visible_models(&self) -> Vec<&ModelItem> {
+        if self.showing_shortlist() {
+            resolve_model_shortlist(&self.shortlist, self.models(), |model| {
+                (&model.provider_id, &model.model_id)
+            })
+        } else {
+            self.models().iter().collect()
+        }
+    }
+
+    fn has_unresolved_shortlist(&self) -> bool {
+        self.shortlist.iter().any(|wanted| {
+            !self.models().iter().any(|model| {
+                model.provider_id == wanted.provider_id && model.model_id == wanted.model_id
+            })
+        })
     }
 
     fn query(&self) -> &str {
@@ -105,9 +174,15 @@ impl ModelsPanel {
                 if after.is_none() || self.refill != 0 || self.models().is_empty() {
                     self.pages.clear();
                     self.set_models(Err(error.clone()));
+                    self.refill = 0;
+                    self.requesting = false;
+                } else {
+                    self.refill = 0;
+                    self.requesting = false;
+                    if self.showing_shortlist() && self.visible_models().is_empty() {
+                        self.rebuild(None);
+                    }
                 }
-                self.refill = 0;
-                self.requesting = false;
                 return Effect::Notice(error);
             }
         };
@@ -133,9 +208,9 @@ impl ModelsPanel {
         }
         self.set_models(Ok(combined));
         if let Some(next) = next
-            && empty
+            && (empty || self.resolving_shortlist())
         {
-            if self.models().is_empty() && matches!(self.view, View::Models | View::Fixed) {
+            if self.visible_models().is_empty() && matches!(self.view, View::Models | View::Fixed) {
                 self.list.loading();
             }
             return self.request(Some(next));
@@ -162,14 +237,15 @@ impl ModelsPanel {
         let manages = models.as_ref().is_ok_and(|list| list.manage);
         self.listed = Some(models);
         if self.view == View::Manage && !manages {
-            self.back_to_root(Section::Management);
+            let _ = self.return_to_root(Section::Management);
+            self.rebuild(None);
             return;
         }
         self.normalize_section();
         self.rebuild(None);
     }
 
-    pub fn set_policy(&mut self, update: ModelPolicyUpdate) -> Option<String> {
+    pub fn set_policy(&mut self, update: ModelPolicyUpdate) -> (Option<String>, Effect) {
         let saved = matches!(update, ModelPolicyUpdate::Read { saved: true, .. });
         let policy = self.policy.get_or_insert(Policy {
             revision: None,
@@ -197,12 +273,13 @@ impl ModelsPanel {
                 Some(tf("Subagent model policy: {error}", &[("error", &error)]))
             }
         };
-        if saved {
-            self.back_to_root(Section::Policy);
+        let effect = if saved {
+            self.back_to_root(Section::Policy)
         } else {
             self.rebuild(None);
-        }
-        notice
+            Effect::None
+        };
+        (notice, effect)
     }
 
     fn current(&self) -> Option<&SubagentModelPolicy> {
@@ -214,7 +291,7 @@ impl ModelsPanel {
             std::mem::swap(&mut self.list, &mut self.root);
         }
         self.view = view;
-        self.list = list(view, self.section);
+        self.list = list(view);
         if matches!(view, View::Models | View::Fixed)
             && let Some(Ok(page)) = &self.listed
         {
@@ -223,15 +300,27 @@ impl ModelsPanel {
         self.rebuild(preselect);
     }
 
-    fn back_to_root(&mut self, section: Section) {
+    fn return_to_root(&mut self, section: Section) -> bool {
+        let reload = self.view == View::Fixed && self.list.query() != self.root.query();
         if self.view != View::Models {
             std::mem::swap(&mut self.list, &mut self.root);
             self.view = View::Models;
         }
         self.section = section;
         self.normalize_section();
-        self.sync_hint();
+        self.sync_chrome();
+        reload
+    }
+
+    fn back_to_root(&mut self, section: Section) -> Effect {
+        if self.return_to_root(section) {
+            self.pages.clear();
+            self.refill = 0;
+            self.list.loading();
+            return self.request(None);
+        }
         self.rebuild(None);
+        self.resume_shortlist()
     }
 
     fn rebuild(&mut self, preselect: Option<&str>) {
@@ -264,11 +353,32 @@ impl ModelsPanel {
             View::Policy => Some(Ok(self.policy_rows(mode))),
             View::Models | View::Fixed => self.listed.as_ref().map(|listed| {
                 listed.as_ref().map_err(Clone::clone).map(|list| {
+                    let visible: Vec<&ModelItem> = if self.showing_shortlist() {
+                        resolve_model_shortlist(&self.shortlist, &list.models, |model| {
+                            (&model.provider_id, &model.model_id)
+                        })
+                    } else {
+                        list.models.iter().collect()
+                    };
+                    let focus = focus
+                        .as_deref()
+                        .filter(|wanted| {
+                            visible
+                                .iter()
+                                .any(|model| key(&model.provider_id, &model.model_id) == *wanted)
+                        })
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            visible
+                                .first()
+                                .map(|model| key(&model.provider_id, &model.model_id))
+                        });
                     model_rows(
-                        &list.models,
+                        &visible,
                         marked.as_deref(),
                         if effort { focus.as_deref() } else { None },
                         if effort { Some(&self.chosen) } else { None },
+                        if effort { Some(&self.shortlist) } else { None },
                     )
                 })
             }),
@@ -280,6 +390,15 @@ impl ModelsPanel {
         if let Some(items) = items {
             let preselect = preselect.or(selected.as_deref()).or(marked.as_deref());
             self.list.set_items(items, preselect);
+            if self.showing_shortlist() && self.requesting {
+                let stale = matches!(&self.listed, Some(Ok(list)) if list.query != self.query());
+                if stale
+                    || (self.visible_models().is_empty()
+                        && (self.pages.is_empty() || self.next_page().is_some()))
+                {
+                    self.list.loading();
+                }
+            }
         }
     }
 
@@ -345,10 +464,30 @@ impl ModelsPanel {
         }
     }
 
-    fn sync_hint(&mut self) {
-        if self.view == View::Models {
-            self.list.set_hint(t(hint(self.section)).to_owned());
+    fn sync_chrome(&mut self) {
+        if self.view != View::Models {
+            return;
         }
+        let title = if self.shortlist.is_empty() {
+            t("Models")
+        } else if self.showing_shortlist() {
+            t("Models · Shortlist")
+        } else {
+            t("Models · All")
+        };
+        self.list.set_title(title);
+        if self.showing_shortlist() {
+            self.list.set_empty_text(EMPTY_SHORTLIST);
+        } else {
+            self.list.set_empty_text(EMPTY_MODELS);
+        }
+        let hint = match self.section {
+            Section::Model if self.shortlist.is_empty() => t(HINT),
+            Section::Model => t(SHORTLIST_HINT),
+            Section::Policy => t(POLICY_SECTION_HINT),
+            Section::Management => t(MANAGEMENT_SECTION_HINT),
+        };
+        self.list.set_hint(hint.to_owned());
     }
 
     fn focus_next(&mut self, forward: bool) {
@@ -363,7 +502,7 @@ impl ModelsPanel {
             (at + sections.len() - 1) % sections.len()
         };
         self.section = sections[next];
-        self.sync_hint();
+        self.sync_chrome();
     }
 
     fn selected_model(&self) -> Option<&ModelItem> {
@@ -594,9 +733,9 @@ impl ModelsPanel {
     pub fn paste(&mut self, text: &str) -> Effect {
         if self.view == View::Models {
             self.section = Section::Model;
-            self.sync_hint();
         }
         self.list.paste(text);
+        self.sync_chrome();
         if !matches!(self.view, View::Models | View::Fixed) {
             return Effect::None;
         }
@@ -632,6 +771,12 @@ impl ModelsPanel {
                 KeyCode::Left | KeyCode::Right if key.mods.0 == 0 => {
                     return self.cycle(key.code == KeyCode::Right);
                 }
+                KeyCode::Char('s') if key.mods.contains(Modifiers::CTRL) => {
+                    return self.toggle_shortlist();
+                }
+                KeyCode::Char('l') if key.mods.contains(Modifiers::CTRL) => {
+                    return self.toggle_shortlist_view();
+                }
                 KeyCode::Char('x') if key.mods.contains(Modifiers::CTRL) => {
                     return self.clear_preferences();
                 }
@@ -641,11 +786,12 @@ impl ModelsPanel {
         let before = self.list.selected_id();
         let query = self.list.query().to_owned();
         let models_view = matches!(self.view, View::Models | View::Fixed);
+        let paginate = models_view && !self.showing_shortlist();
         let moved_down = matches!(
             key.code,
             KeyCode::Down | KeyCode::PageDown | KeyCode::End | KeyCode::Tab
         );
-        if models_view
+        if paginate
             && matches!(key.code, KeyCode::Down | KeyCode::Tab)
             && self.list.at_last()
             && let Some(next) = self.next_page()
@@ -656,11 +802,11 @@ impl ModelsPanel {
                 self.request(Some(next))
             };
         }
-        let wrapped_up = models_view
-            && matches!(key.code, KeyCode::Up | KeyCode::BackTab)
-            && self.list.at_first();
+        let wrapped_up =
+            paginate && matches!(key.code, KeyCode::Up | KeyCode::BackTab) && self.list.at_first();
         let event = self.list.handle_key(key);
         if matches!(self.view, View::Models | View::Fixed) && query != self.list.query() {
+            self.sync_chrome();
             return self.search();
         }
         if self.view == View::Models
@@ -670,7 +816,7 @@ impl ModelsPanel {
         {
             self.rebuild(None);
         }
-        if models_view
+        if paginate
             && !self.requesting
             && (wrapped_up || moved_down)
             && self.list.near_end()
@@ -685,10 +831,7 @@ impl ModelsPanel {
         match (self.view, event) {
             (_, Event::None | Event::Refresh) => Effect::None,
             (View::Models, Event::Close) => Effect::Close,
-            (View::Policy, Event::Close) => {
-                self.back_to_root(Section::Policy);
-                Effect::None
-            }
+            (View::Policy, Event::Close) => self.back_to_root(Section::Policy),
             (View::Fixed, Event::Close) => {
                 let changed = self.list.query() != self.root.query();
                 self.open_child(View::Policy, Some(FIXED));
@@ -697,13 +840,10 @@ impl ModelsPanel {
                     self.refill = 0;
                     self.request(None)
                 } else {
-                    Effect::None
+                    self.resume_shortlist()
                 }
             }
-            (View::Manage, Event::Close) => {
-                self.back_to_root(Section::Management);
-                Effect::None
-            }
+            (View::Manage, Event::Close) => self.back_to_root(Section::Management),
             (View::Policy, Event::Pick { id, .. }) if id == FIXED => {
                 self.open_child(View::Fixed, None);
                 Effect::None
@@ -739,6 +879,78 @@ impl ModelsPanel {
                 None => Effect::None,
             },
         }
+    }
+
+    fn toggle_shortlist(&self) -> Effect {
+        let Some(model) = self.selected_model() else {
+            return Effect::None;
+        };
+        let target = ModelId {
+            provider_id: model.provider_id.clone(),
+            model_id: model.model_id.clone(),
+        };
+        let change =
+            if contains_model_shortlist(&self.shortlist, &target.provider_id, &target.model_id) {
+                ModelShortlistChange::Remove(target)
+            } else {
+                ModelShortlistChange::Add(target)
+            };
+        Effect::UpdateModelShortlist(change)
+    }
+
+    pub fn apply_shortlist(
+        &mut self,
+        shortlist: Vec<ModelId>,
+        change: &ModelShortlistChange,
+    ) -> Effect {
+        let target = match change {
+            ModelShortlistChange::Add(target) | ModelShortlistChange::Remove(target) => target,
+        };
+        let selected_key = key(&target.provider_id, &target.model_id);
+        let neighbor = if self.showing_shortlist() {
+            let visible = self.visible_models();
+            visible
+                .iter()
+                .position(|item| key(&item.provider_id, &item.model_id) == selected_key)
+                .and_then(|at| {
+                    visible
+                        .get(at + 1)
+                        .or_else(|| at.checked_sub(1).and_then(|prev| visible.get(prev)))
+                        .map(|item| key(&item.provider_id, &item.model_id))
+                })
+        } else {
+            None
+        };
+        self.shortlist = shortlist;
+        if self.shortlist.is_empty() {
+            self.show_all = true;
+        }
+        self.sync_chrome();
+        let preselect =
+            if matches!(change, ModelShortlistChange::Remove(_)) && self.showing_shortlist() {
+                neighbor
+            } else {
+                Some(selected_key)
+            };
+        self.rebuild(preselect.as_deref());
+        self.resume_shortlist()
+    }
+
+    fn toggle_shortlist_view(&mut self) -> Effect {
+        if self.shortlist.is_empty() {
+            return Effect::None;
+        }
+        if !self.list.query().is_empty() {
+            self.list.clear_filter();
+            self.show_all = false;
+            self.sync_chrome();
+            return self.search();
+        }
+        let selected = self.list.selected_id();
+        self.show_all = !self.show_all;
+        self.sync_chrome();
+        self.rebuild(selected.as_deref());
+        self.resume_shortlist()
     }
 
     fn clear_preferences(&mut self) -> Effect {
@@ -841,13 +1053,13 @@ impl ModelsPanel {
     }
 }
 
-fn list(view: View, section: Section) -> ListPanel {
+fn list(view: View) -> ListPanel {
     let models = |title, hint| {
         let mut panel = ListPanel::new(
             title,
             t(hint),
             "Loading models...",
-            "No models available. Connect a provider first.",
+            EMPTY_MODELS,
             "No matching models.",
             false,
         );
@@ -855,7 +1067,7 @@ fn list(view: View, section: Section) -> ListPanel {
         panel
     };
     match view {
-        View::Models => models("Models", hint(section))
+        View::Models => models("Models", HINT)
             .with_wrap()
             .with_lead(t(CONVERSATION)),
         View::Fixed => models("Fixed subagent model", POLICY_HINT).with_wrap(),
@@ -874,19 +1086,12 @@ fn list(view: View, section: Section) -> ListPanel {
     }
 }
 
-fn hint(section: Section) -> &'static str {
-    match section {
-        Section::Model => HINT,
-        Section::Policy => POLICY_SECTION_HINT,
-        Section::Management => MANAGEMENT_SECTION_HINT,
-    }
-}
-
 fn model_rows(
-    models: &[ModelItem],
+    models: &[&ModelItem],
     marked: Option<&str>,
     focus: Option<&str>,
     chosen: Option<&BTreeMap<String, String>>,
+    shortlist: Option<&[ModelId]>,
 ) -> Vec<Item> {
     models
         .iter()
@@ -912,6 +1117,15 @@ fn model_rows(
                     format!("ZDR  {}", row.detail)
                 };
                 row.search.push_str(" ZDR");
+            }
+            if shortlist.is_some_and(|list| {
+                contains_model_shortlist(list, &model.provider_id, &model.model_id)
+            }) {
+                row.detail = if row.detail.is_empty() {
+                    "★".to_owned()
+                } else {
+                    format!("{}  ★", row.detail)
+                };
             }
             row
         })
@@ -1282,7 +1496,7 @@ mod tests {
     }
 
     fn panel() -> ModelsPanel {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.set_models(Ok(ModelList {
             query: String::new(),
             next: None,
@@ -1299,7 +1513,7 @@ mod tests {
     }
 
     fn managed() -> ModelsPanel {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.set_models(Ok(ModelList {
             manage: true,
             models: vec![
@@ -1395,7 +1609,7 @@ mod tests {
 
     #[test]
     fn the_selected_models_summary_says_how_its_id_was_identified() {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         let outcome = |provider: &str, outcome| ModelItem {
             provider_id: provider.into(),
             provider_name: provider.into(),
@@ -1485,7 +1699,7 @@ mod tests {
 
     #[test]
     fn an_unfocused_row_that_offers_efforts_and_has_none_selected_says_so() {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.set_models(Ok(ModelList {
             query: String::new(),
             next: None,
@@ -1514,7 +1728,7 @@ mod tests {
 
     #[test]
     fn a_focused_row_that_offers_efforts_and_has_none_selected_brackets_it() {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.set_models(Ok(ModelList {
             query: String::new(),
             next: None,
@@ -1538,7 +1752,7 @@ mod tests {
 
     #[test]
     fn a_declared_default_effort_stands_in_for_the_placeholder() {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.set_models(Ok(ModelList {
             query: String::new(),
             next: None,
@@ -1562,7 +1776,7 @@ mod tests {
 
     #[test]
     fn the_filter_matches_a_models_id() {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         let mut models = item("siliconflow/glm-5.3", &[], None, None);
         models.display_name = "GLM-5.3 · SiliconFlow".into();
         let mut other = item("volcengine/glm-5.3", &[], None, None);
@@ -1645,7 +1859,7 @@ mod tests {
             provider_id: "dim".into(),
             model_id: "extra".into(),
         };
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.page(
             "",
             None,
@@ -1701,7 +1915,7 @@ mod tests {
             provider_id: "dim".into(),
             model_id: "extra".into(),
         };
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.page(
             "",
             None,
@@ -1727,7 +1941,7 @@ mod tests {
 
     #[test]
     fn arrows_keep_an_empty_or_single_model_list_valid() {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.set_models(Ok(ModelList::default()));
         for code in [KeyCode::Up, KeyCode::Down] {
             assert_eq!(panel.handle_key(key_of(code)), Effect::None);
@@ -2172,7 +2386,7 @@ mod tests {
 
     #[test]
     fn an_unmanaged_daemon_keeps_the_read_only_diagnostics() {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.set_models(Ok(ModelList {
             query: String::new(),
             next: None,
@@ -2249,7 +2463,7 @@ mod tests {
 
     #[test]
     fn a_short_dialog_keeps_every_section_and_the_summary() {
-        let mut panel = ModelsPanel::new();
+        let mut panel = ModelsPanel::new(Vec::new());
         panel.set_models(Ok(ModelList {
             manage: true,
             models: (1..=10)
@@ -2321,5 +2535,660 @@ mod tests {
         assert!(management.contains("Manage models"), "{management}");
         assert!(!management.contains("Agent choice"), "{management}");
         assert!(management.contains("Enter manage"), "{management}");
+    }
+
+    fn pair(provider_id: &str, model_id: &str) -> ModelId {
+        ModelId {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+        }
+    }
+
+    fn cross_provider_models() -> Vec<ModelItem> {
+        vec![
+            item_for(
+                "openai",
+                "OpenAI",
+                "gpt-5",
+                &["low", "high"],
+                None,
+                Some("low"),
+            ),
+            item_for("openrouter", "OpenRouter", "gpt-5", &[], None, None),
+            item_for(
+                "anthropic",
+                "Anthropic",
+                "claude-sonnet-4",
+                &["medium", "high"],
+                None,
+                Some("medium"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn shortlist_opens_in_user_order_and_distinguishes_same_model_id_across_providers() {
+        let shortlist = vec![
+            pair("anthropic", "claude-sonnet-4"),
+            pair("openrouter", "gpt-5"),
+        ];
+        let mut panel = ModelsPanel::new(shortlist);
+        panel.set_models(Ok(ModelList {
+            models: cross_provider_models(),
+            current: Some(("openai".into(), "gpt-5".into())),
+            ..Default::default()
+        }));
+
+        let screen = drawn(&panel);
+        assert!(screen.contains("Models · Shortlist"), "{screen}");
+        assert!(screen.contains("Ctrl+L all/shortlist"), "{screen}");
+        let anthropic_at = screen
+            .find("Anthropic / claude-sonnet-4")
+            .unwrap_or_else(|| panic!("{screen}"));
+        let openrouter_at = screen
+            .find("OpenRouter / gpt-5")
+            .unwrap_or_else(|| panic!("{screen}"));
+        assert!(
+            anthropic_at < openrouter_at,
+            "user-chosen order preserved: {screen}"
+        );
+        assert!(
+            !screen.contains("OpenAI / gpt-5"),
+            "same model_id on another provider is excluded: {screen}"
+        );
+        assert!(screen.contains("‹ medium ›  ★"), "{screen}");
+        assert_eq!(
+            panel.list.selected_id().as_deref(),
+            Some("anthropic::claude-sonnet-4")
+        );
+    }
+
+    #[test]
+    fn filtering_from_shortlist_searches_all_selectable_models_and_esc_returns() {
+        let mut panel = ModelsPanel::new(vec![pair("anthropic", "claude-sonnet-4")]);
+        let all = cross_provider_models();
+        panel.set_models(Ok(ModelList {
+            models: all.clone(),
+            ..Default::default()
+        }));
+        assert!(drawn(&panel).contains("Models · Shortlist"));
+        assert!(!drawn(&panel).contains("OpenAI / gpt-5"));
+
+        assert_eq!(
+            panel.paste("gpt-5"),
+            Effect::QueryModels {
+                query: "gpt-5".into(),
+                after: None
+            }
+        );
+        panel.set_models(Ok(ModelList {
+            query: "gpt-5".into(),
+            models: vec![all[0].clone(), all[1].clone()],
+            ..Default::default()
+        }));
+        let screen = drawn(&panel);
+        assert!(screen.contains("Models · All"), "{screen}");
+        assert!(screen.contains("OpenAI / gpt-5"), "{screen}");
+        assert!(screen.contains("OpenRouter / gpt-5"), "{screen}");
+
+        assert!(matches!(
+            panel.handle_key(key_of(KeyCode::Enter)),
+            Effect::SelectModel {
+                ref provider_id,
+                ref model_id,
+                ..
+            } if provider_id == "openai" && model_id == "gpt-5"
+        ));
+        assert_eq!(
+            panel.shortlist,
+            vec![pair("anthropic", "claude-sonnet-4")],
+            "selecting a non-shortlisted model never modifies shortlist"
+        );
+
+        assert_eq!(
+            panel.handle_key(key_of(KeyCode::Esc)),
+            Effect::QueryModels {
+                query: String::new(),
+                after: None
+            }
+        );
+        panel.set_models(Ok(ModelList {
+            models: all,
+            ..Default::default()
+        }));
+        let screen = drawn(&panel);
+        assert!(screen.contains("Models · Shortlist"), "{screen}");
+        assert!(screen.contains("Anthropic / claude-sonnet-4"), "{screen}");
+        assert!(!screen.contains("OpenAI / gpt-5"), "{screen}");
+    }
+
+    #[test]
+    fn ctrl_s_toggles_shortlist_and_ctrl_l_switches_shortlist_and_all() {
+        let mut panel = ModelsPanel::new(Vec::new());
+        panel.set_models(Ok(ModelList {
+            models: cross_provider_models(),
+            ..Default::default()
+        }));
+        assert!(drawn(&panel).contains("Models"));
+        assert!(!drawn(&panel).contains("Models · Shortlist"));
+        assert_eq!(
+            panel.handle_key(KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL)),
+            Effect::None
+        );
+
+        assert_eq!(panel.handle_key(key_of(KeyCode::Down)), Effect::None);
+        let add_openrouter = ModelShortlistChange::Add(pair("openrouter", "gpt-5"));
+        assert_eq!(
+            panel.handle_key(KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL)),
+            Effect::UpdateModelShortlist(add_openrouter.clone())
+        );
+        assert_eq!(
+            panel.apply_shortlist(vec![pair("openrouter", "gpt-5")], &add_openrouter),
+            Effect::None
+        );
+        let screen = drawn(&panel);
+        assert!(
+            screen.contains("Models · All"),
+            "building a shortlist from all stays in all view: {screen}"
+        );
+        assert!(screen.contains("OpenAI / gpt-5"), "{screen}");
+        assert!(
+            screen
+                .lines()
+                .find(|line| line.contains("OpenRouter / gpt-5"))
+                .unwrap()
+                .contains('★'),
+            "{screen}"
+        );
+
+        assert_eq!(panel.handle_key(key_of(KeyCode::Up)), Effect::None);
+        let add_openai = ModelShortlistChange::Add(pair("openai", "gpt-5"));
+        assert_eq!(
+            panel.handle_key(KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL)),
+            Effect::UpdateModelShortlist(add_openai.clone())
+        );
+        assert_eq!(
+            panel.apply_shortlist(
+                vec![pair("openrouter", "gpt-5"), pair("openai", "gpt-5")],
+                &add_openai
+            ),
+            Effect::None
+        );
+
+        assert_eq!(
+            panel.handle_key(KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL)),
+            Effect::None
+        );
+        let screen = drawn(&panel);
+        assert!(screen.contains("Models · Shortlist"), "{screen}");
+        assert!(!screen.contains("Anthropic / claude-sonnet-4"), "{screen}");
+        let openrouter_at = screen.find("OpenRouter / gpt-5").unwrap();
+        let openai_at = screen.find("OpenAI / gpt-5").unwrap();
+        assert!(openrouter_at < openai_at, "{screen}");
+
+        let remove_openai = ModelShortlistChange::Remove(pair("openai", "gpt-5"));
+        assert_eq!(
+            panel.handle_key(KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL)),
+            Effect::UpdateModelShortlist(remove_openai.clone())
+        );
+        assert_eq!(
+            panel.apply_shortlist(vec![pair("openrouter", "gpt-5")], &remove_openai),
+            Effect::None
+        );
+        let screen = drawn(&panel);
+        assert!(screen.contains("Models · Shortlist"), "{screen}");
+        assert!(!screen.contains("OpenAI / gpt-5"), "{screen}");
+        assert!(screen.contains("OpenRouter / gpt-5"), "{screen}");
+
+        let remove_openrouter = ModelShortlistChange::Remove(pair("openrouter", "gpt-5"));
+        assert_eq!(
+            panel.handle_key(KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL)),
+            Effect::UpdateModelShortlist(remove_openrouter.clone())
+        );
+        assert_eq!(
+            panel.apply_shortlist(Vec::new(), &remove_openrouter),
+            Effect::None
+        );
+        let screen = drawn(&panel);
+        assert!(!screen.contains("Models · Shortlist"), "{screen}");
+        assert!(screen.contains("OpenAI / gpt-5"), "{screen}");
+        assert!(screen.contains("OpenRouter / gpt-5"), "{screen}");
+        assert!(screen.contains("Anthropic / claude-sonnet-4"), "{screen}");
+    }
+
+    #[test]
+    fn unavailable_shortlisted_models_stay_saved_and_reappear_in_order() {
+        let shortlist = vec![
+            pair("openrouter", "gpt-5"),
+            pair("anthropic", "claude-sonnet-4"),
+        ];
+        let mut panel = ModelsPanel::new(shortlist.clone());
+        let all = cross_provider_models();
+
+        panel.set_models(Ok(ModelList {
+            models: vec![all[0].clone()],
+            ..Default::default()
+        }));
+        let screen = drawn(&panel);
+        assert!(screen.contains("Models · Shortlist"), "{screen}");
+        assert!(
+            screen.contains("No shortlisted models available. Ctrl+L shows all."),
+            "{screen}"
+        );
+        assert_eq!(panel.shortlist, shortlist);
+
+        assert_eq!(
+            panel.handle_key(KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL)),
+            Effect::None
+        );
+        let screen = drawn(&panel);
+        assert!(screen.contains("Models · All"), "{screen}");
+        assert!(screen.contains("OpenAI / gpt-5"), "{screen}");
+
+        assert_eq!(
+            panel.handle_key(KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL)),
+            Effect::None
+        );
+        panel.set_models(Ok(ModelList {
+            models: vec![all[2].clone(), all[0].clone()],
+            ..Default::default()
+        }));
+        let screen = drawn(&panel);
+        assert!(screen.contains("Anthropic / claude-sonnet-4"), "{screen}");
+        assert!(!screen.contains("OpenRouter / gpt-5"), "{screen}");
+        assert_eq!(panel.shortlist, shortlist);
+
+        let newly_discovered = item_for("google", "Google", "gemini-3", &[], None, None);
+        let mut restored = all;
+        restored.push(newly_discovered);
+        panel.set_models(Ok(ModelList {
+            models: restored,
+            ..Default::default()
+        }));
+        let screen = drawn(&panel);
+        let openrouter_at = screen.find("OpenRouter / gpt-5").unwrap();
+        let anthropic_at = screen.find("Anthropic / claude-sonnet-4").unwrap();
+        assert!(openrouter_at < anthropic_at, "{screen}");
+        assert!(
+            !screen.contains("Google / gemini-3"),
+            "newly discovered models stay in full catalog until shortlisted: {screen}"
+        );
+    }
+
+    #[test]
+    fn shortlist_auto_paginates_until_resolved_and_wraps_without_extra_fetches() {
+        let cursor_1 = pair("openai", "gpt-5");
+        let cursor_2 = pair("anthropic", "claude-sonnet-4");
+        let mut panel = ModelsPanel::new(vec![
+            pair("anthropic", "claude-sonnet-4"),
+            pair("openrouter", "gpt-5"),
+        ]);
+        let all = cross_provider_models();
+
+        assert_eq!(
+            panel.page(
+                "",
+                None,
+                Ok(vec![ModelList {
+                    models: vec![all[0].clone()],
+                    next: Some(cursor_1.clone()),
+                    ..Default::default()
+                }]),
+            ),
+            Effect::QueryModels {
+                query: String::new(),
+                after: Some(cursor_1.clone()),
+            }
+        );
+        assert!(
+            drawn(&panel).contains("Loading models..."),
+            "keeps loading indicator while unresolved shortlist has more pages"
+        );
+
+        assert_eq!(
+            panel.page(
+                "",
+                Some(cursor_1),
+                Ok(vec![ModelList {
+                    models: vec![all[1].clone(), all[2].clone()],
+                    next: Some(cursor_2),
+                    ..Default::default()
+                }]),
+            ),
+            Effect::None,
+            "stops auto-paginating as soon as all shortlisted pairs are resolved"
+        );
+        assert_eq!(
+            panel.list.selected_id().as_deref(),
+            Some("anthropic::claude-sonnet-4")
+        );
+        assert_eq!(panel.handle_key(key_of(KeyCode::Down)), Effect::None);
+        assert_eq!(
+            panel.list.selected_id().as_deref(),
+            Some("openrouter::gpt-5")
+        );
+        assert_eq!(
+            panel.handle_key(key_of(KeyCode::Down)),
+            Effect::None,
+            "wraps inside resolved shortlist instead of fetching unrelated catalog pages"
+        );
+        assert_eq!(
+            panel.list.selected_id().as_deref(),
+            Some("anthropic::claude-sonnet-4")
+        );
+    }
+
+    #[test]
+    fn shortlist_resolution_survives_policy_management_and_in_flight_return() {
+        let cursor_1 = pair("openai", "gpt-5");
+        let cursor_2 = pair("openrouter", "gpt-5");
+        let all = cross_provider_models();
+        let mut panel = ModelsPanel::new(vec![
+            pair("anthropic", "claude-sonnet-4"),
+            pair("openai", "gpt-5"),
+        ]);
+        policy(&mut panel);
+
+        assert_eq!(
+            panel.page(
+                "",
+                None,
+                Ok(vec![ModelList {
+                    manage: true,
+                    models: vec![all[0].clone()],
+                    next: Some(cursor_1.clone()),
+                    ..Default::default()
+                }]),
+            ),
+            Effect::QueryModels {
+                query: String::new(),
+                after: Some(cursor_1.clone()),
+            }
+        );
+
+        assert_eq!(panel.handle_key(key_of(KeyCode::Tab)), Effect::None);
+        assert_eq!(panel.handle_key(key_of(KeyCode::Enter)), Effect::None);
+        assert!(drawn(&panel).contains("Agent choice (default)"));
+
+        assert_eq!(
+            panel.page(
+                "",
+                Some(cursor_1.clone()),
+                Ok(vec![ModelList {
+                    manage: true,
+                    models: vec![all[1].clone()],
+                    next: Some(cursor_2.clone()),
+                    ..Default::default()
+                }]),
+            ),
+            Effect::QueryModels {
+                query: String::new(),
+                after: Some(cursor_2.clone()),
+            },
+            "page 2 arriving while in policy continues resolving page 3"
+        );
+
+        assert_eq!(panel.handle_key(key_of(KeyCode::Esc)), Effect::None);
+        assert_eq!(
+            panel.page(
+                "",
+                Some(cursor_2.clone()),
+                Ok(vec![ModelList {
+                    manage: true,
+                    models: vec![all[2].clone()],
+                    next: None,
+                    ..Default::default()
+                }]),
+            ),
+            Effect::None
+        );
+        let screen = drawn(&panel);
+        let anthropic_at = screen
+            .find("Anthropic / claude-sonnet-4")
+            .unwrap_or_else(|| panic!("{screen}"));
+        let openai_at = screen
+            .find("OpenAI / gpt-5")
+            .unwrap_or_else(|| panic!("{screen}"));
+        assert!(
+            anthropic_at < openai_at,
+            "shortlist order stays preserved across pages: {screen}"
+        );
+
+        let mut interrupted = ModelsPanel::new(vec![pair("anthropic", "claude-sonnet-4")]);
+        policy(&mut interrupted);
+        assert_eq!(
+            interrupted.page(
+                "",
+                None,
+                Ok(vec![ModelList {
+                    manage: true,
+                    models: vec![all[0].clone()],
+                    next: Some(cursor_1.clone()),
+                    ..Default::default()
+                }]),
+            ),
+            Effect::QueryModels {
+                query: String::new(),
+                after: Some(cursor_1.clone()),
+            }
+        );
+        assert_eq!(interrupted.handle_key(key_of(KeyCode::Tab)), Effect::None);
+        assert_eq!(interrupted.handle_key(key_of(KeyCode::Tab)), Effect::None);
+        assert_eq!(interrupted.handle_key(key_of(KeyCode::Enter)), Effect::None);
+        assert_eq!(
+            interrupted.page("", Some(cursor_1.clone()), Err("temporary".into())),
+            Effect::Notice("temporary".into())
+        );
+        assert_eq!(
+            interrupted.handle_key(key_of(KeyCode::Esc)),
+            Effect::QueryModels {
+                query: String::new(),
+                after: Some(cursor_1.clone()),
+            },
+            "returning from management resumes an interrupted shortlist read"
+        );
+        let loading = drawn(&interrupted);
+        assert!(
+            loading.contains("Loading models..."),
+            "partial catalog must not be shown as empty shortlist while resuming: {loading}"
+        );
+        assert!(
+            !loading.contains(EMPTY_SHORTLIST),
+            "empty shortlist message must wait until catalog pages settle: {loading}"
+        );
+        assert_eq!(
+            interrupted.page(
+                "",
+                Some(cursor_1),
+                Ok(vec![ModelList {
+                    manage: true,
+                    models: vec![all[2].clone()],
+                    next: None,
+                    ..Default::default()
+                }]),
+            ),
+            Effect::None
+        );
+        let resolved = drawn(&interrupted);
+        assert!(
+            resolved.contains("Anthropic / claude-sonnet-4"),
+            "{resolved}"
+        );
+    }
+
+    #[test]
+    fn shortlist_resolution_resumes_after_fixed_model_policy_search_and_save() {
+        let cursor_1 = pair("openai", "gpt-5");
+        let cursor_2 = pair("openrouter", "gpt-5");
+        let all = cross_provider_models();
+        let shortlist = vec![
+            pair("anthropic", "claude-sonnet-4"),
+            pair("openrouter", "gpt-5"),
+        ];
+
+        for save_fixed in [false, true] {
+            let mut panel = ModelsPanel::new(shortlist.clone());
+            policy(&mut panel);
+
+            assert_eq!(
+                panel.page(
+                    "",
+                    None,
+                    Ok(vec![ModelList {
+                        models: vec![all[0].clone()],
+                        next: Some(cursor_1.clone()),
+                        ..Default::default()
+                    }]),
+                ),
+                Effect::QueryModels {
+                    query: String::new(),
+                    after: Some(cursor_1.clone()),
+                }
+            );
+
+            assert_eq!(panel.handle_key(key_of(KeyCode::Tab)), Effect::None);
+            assert_eq!(panel.handle_key(key_of(KeyCode::Enter)), Effect::None);
+            assert_eq!(panel.handle_key(key_of(KeyCode::Down)), Effect::None);
+            assert_eq!(panel.handle_key(key_of(KeyCode::Down)), Effect::None);
+            assert_eq!(panel.handle_key(key_of(KeyCode::Enter)), Effect::None);
+            assert!(matches!(panel.view, View::Fixed));
+
+            assert_eq!(
+                panel.paste("gpt"),
+                Effect::QueryModels {
+                    query: "gpt".into(),
+                    after: None,
+                }
+            );
+            assert_eq!(
+                panel.page(
+                    "gpt",
+                    None,
+                    Ok(vec![ModelList {
+                        query: "gpt".into(),
+                        models: vec![all[0].clone()],
+                        next: None,
+                        ..Default::default()
+                    }]),
+                ),
+                Effect::None
+            );
+
+            if save_fixed {
+                assert!(matches!(
+                    panel.handle_key(key_of(KeyCode::Enter)),
+                    Effect::SetModelPolicy {
+                        policy: SubagentModelPolicy::Fixed { .. },
+                        ..
+                    }
+                ));
+                let (notice, effect) = panel.set_policy(ModelPolicyUpdate::Read {
+                    revision: "2".into(),
+                    policy: SubagentModelPolicy::Fixed {
+                        model: pair("openai", "gpt-5"),
+                    },
+                    saved: true,
+                });
+                assert!(notice.is_some());
+                assert_eq!(
+                    effect,
+                    Effect::QueryModels {
+                        query: String::new(),
+                        after: None,
+                    }
+                );
+            } else {
+                assert_eq!(
+                    panel.handle_key(key_of(KeyCode::Esc)),
+                    Effect::QueryModels {
+                        query: String::new(),
+                        after: None,
+                    }
+                );
+                assert_eq!(panel.handle_key(key_of(KeyCode::Esc)), Effect::None);
+                assert_eq!(panel.handle_key(key_of(KeyCode::Esc)), Effect::None);
+            }
+
+            let screen = drawn(&panel);
+            assert!(
+                screen.contains("Loading models..."),
+                "save_fixed={save_fixed}: returning before root catalog arrives stays loading: {screen}"
+            );
+            assert!(!screen.contains(EMPTY_SHORTLIST), "{screen}");
+
+            assert_eq!(
+                panel.page(
+                    "",
+                    None,
+                    Ok(vec![ModelList {
+                        models: vec![all[0].clone()],
+                        next: Some(cursor_1.clone()),
+                        ..Default::default()
+                    }]),
+                ),
+                Effect::QueryModels {
+                    query: String::new(),
+                    after: Some(cursor_1.clone()),
+                }
+            );
+            assert!(
+                drawn(&panel).contains("Loading models..."),
+                "save_fixed={save_fixed}: partial page 1 must not treat shortlist as empty"
+            );
+
+            assert_eq!(
+                panel.page(
+                    "",
+                    Some(cursor_1.clone()),
+                    Ok(vec![ModelList {
+                        models: vec![all[1].clone()],
+                        next: Some(cursor_2.clone()),
+                        ..Default::default()
+                    }]),
+                ),
+                Effect::QueryModels {
+                    query: String::new(),
+                    after: Some(cursor_2.clone()),
+                }
+            );
+            assert_eq!(
+                panel.page(
+                    "",
+                    Some(cursor_2.clone()),
+                    Ok(vec![ModelList {
+                        models: vec![all[2].clone()],
+                        next: None,
+                        ..Default::default()
+                    }]),
+                ),
+                Effect::None
+            );
+
+            let resolved = drawn(&panel);
+            assert!(resolved.contains("Models · Shortlist"), "{resolved}");
+            let (model_section, policy_section) = resolved
+                .split_once("Subagent models")
+                .unwrap_or_else(|| panic!("{resolved}"));
+            let anthropic_at = model_section
+                .find("Anthropic / claude-sonnet-4")
+                .unwrap_or_else(|| panic!("{resolved}"));
+            let openrouter_at = model_section
+                .find("OpenRouter / gpt-5")
+                .unwrap_or_else(|| panic!("{resolved}"));
+            assert!(
+                anthropic_at < openrouter_at,
+                "save_fixed={save_fixed}: shortlist order preserved: {resolved}"
+            );
+            assert!(
+                !model_section.contains("OpenAI / gpt-5"),
+                "save_fixed={save_fixed}: non-shortlisted model stays out of shortlist rows: {resolved}"
+            );
+            if save_fixed {
+                assert!(
+                    policy_section.contains("OpenAI / gpt-5"),
+                    "saved fixed policy stays shown in footer: {resolved}"
+                );
+            }
+        }
     }
 }

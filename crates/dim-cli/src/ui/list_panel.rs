@@ -244,6 +244,13 @@ impl ListPanel {
         }
     }
 
+    pub fn clear_filter(&mut self) {
+        if self.filterable {
+            self.filter.clear();
+            self.selected = 0;
+        }
+    }
+
     pub fn selected_id(&self) -> Option<String> {
         self.selected_item().map(|item| item.id.clone())
     }

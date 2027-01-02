@@ -765,8 +765,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{unavailable} unavailable, {disabled} disabled" => {
             "{unavailable}개 사용 불가, {disabled}개 비활성"
         }
-        "Enter select + default · ←/→ effort · Tab section · Esc clear/close" => {
-            "Enter 선택 및 기본 설정 · ←/→ 추론 강도 · Tab 섹션 · Esc 지우기/닫기"
+        "Models · Shortlist" => "모델 · 즐겨찾기",
+        "Models · All" => "모델 · 전체",
+        "No shortlisted models available. Ctrl+L shows all." => {
+            "사용 가능한 즐겨찾기 모델이 없습니다. Ctrl+L로 전체를 표시하세요."
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Tab · Esc" => {
+            "Enter 선택 및 기본 설정 · ←/→ 추론 강도 · Ctrl+S 즐겨찾기 · Tab · Esc"
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Ctrl+L all/shortlist · Tab · Esc" => {
+            "Enter 선택 및 기본 설정 · ←/→ 추론 강도 · Ctrl+S 즐겨찾기 · Ctrl+L 전체/즐겨찾기 · Tab · Esc"
+        }
+        "Model shortlist not saved: {error}" => "모델 즐겨찾기를 저장하지 못했습니다: {error}",
+        "In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all" => {
+            "/models에서: Ctrl+S 즐겨찾기 전환 · Ctrl+L 즐겨찾기/전체 전환"
         }
         "Enter change · Tab section · Esc clear/close" => {
             "Enter 변경 · Tab 섹션 · Esc 지우기/닫기"

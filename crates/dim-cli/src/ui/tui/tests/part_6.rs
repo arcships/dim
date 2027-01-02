@@ -2929,3 +2929,272 @@ pub(super) fn report_cancel_drops_pending_intents_and_allows_the_control_write()
         }
     }
 }
+
+#[test]
+pub(super) fn models_panel_ctrl_s_toggles_shortlist_instead_of_steering_and_persists() {
+    use crate::model::session::{ModelItem, ModelList, ModelOutcome};
+    use dim_agent_types::ModelId;
+
+    let (mut app, sent, home) = session_with_queue(true, &[("input-1", "queued-1")]);
+    typed(&mut app, "/models");
+    press(&mut app, KeyCode::Enter);
+    assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+
+    let model = |provider: &str, name: &str, id: &str| ModelItem {
+        provider_id: provider.into(),
+        provider_name: name.into(),
+        provider_version: 1,
+        model_id: id.into(),
+        display_name: id.into(),
+        zdr: false,
+        efforts: Vec::new(),
+        default_effort: None,
+        saved_effort: None,
+        outcome: ModelOutcome::Identified {
+            provider_id: provider.into(),
+            model_id: id.into(),
+            inferred: false,
+        },
+    };
+    let catalog = vec![
+        model("openai", "OpenAI", "gpt-5"),
+        model("openrouter", "OpenRouter", "gpt-5"),
+        model("anthropic", "Anthropic", "claude-sonnet-4"),
+    ];
+    app.apply(Update::Models {
+        query: String::new(),
+        after: None,
+        result: Ok(vec![ModelList {
+            models: catalog.clone(),
+            ..Default::default()
+        }]),
+    });
+
+    let before = sent.borrow().len();
+    press(&mut app, KeyCode::Down);
+    app.handle(InputEvent::Key(KeyEvent::new(
+        KeyCode::Char('s'),
+        Modifiers::CTRL,
+    )));
+    assert_eq!(
+        sent.borrow().len(),
+        before,
+        "Ctrl+S in /models must not steer or send any host command"
+    );
+    assert!(
+        !sent
+            .borrow()
+            .iter()
+            .any(|command| matches!(command, Command::InputControl { .. })),
+        "queued messages stay untouched while /models handles Ctrl+S"
+    );
+    assert_eq!(
+        crate::ui::config::saved_model_shortlist(home.path()),
+        vec![ModelId {
+            provider_id: "openrouter".into(),
+            model_id: "gpt-5".into(),
+        }]
+    );
+
+    press(&mut app, KeyCode::Esc);
+    assert!(app.prompt.is_none());
+    press(&mut app, KeyCode::Esc);
+    typed(&mut app, "/models");
+    press(&mut app, KeyCode::Enter);
+    app.apply(Update::Models {
+        query: String::new(),
+        after: None,
+        result: Ok(vec![ModelList {
+            models: catalog,
+            ..Default::default()
+        }]),
+    });
+    let screen = match &app.prompt {
+        Some(Prompt::Models(panel)) => crate::ui::render::panel::strip_escapes(
+            &panel
+                .render(
+                    80,
+                    24,
+                    &crate::ui::theme::palette::terminal_palette(
+                        crate::ui::theme::ColorMode::TrueColor,
+                        crate::ui::theme::Appearance::Dark,
+                    ),
+                    false,
+                )
+                .join("\n"),
+        ),
+        _ => panic!("expected models panel"),
+    };
+    assert!(screen.contains("Models · Shortlist"), "{screen}");
+    assert!(screen.contains("OpenRouter / gpt-5"), "{screen}");
+    assert!(!screen.contains("OpenAI / gpt-5"), "{screen}");
+}
+
+#[test]
+pub(super) fn two_open_model_pickers_preserve_distinct_shortlist_edits_and_handle_save_failure() {
+    use crate::model::session::{ModelItem, ModelList, ModelOutcome};
+    use dim_agent_types::ModelId;
+
+    let home = tempfile::tempdir().unwrap();
+    let model = |provider: &str, name: &str, id: &str| ModelItem {
+        provider_id: provider.into(),
+        provider_name: name.into(),
+        provider_version: 1,
+        model_id: id.into(),
+        display_name: id.into(),
+        zdr: false,
+        efforts: Vec::new(),
+        default_effort: None,
+        saved_effort: None,
+        outcome: ModelOutcome::Identified {
+            provider_id: provider.into(),
+            model_id: id.into(),
+            inferred: false,
+        },
+    };
+    let catalog = vec![
+        model("openai", "OpenAI", "gpt-5"),
+        model("openrouter", "OpenRouter", "gpt-5"),
+        model("anthropic", "Anthropic", "claude-sonnet-4"),
+    ];
+    let open_picker = |home: &std::path::Path, catalog: &[ModelItem]| {
+        let theme = test_theme();
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut app = App::new(
+            Box::new(Recorder(sent)),
+            MarkdownRenderer::new(&theme),
+            theme.palette.clone(),
+            home.to_path_buf(),
+            "/work".into(),
+        );
+        app.apply(Update::Snapshot(Box::new(ViewSnapshot {
+            session_id: "s1".into(),
+            projection_id: 7,
+            focus: "main".into(),
+            ..ViewSnapshot::default()
+        })));
+        typed(&mut app, "/models");
+        press(&mut app, KeyCode::Enter);
+        app.apply(Update::Models {
+            query: String::new(),
+            after: None,
+            result: Ok(vec![ModelList {
+                models: catalog.to_vec(),
+                ..Default::default()
+            }]),
+        });
+        app
+    };
+    let render_models = |app: &App| match &app.prompt {
+        Some(Prompt::Models(panel)) => crate::ui::render::panel::strip_escapes(
+            &panel
+                .render(
+                    80,
+                    24,
+                    &crate::ui::theme::palette::terminal_palette(
+                        crate::ui::theme::ColorMode::TrueColor,
+                        crate::ui::theme::Appearance::Dark,
+                    ),
+                    false,
+                )
+                .join("\n"),
+        ),
+        _ => panic!("expected models panel"),
+    };
+    let ctrl_s = || InputEvent::Key(KeyEvent::new(KeyCode::Char('s'), Modifiers::CTRL));
+    let ctrl_l = || InputEvent::Key(KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL));
+    let pair = |provider_id: &str, model_id: &str| ModelId {
+        provider_id: provider_id.into(),
+        model_id: model_id.into(),
+    };
+
+    let mut picker_a = open_picker(home.path(), &catalog);
+    let mut picker_b = open_picker(home.path(), &catalog);
+
+    picker_a.handle(ctrl_s());
+    assert_eq!(
+        crate::ui::config::saved_model_shortlist(home.path()),
+        vec![pair("openai", "gpt-5")]
+    );
+
+    press(&mut picker_b, KeyCode::Down);
+    picker_b.handle(ctrl_s());
+    let expected = vec![pair("openai", "gpt-5"), pair("openrouter", "gpt-5")];
+    assert_eq!(
+        crate::ui::config::saved_model_shortlist(home.path()),
+        expected,
+        "picker B must not drop picker A's saved addition"
+    );
+    picker_b.handle(ctrl_l());
+    let screen_b = render_models(&picker_b);
+    assert!(screen_b.contains("Models · Shortlist"), "{screen_b}");
+    assert!(
+        screen_b.contains("OpenAI / gpt-5") && screen_b.contains("OpenRouter / gpt-5"),
+        "picker B reflects committed membership from disk: {screen_b}"
+    );
+
+    let mut remover_a = open_picker(home.path(), &catalog);
+    let mut mixed_b = open_picker(home.path(), &catalog);
+    remover_a.handle(ctrl_s());
+    assert_eq!(
+        crate::ui::config::saved_model_shortlist(home.path()),
+        vec![pair("openrouter", "gpt-5")]
+    );
+
+    mixed_b.handle(ctrl_l());
+    press(&mut mixed_b, KeyCode::Down);
+    press(&mut mixed_b, KeyCode::Down);
+    mixed_b.handle(ctrl_s());
+    assert_eq!(
+        crate::ui::config::saved_model_shortlist(home.path()),
+        vec![
+            pair("openrouter", "gpt-5"),
+            pair("anthropic", "claude-sonnet-4"),
+        ],
+        "mixed_b adding a third model must not resurrect remover_a's removal"
+    );
+
+    let mut clear_a = open_picker(home.path(), &catalog);
+    let mut clear_b = open_picker(home.path(), &catalog);
+    clear_a.handle(ctrl_s());
+    assert_eq!(
+        crate::ui::config::saved_model_shortlist(home.path()),
+        vec![pair("anthropic", "claude-sonnet-4")]
+    );
+
+    press(&mut clear_b, KeyCode::Down);
+    clear_b.handle(ctrl_s());
+    assert_eq!(
+        crate::ui::config::saved_model_shortlist(home.path()),
+        Vec::new(),
+        "clear_b must not resurrect clear_a's removal"
+    );
+    let screen_cb = render_models(&clear_b);
+    assert!(
+        !screen_cb.contains("Models · Shortlist"),
+        "emptied committed shortlist returns to full list: {screen_cb}"
+    );
+
+    let mut failing = open_picker(home.path(), &catalog);
+    std::fs::write(home.path().join("config.json"), b"{broken").unwrap();
+    failing.handle(ctrl_s());
+    let notice = failing
+        .notice
+        .as_ref()
+        .map(|(text, _)| text.as_str())
+        .unwrap_or_default();
+    assert!(
+        notice.contains("Model shortlist not saved:"),
+        "failed save must report error notice: {notice}"
+    );
+    let screen_fail = render_models(&failing);
+    assert!(
+        !screen_fail.contains("Models · All") && !screen_fail.contains('★'),
+        "failed save must not mutate panel shortlist state: {screen_fail}"
+    );
+    assert_eq!(
+        std::fs::read(home.path().join("config.json")).unwrap(),
+        b"{broken",
+        "failed save must leave config.json untouched"
+    );
+}

@@ -795,8 +795,22 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{unavailable} unavailable, {disabled} disabled" => {
             "{unavailable} 件利用不可、{disabled} 件無効"
         }
-        "Enter select + default · ←/→ effort · Tab section · Esc clear/close" => {
-            "Enter 選択して既定に設定 · ←/→ 推論強度 · Tab セクション · Esc 消去/閉じる"
+        "Models · Shortlist" => "モデル · ショートリスト",
+        "Models · All" => "モデル · すべて",
+        "No shortlisted models available. Ctrl+L shows all." => {
+            "利用可能なショートリストのモデルがありません。Ctrl+L ですべて表示します。"
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Tab · Esc" => {
+            "Enter 選択して既定に設定 · ←/→ 推論強度 · Ctrl+S ショートリスト · Tab · Esc"
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Ctrl+L all/shortlist · Tab · Esc" => {
+            "Enter 選択して既定に設定 · ←/→ 推論強度 · Ctrl+S ショートリスト · Ctrl+L すべて/ショートリスト · Tab · Esc"
+        }
+        "Model shortlist not saved: {error}" => {
+            "モデルのショートリストを保存できませんでした: {error}"
+        }
+        "In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all" => {
+            "/models 内: Ctrl+S ショートリスト切替 · Ctrl+L ショートリスト/すべて切替"
         }
         "Enter change · Tab section · Esc clear/close" => {
             "Enter 変更 · Tab セクション · Esc 消去/閉じる"
