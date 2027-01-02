@@ -676,22 +676,17 @@ impl Worker {
         self.send(Update::Ready(configuration));
     }
 
-    pub(super) async fn select_model(
+    pub(super) async fn adopt_model(
         &mut self,
         provider_id: String,
         model_id: String,
-        reasoning_effort: Option<String>,
-        label: String,
-    ) -> crate::Result<()> {
+        effort_hint: Option<String>,
+    ) -> crate::Result<ModelId> {
         #[derive(Deserialize)]
         struct Updated {
             model: ModelId,
         }
-        if let Some(effort) = &reasoning_effort {
-            self.save_reasoning_effort(&provider_id, &model_id, effort)
-                .await?;
-        }
-        let model = if self.session_id.is_empty() {
+        if self.session_id.is_empty() {
             self.model_session = None;
             self.pending = None;
             let model = ModelId {
@@ -704,7 +699,10 @@ impl Worker {
                 provider_id: model.provider_id.clone(),
                 model_id: model.model_id.clone(),
                 capability_snapshot: None,
-                model_preferences: None,
+                model_preferences: effort_hint.map(|effort| ModelPreferences {
+                    reasoning_effort: Some(effort),
+                    service_tier: None,
+                }),
                 auto_compact_window: None,
                 auto_compact_window_explicit: false,
             };
@@ -712,64 +710,180 @@ impl Worker {
             self.preview = Some(configuration.clone());
             self.send(Update::Ready(configuration));
             self.send(features);
-            model
-        } else {
-            let target = (provider_id.clone(), model_id.clone());
-            let params = json!({"sessionId":self.session_id,"branchId":self.focus,"providerId":provider_id,"modelId":model_id});
-            let updated: Updated = match self.client.typed("session.model.update", params).await {
-                Ok(updated) => updated,
-                Err(error) => {
-                    return Err(crate::model_adoption_error(
-                        &mut self.client,
-                        Some((target.0.as_str(), target.1.as_str())),
-                        error,
-                    )
-                    .await);
-                }
-            };
-            let features = self.model_features(&updated.model).await;
-            let model_preferences = self
+            return Ok(model);
+        }
+        let target = (provider_id.clone(), model_id.clone());
+        let params = json!({"sessionId":self.session_id,"branchId":self.focus,"providerId":provider_id,"modelId":model_id});
+        let updated: Updated = match self.client.typed("session.model.update", params).await {
+            Ok(updated) => updated,
+            Err(error) => {
+                return Err(crate::model_adoption_error(
+                    &mut self.client,
+                    Some((target.0.as_str(), target.1.as_str())),
+                    error,
+                )
+                .await);
+            }
+        };
+        let features = self.model_features(&updated.model).await;
+        let model_preferences = match (
+            self.model
+                .as_ref()
+                .filter(|shown| {
+                    shown.provider_id == updated.model.provider_id
+                        && shown.model_id == updated.model.model_id
+                })
+                .and_then(|shown| shown.model_preferences.clone()),
+            effort_hint,
+        ) {
+            (Some(mut existing), Some(effort)) => {
+                existing.reasoning_effort = Some(effort);
+                Some(existing)
+            }
+            (Some(existing), None) => Some(existing),
+            (None, Some(effort)) => Some(ModelPreferences {
+                reasoning_effort: Some(effort),
+                service_tier: None,
+            }),
+            (None, None) => None,
+        };
+        let inherited = self.model.as_ref().map(|shown| {
+            (
+                shown.auto_compact_window,
+                shown.auto_compact_window_explicit,
+            )
+        });
+        let configuration = Configuration {
+            catalog_provider_id: None,
+            provider_id: updated.model.provider_id.clone(),
+            model_id: updated.model.model_id.clone(),
+            capability_snapshot: self
                 .model
                 .as_ref()
                 .filter(|shown| {
                     shown.provider_id == updated.model.provider_id
                         && shown.model_id == updated.model.model_id
                 })
-                .and_then(|shown| shown.model_preferences.clone());
-            let inherited = self.model.as_ref().map(|shown| {
-                (
-                    shown.auto_compact_window,
-                    shown.auto_compact_window_explicit,
-                )
-            });
-            let configuration = Configuration {
-                catalog_provider_id: None,
-                provider_id: updated.model.provider_id.clone(),
-                model_id: updated.model.model_id.clone(),
-                capability_snapshot: self
-                    .model
-                    .as_ref()
-                    .filter(|shown| {
-                        shown.provider_id == updated.model.provider_id
-                            && shown.model_id == updated.model.model_id
-                    })
-                    .and_then(|shown| shown.capability_snapshot.clone()),
-                model_preferences,
-                auto_compact_window: inherited.and_then(|(window, _)| window),
-                auto_compact_window_explicit: inherited.is_some_and(|(_, explicit)| explicit),
-            };
-            self.model = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
-            self.send(features);
-            self.context_stale = true;
-            updated.model
+                .and_then(|shown| shown.capability_snapshot.clone()),
+            model_preferences,
+            auto_compact_window: inherited.and_then(|(window, _)| window),
+            auto_compact_window_explicit: inherited.is_some_and(|(_, explicit)| explicit),
         };
+        self.model = Some(configuration.clone());
+        self.send(Update::Ready(configuration));
+        self.send(features);
+        self.context_stale = true;
+        Ok(updated.model)
+    }
+
+    pub(super) async fn select_model(
+        &mut self,
+        provider_id: String,
+        model_id: String,
+        reasoning_effort: Option<String>,
+        label: String,
+    ) -> crate::Result<()> {
+        if let Some(effort) = &reasoning_effort {
+            self.save_reasoning_effort(&provider_id, &model_id, effort)
+                .await?;
+        }
+        let model = self
+            .adopt_model(provider_id, model_id, reasoning_effort)
+            .await?;
         if let Err(error) = self.make_default(&model, &label).await {
             self.send(Update::Notice(format!(
                 "The model was not saved as the default: {error}"
             )));
         }
         Ok(())
+    }
+
+    pub(super) async fn all_selectable_models(&mut self) -> crate::Result<Vec<ModelItem>> {
+        let mut models = Vec::new();
+        let mut cursor = None;
+        let mut seen = std::collections::HashSet::new();
+        loop {
+            let page = self.models(String::new(), cursor).await?;
+            models.extend(page.models);
+            match page.next {
+                Some(next) if seen.insert((next.provider_id.clone(), next.model_id.clone())) => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+        Ok(models)
+    }
+
+    pub(super) async fn cycle_candidates(&mut self) -> crate::Result<Vec<ModelItem>> {
+        let all = self.all_selectable_models().await?;
+        let shortlist = crate::client::configure::config::saved_model_shortlist(&self.options.home);
+        Ok(order_cycle_candidates(all, &shortlist))
+    }
+
+    pub(super) async fn apply_cycle_model(
+        &mut self,
+        candidates: &[ModelItem],
+        directions: &[ModelCycleDirection],
+    ) -> crate::Result<()> {
+        if candidates.is_empty() {
+            self.send(Update::ModelCycled(ModelCycleNotice::NoneAvailable));
+            return Ok(());
+        }
+        let current = self
+            .model
+            .as_ref()
+            .or(self.preview.as_ref())
+            .map(|model| (model.provider_id.as_str(), model.model_id.as_str()));
+        let Some(target) = cycle_target(candidates, current, directions) else {
+            self.send(Update::ModelCycled(ModelCycleNotice::NoneAvailable));
+            return Ok(());
+        };
+        if current == Some((target.provider_id.as_str(), target.model_id.as_str())) {
+            let notice = if candidates.len() == 1 {
+                ModelCycleNotice::OnlyOne
+            } else {
+                ModelCycleNotice::Switched
+            };
+            self.send(Update::ModelCycled(notice));
+            return Ok(());
+        }
+        let effort = target
+            .saved_effort
+            .clone()
+            .or_else(|| target.default_effort.clone());
+        self.adopt_model(target.provider_id.clone(), target.model_id.clone(), effort)
+            .await?;
+        self.send(Update::ModelCycled(ModelCycleNotice::Switched));
+        Ok(())
+    }
+
+    pub(super) async fn cycle_model_with_queue(
+        &mut self,
+        first: ModelCycleDirection,
+        commands: &mut UnboundedReceiver<Command>,
+        queued: &mut std::collections::VecDeque<Command>,
+    ) -> crate::Result<()> {
+        let candidates = self.cycle_candidates().await?;
+        let mut directions = vec![first];
+        while let Ok(next) = commands.try_recv() {
+            match next {
+                Command::CycleModel(direction) => directions.push(direction),
+                other => {
+                    queued.push_back(other);
+                    break;
+                }
+            }
+        }
+        self.apply_cycle_model(&candidates, &directions).await
+    }
+
+    pub(super) async fn cycle_model_once(
+        &mut self,
+        direction: ModelCycleDirection,
+    ) -> crate::Result<()> {
+        let candidates = self.cycle_candidates().await?;
+        self.apply_cycle_model(&candidates, &[direction]).await
     }
 
     pub(super) async fn make_default(&mut self, model: &ModelId, label: &str) -> crate::Result<()> {
@@ -1237,4 +1351,46 @@ impl Worker {
             },
         );
     }
+}
+
+pub(super) fn order_cycle_candidates(all: Vec<ModelItem>, shortlist: &[ModelId]) -> Vec<ModelItem> {
+    if shortlist.is_empty() {
+        return all;
+    }
+    let ordered: Vec<ModelItem> = shortlist
+        .iter()
+        .filter_map(|wanted| {
+            all.iter()
+                .find(|item| {
+                    item.provider_id == wanted.provider_id && item.model_id == wanted.model_id
+                })
+                .cloned()
+        })
+        .collect();
+    if ordered.is_empty() { all } else { ordered }
+}
+
+pub(super) fn cycle_target<'a>(
+    candidates: &'a [ModelItem],
+    current: Option<(&str, &str)>,
+    directions: &[ModelCycleDirection],
+) -> Option<&'a ModelItem> {
+    let len = candidates.len();
+    if len == 0 {
+        return None;
+    }
+    let mut position = current.and_then(|(provider_id, model_id)| {
+        candidates
+            .iter()
+            .position(|item| item.provider_id == provider_id && item.model_id == model_id)
+    });
+    for &direction in directions {
+        position = Some(match (position, direction) {
+            (Some(index), ModelCycleDirection::Next) => (index + 1) % len,
+            (Some(index), ModelCycleDirection::Previous) => (index + len - 1) % len,
+            (None, ModelCycleDirection::Next) => 0,
+            (None, ModelCycleDirection::Previous) => len - 1,
+        });
+    }
+    position.and_then(|index| candidates.get(index))
 }

@@ -332,25 +332,7 @@ fn parse_escape(buf: &[u8]) -> Parse {
     };
     match second {
         b'[' => parse_csi(buf),
-        b'O' => match buf.get(2) {
-            None => Parse::Incomplete,
-            Some(&final_byte) => {
-                let code = match final_byte {
-                    b'A' => Some(KeyCode::Up),
-                    b'B' => Some(KeyCode::Down),
-                    b'C' => Some(KeyCode::Right),
-                    b'D' => Some(KeyCode::Left),
-                    b'H' => Some(KeyCode::Home),
-                    b'F' => Some(KeyCode::End),
-                    b'P'..=b'S' => Some(KeyCode::F(final_byte - b'P' + 1)),
-                    _ => None,
-                };
-                match code {
-                    Some(code) => Parse::Consumed(3, key(code, Modifiers::NONE)),
-                    None => Parse::Consumed(3, Outcome::Ignored),
-                }
-            }
-        },
+        b'O' => parse_ss3(buf),
         b'P' | b']' | b'_' | b'^' | b'X' => match string_terminator(&buf[2..]) {
             Some(len) => {
                 let terminator = if buf[1 + len] == 0x07 { 1 } else { 2 };
@@ -372,6 +354,39 @@ fn parse_escape(buf: &[u8]) -> Parse {
             }
             Parse::Consumed(len, other) => Parse::Consumed(1 + len, other),
         },
+    }
+}
+
+fn parse_ss3(buf: &[u8]) -> Parse {
+    let mut index = 2;
+    while index < buf.len() && buf[index].is_ascii_digit() {
+        index += 1;
+    }
+    let Some(&final_byte) = buf.get(index) else {
+        return Parse::Incomplete;
+    };
+    let mods = if index > 2 {
+        std::str::from_utf8(&buf[2..index])
+            .ok()
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .map(Modifiers::from_wire)
+            .unwrap_or(Modifiers::NONE)
+    } else {
+        Modifiers::NONE
+    };
+    let code = match final_byte {
+        b'A' => Some(KeyCode::Up),
+        b'B' => Some(KeyCode::Down),
+        b'C' => Some(KeyCode::Right),
+        b'D' => Some(KeyCode::Left),
+        b'H' => Some(KeyCode::Home),
+        b'F' => Some(KeyCode::End),
+        b'P'..=b'S' => Some(KeyCode::F(final_byte - b'P' + 1)),
+        _ => None,
+    };
+    match code {
+        Some(code) => Parse::Consumed(index + 1, key(code, mods)),
+        None => Parse::Consumed(index + 1, Outcome::Ignored),
     }
 }
 
@@ -427,6 +442,9 @@ fn csi_outcome(params: &str, final_byte: u8) -> Outcome {
         return Outcome::Ignored;
     }
     let groups = numbers(params);
+    if groups.get(1).and_then(|g| g.get(1)).copied() == Some(3) {
+        return Outcome::Ignored;
+    }
     let first = groups.first().and_then(|g| g.first()).copied().unwrap_or(0);
     let mods_of = |index: usize| {
         groups
@@ -934,6 +952,36 @@ mod tests {
                 (KeyCode::F(1), 0),
                 (KeyCode::F(5), 0),
                 (KeyCode::BackTab, Modifiers::SHIFT.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn model_shortcut_keys_decode_across_protocols() {
+        let mut d = Decoder::new();
+        assert_eq!(
+            keys(d.feed(b"\x0c\x1b[108;5u\x1b[27;5;108~")),
+            vec![
+                (KeyCode::Char('l'), Modifiers::CTRL.0),
+                (KeyCode::Char('l'), Modifiers::CTRL.0),
+                (KeyCode::Char('l'), Modifiers::CTRL.0),
+            ]
+        );
+        assert_eq!(
+            keys(d.feed(b"\x1bOQ\x1b[Q\x1b[1;1Q\x1b[12~")),
+            vec![
+                (KeyCode::F(2), 0),
+                (KeyCode::F(2), 0),
+                (KeyCode::F(2), 0),
+                (KeyCode::F(2), 0),
+            ]
+        );
+        assert_eq!(
+            keys(d.feed(b"\x1b[1;2Q\x1b[12;2~\x1bO2Q\x1b[1;2:3Q\x1b[12;2:3~")),
+            vec![
+                (KeyCode::F(2), Modifiers::SHIFT.0),
+                (KeyCode::F(2), Modifiers::SHIFT.0),
+                (KeyCode::F(2), Modifiers::SHIFT.0),
             ]
         );
     }

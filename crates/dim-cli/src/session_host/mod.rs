@@ -19,11 +19,12 @@ use crate::model::session::submission::{
 use crate::model::session::{
     ACCOUNT_NAMESPACE, Account, AccountDescriptor, Command, CompactReply, CompactionSetting,
     ContextReading, DIM_OAUTH_ID, DeleteOutcome, DeleteReply, DraftPart, EmptyProvider,
-    EmptyReason, ExecutionSnapshot, ManagementReply, ModelItem, ModelList, ModelOutcome,
-    ModelPolicyUpdate, NeedsLimitsProvider, OauthEvent, OauthStart, Origin, PluginItem,
-    PluginReply, PromptField, PromptSetting, ProviderAction, ProviderEntry, RuntimeAction,
-    RuntimeItem, RuntimesError, SandboxBackend, SessionItem, SessionPort, SessionsScope,
-    SubagentModelPolicy, SuggestionSetting, SwitchKind, Update, Usage, stored_title,
+    EmptyReason, ExecutionSnapshot, ManagementReply, ModelCycleDirection, ModelCycleNotice,
+    ModelItem, ModelList, ModelOutcome, ModelPolicyUpdate, NeedsLimitsProvider, OauthEvent,
+    OauthStart, Origin, PluginItem, PluginReply, PromptField, PromptSetting, ProviderAction,
+    ProviderEntry, RuntimeAction, RuntimeItem, RuntimesError, SandboxBackend, SessionItem,
+    SessionPort, SessionsScope, SubagentModelPolicy, SuggestionSetting, SwitchKind, Update, Usage,
+    stored_title,
 };
 use crate::model::view::{
     Earlier, LineState, LineView, LoopCount, SideLine, TaskOutputState, TaskTarget,
@@ -178,6 +179,16 @@ impl Drop for SessionHost {
             let _ = root.shutdown().await;
         });
     }
+}
+
+async fn next_command(
+    commands: &mut UnboundedReceiver<Command>,
+    queued: &mut std::collections::VecDeque<Command>,
+) -> Option<Command> {
+    if let Some(command) = queued.pop_front() {
+        return Some(command);
+    }
+    commands.recv().await
 }
 
 struct LineProjection {
@@ -449,6 +460,7 @@ async fn run(
     }
     worker.startup_pending = worker.session_id.is_empty();
     let mut preparation = tokio::task::JoinSet::new();
+    let mut queued_commands = std::collections::VecDeque::new();
     loop {
         if let Err(error) = worker.poll_member().await {
             match worker
@@ -491,7 +503,7 @@ async fn run(
             .and_then(|output| output.poll_at)
             .filter(|_| worker.output_request.is_none());
         tokio::select! {
-            command = commands.recv() => {
+            command = next_command(&mut commands, &mut queued_commands) => {
                 let Some(command) = command else { break };
                 let Some(command) = worker.typed_command(command) else { continue };
                 if worker.session_id.is_empty()
@@ -616,6 +628,13 @@ async fn run(
                             error: result.err().map(|error| error.to_string()),
                         }
                     });
+                } else if let Command::CycleModel(direction) = command {
+                    if let Err(error) = worker
+                        .cycle_model_with_queue(direction, &mut commands, &mut queued_commands)
+                        .await
+                    {
+                        worker.send(Update::Notice(format!("Model switch failed: {error}")));
+                    }
                 } else if let Err(error) = worker.command(command).await {
                     match worker
                         .recover_or_fail(error, &mut commands, &mut preparation)

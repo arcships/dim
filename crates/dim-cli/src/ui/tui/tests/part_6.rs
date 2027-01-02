@@ -2929,3 +2929,178 @@ pub(super) fn report_cancel_drops_pending_intents_and_allows_the_control_write()
         }
     }
 }
+
+#[test]
+pub(super) fn ctrl_l_opens_models_and_keeps_draft_cursor_and_attachment_in_both_modes() {
+    let ctrl_l = KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL);
+    for fullscreen in [false, true] {
+        let (mut app, sent, home) = session_with_queue(false, &[]);
+        app.fullscreen = fullscreen;
+        app.composer.set_accepts_images(true);
+        typed(&mut app, "hello world");
+        let path = home.path().join("clip.png");
+        wide_png(&path, 32);
+        let image = crate::ui::composer::read_planned(&app.composer.plan_files(&[path]).unwrap())
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        app.composer.attach_image(image).unwrap();
+        for _ in 0..7 {
+            press(&mut app, KeyCode::Left);
+        }
+        let before_text = app.composer.text().to_owned();
+        let before_images = app.composer.image_count();
+
+        app.handle(InputEvent::Key(ctrl_l));
+        assert!(
+            matches!(app.prompt, Some(Prompt::Models(_))),
+            "fullscreen={fullscreen}: Ctrl+L opens /models"
+        );
+        assert!(
+            matches!(sent.borrow().last(), Some(Command::ListModels)),
+            "fullscreen={fullscreen}: Ctrl+L requests models"
+        );
+        assert_eq!(app.composer.text(), before_text);
+        assert_eq!(app.composer.image_count(), before_images);
+
+        press(&mut app, KeyCode::Esc);
+        assert!(app.prompt.is_none());
+        assert_eq!(app.composer.text(), before_text);
+        assert_eq!(app.composer.image_count(), before_images);
+        typed(&mut app, "X");
+        assert!(
+            app.composer.text().starts_with("hello Xworld"),
+            "fullscreen={fullscreen}: cursor stayed in place: {}",
+            app.composer.text()
+        );
+    }
+}
+
+#[test]
+pub(super) fn f2_and_shift_f2_cycle_models_with_draft_cursor_attachment_and_effort_feedback() {
+    let f2 = KeyEvent::new(KeyCode::F(2), Modifiers::NONE);
+    let shift_f2 = KeyEvent::new(KeyCode::F(2), Modifiers::SHIFT);
+    for fullscreen in [false, true] {
+        let (mut app, sent, home) = session_with_queue(false, &[]);
+        app.fullscreen = fullscreen;
+        app.composer.set_accepts_images(true);
+        typed(&mut app, "draft text");
+        let path = home.path().join("clip.png");
+        wide_png(&path, 32);
+        let image = crate::ui::composer::read_planned(&app.composer.plan_files(&[path]).unwrap())
+            .unwrap()
+            .remove(0)
+            .unwrap();
+        app.composer.attach_image(image).unwrap();
+        for _ in 0..6 {
+            press(&mut app, KeyCode::Left);
+        }
+        let before_text = app.composer.text().to_owned();
+        let before_images = app.composer.image_count();
+
+        app.handle(InputEvent::Key(f2));
+        assert!(
+            matches!(
+                sent.borrow().last(),
+                Some(Command::CycleModel(ModelCycleDirection::Next))
+            ),
+            "fullscreen={fullscreen}: F2 sends CycleModel(Next)"
+        );
+        app.apply(Update::Ready(Configuration {
+            catalog_provider_id: None,
+            provider_id: "openai".into(),
+            model_id: "gpt-5".into(),
+            capability_snapshot: None,
+            model_preferences: Some(dim_agent_types::ModelPreferences {
+                reasoning_effort: Some("high".into()),
+                service_tier: None,
+            }),
+            auto_compact_window: None,
+            auto_compact_window_explicit: false,
+        }));
+        app.apply(Update::ModelCycled(ModelCycleNotice::Switched));
+        assert_eq!(
+            app.label.as_ref().map(ModelLabel::full).as_deref(),
+            Some("openai / gpt-5 · high")
+        );
+        assert_eq!(
+            app.notice.as_ref().map(|(text, _)| text.as_str()),
+            Some("Model: openai / gpt-5 · high")
+        );
+
+        app.handle(InputEvent::Key(shift_f2));
+        assert!(
+            matches!(
+                sent.borrow().last(),
+                Some(Command::CycleModel(ModelCycleDirection::Previous))
+            ),
+            "fullscreen={fullscreen}: Shift+F2 sends CycleModel(Previous)"
+        );
+        app.apply(Update::ModelCycled(ModelCycleNotice::OnlyOne));
+        assert_eq!(
+            app.notice.as_ref().map(|(text, _)| text.as_str()),
+            Some("Only one selectable model available")
+        );
+        app.apply(Update::ModelCycled(ModelCycleNotice::NoneAvailable));
+        assert_eq!(
+            app.notice.as_ref().map(|(text, _)| text.as_str()),
+            Some("No models available. Connect a provider first.")
+        );
+
+        assert_eq!(app.composer.text(), before_text);
+        assert_eq!(app.composer.image_count(), before_images);
+        typed(&mut app, "!");
+        assert!(
+            app.composer.text().starts_with("draft !text"),
+            "fullscreen={fullscreen}: cursor stayed intact after cycling: {}",
+            app.composer.text()
+        );
+    }
+}
+
+#[test]
+pub(super) fn model_shortcuts_do_not_fire_when_prompt_or_picker_is_open() {
+    let shortcuts = [
+        KeyEvent::new(KeyCode::Char('l'), Modifiers::CTRL),
+        KeyEvent::new(KeyCode::F(2), Modifiers::NONE),
+        KeyEvent::new(KeyCode::F(2), Modifiers::SHIFT),
+    ];
+    let is_model_command =
+        |command: &Command| matches!(command, Command::ListModels | Command::CycleModel(_));
+
+    let (mut app, sent, _home) = asked();
+    let before = sent.borrow().len();
+    for key in shortcuts {
+        app.handle(InputEvent::Key(key));
+    }
+    assert!(matches!(app.prompt, Some(Prompt::Ask(_))));
+    assert!(
+        !sent.borrow()[before..].iter().any(is_model_command),
+        "Ask prompt must swallow model shortcuts"
+    );
+
+    let (mut app, sent, _home) = session_with_queue(false, &[]);
+    app.run_command("models", "");
+    let before = sent.borrow().len();
+    for key in shortcuts {
+        app.handle(InputEvent::Key(key));
+    }
+    assert!(matches!(app.prompt, Some(Prompt::Models(_))));
+    assert!(
+        !sent.borrow()[before..].iter().any(is_model_command),
+        "Models prompt must swallow model shortcuts"
+    );
+
+    let (mut app, sent, _home) = session_with_queue(false, &[]);
+    press(&mut app, KeyCode::Char('/'));
+    assert!(app.composer.palette_open());
+    let before = sent.borrow().len();
+    for key in shortcuts {
+        app.handle(InputEvent::Key(key));
+    }
+    assert!(app.prompt.is_none());
+    assert!(
+        !sent.borrow()[before..].iter().any(is_model_command),
+        "Command palette must swallow model shortcuts"
+    );
+}

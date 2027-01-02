@@ -14,8 +14,8 @@ use crate::model::session::submission::{Delivery, PreparedDraft, SubmissionKey};
 use crate::model::session::{
     Area, Command, CompactReply, CompactionSetting, ContextReading, DIM_OAUTH_ID, DeleteOutcome,
     DeleteReply, DraftPart, ManagementAction, ManagementRefusal, ManagementRequest,
-    ManagementResult, Origin, PromptField, PromptSetting, RenameReply, SessionEnvs, SessionPort,
-    SubmitMode, SuggestionSetting, SwitchKind, Update,
+    ManagementResult, ModelCycleDirection, ModelCycleNotice, Origin, PromptField, PromptSetting,
+    RenameReply, SessionEnvs, SessionPort, SubmitMode, SuggestionSetting, SwitchKind, Update,
 };
 #[cfg(test)]
 use crate::model::shell::Outcome as ShellOutcome;

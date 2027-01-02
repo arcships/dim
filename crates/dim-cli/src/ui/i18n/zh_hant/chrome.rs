@@ -808,6 +808,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Ctrl+C clear, twice to exit · Ctrl+D exit on an empty draft" => {
             "Ctrl+C 清除，按兩次離開 · 草稿為空時 Ctrl+D 離開"
         }
+        "Ctrl+L models · F2 / Shift+F2 cycle models" => {
+            "Ctrl+L 模型列表 · F2 / Shift+F2 循環切換模型"
+        }
+        "Model: {model}" => "模型：{model}",
+        "Only one selectable model available" => "僅有一個可選模型",
         "Shift+Tab cycle permissions (composer focused)" => {
             "Shift+Tab 循環切換權限（輸入框聚焦時）"
         }

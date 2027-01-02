@@ -888,6 +888,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Ctrl+C clear, twice to exit · Ctrl+D exit on an empty draft" => {
             "Ctrl+C hapus, 2x untuk keluar · Ctrl+D keluar jika draf kosong"
         }
+        "Ctrl+L models · F2 / Shift+F2 cycle models" => {
+            "Ctrl+L model · F2 / Shift+F2 ganti model bergilir"
+        }
+        "Model: {model}" => "Model: {model}",
+        "Only one selectable model available" => "Hanya ada satu model yang dapat dipilih",
         "Shift+Tab cycle permissions (composer focused)" => {
             "Shift+Tab ganti izin (saat kolom masukan aktif)"
         }

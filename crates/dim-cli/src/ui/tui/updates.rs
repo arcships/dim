@@ -1030,6 +1030,19 @@ impl App {
                 };
                 self.notices.push(notice);
             }
+            Update::ModelCycled(notice) => match notice {
+                ModelCycleNotice::Switched => {
+                    if let Some(label) = &self.label {
+                        self.set_notice(tf("Model: {model}", &[("model", &label.full())]));
+                    }
+                }
+                ModelCycleNotice::OnlyOne => {
+                    self.set_notice(t("Only one selectable model available"));
+                }
+                ModelCycleNotice::NoneAvailable => {
+                    self.set_notice(t("No models available. Connect a provider first."));
+                }
+            },
             Update::Notice(text) => {
                 self.notices.push(t(&text).to_owned());
             }

@@ -4,6 +4,25 @@ use serde_json::Value;
 
 use super::atomic;
 
+const MODEL_SHORTLIST_KEY: &str = "tuiModelShortlist";
+
+pub(crate) fn saved_model_shortlist(home: &Path) -> Vec<dim_agent_types::ModelId> {
+    let Some(entries) = read(home, MODEL_SHORTLIST_KEY).and_then(|value| value.as_array().cloned())
+    else {
+        return Vec::new();
+    };
+    let mut unique = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Ok(model) = serde_json::from_value::<dim_agent_types::ModelId>(entry) else {
+            continue;
+        };
+        if !model.provider_id.is_empty() && !model.model_id.is_empty() && !unique.contains(&model) {
+            unique.push(model);
+        }
+    }
+    unique
+}
+
 pub(crate) fn read(home: &Path, key: &str) -> Option<Value> {
     let text = std::fs::read_to_string(path(home)).ok()?;
     let mut value: Value = serde_json::from_str(&text).ok()?;

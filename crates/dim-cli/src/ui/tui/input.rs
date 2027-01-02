@@ -383,6 +383,22 @@ impl App {
                     .send(self.permission_change(crate::args::permission::PresetSelection::Next));
                 return Outcome::Continue;
             }
+            KeyCode::Char('l') if self.keyboard_free() && key.mods == Modifiers::CTRL => {
+                self.run_command("models", "");
+                return Outcome::Continue;
+            }
+            KeyCode::F(2)
+                if self.keyboard_free()
+                    && (key.mods == Modifiers::NONE || key.mods == Modifiers::SHIFT) =>
+            {
+                let direction = if key.mods == Modifiers::NONE {
+                    ModelCycleDirection::Next
+                } else {
+                    ModelCycleDirection::Previous
+                };
+                self.host.send(Command::CycleModel(direction));
+                return Outcome::Continue;
+            }
             KeyCode::Char('o')
                 if ctrl
                     && (self.composer.palette_open()

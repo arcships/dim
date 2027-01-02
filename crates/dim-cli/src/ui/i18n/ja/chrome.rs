@@ -866,6 +866,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Ctrl+C clear, twice to exit · Ctrl+D exit on an empty draft" => {
             "Ctrl+C クリア、2 回で終了 · 空なら Ctrl+D で終了"
         }
+        "Ctrl+L models · F2 / Shift+F2 cycle models" => {
+            "Ctrl+L モデル選択 · F2 / Shift+F2 モデルを切り替え"
+        }
+        "Model: {model}" => "モデル: {model}",
+        "Only one selectable model available" => "選択可能なモデルは 1 つだけです",
         "Shift+Tab cycle permissions (composer focused)" => {
             "Shift+Tab 権限を切り替え（入力欄にフォーカス時）"
         }

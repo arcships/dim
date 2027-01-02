@@ -1642,6 +1642,11 @@ impl Worker {
                     self.send(Update::Notice(format!("Model switch failed: {error}")));
                 }
             }
+            Command::CycleModel(direction) => {
+                if let Err(error) = self.cycle_model_once(direction).await {
+                    self.send(Update::Notice(format!("Model switch failed: {error}")));
+                }
+            }
             Command::AskAnswers {
                 session_id,
                 call,
