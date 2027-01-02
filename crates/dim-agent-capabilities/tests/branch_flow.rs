@@ -6772,13 +6772,13 @@ async fn a_load_names_a_titleless_line_by_its_prompts_first_line_in_the_roster()
             break;
         }
     }
-    let mut published = session.publication("main").unwrap().watch();
     let through = session.sequence("main").unwrap();
     held.release();
-    while published.borrow_and_update().0 <= through {
-        published.changed().await.unwrap();
-    }
-    let events = chain_events(&session, "main", ..).await.unwrap();
+    let events = soon(until_events(&session, "main", |events| {
+        let start = events.partition_point(|event| event.sequence <= through);
+        roster_block(&events[start..]).is_some()
+    }))
+    .await;
     let (roster, _) = roster_block(&events).expect("the roster is keyed `branch:roster`");
     assert!(
         roster.contains(&format!("\n- {line}: watch the tests\n")),
