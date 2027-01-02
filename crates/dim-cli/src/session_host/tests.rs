@@ -3494,6 +3494,844 @@ async fn model_cycling_nonblocking_stop_submit_ordering_and_reconnect_discard() 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn model_cycling_submit_boundary_preserves_order_across_delayed_lookup_and_adopt() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut options = Options::parse(
+        [
+            "--home".into(),
+            home.path().to_str().unwrap().to_owned(),
+            "--resume".into(),
+            "s-live".into(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    options.set_workspace_path(home.path().to_str().unwrap().to_owned());
+
+    let rpcs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let recorded_rpcs = std::sync::Arc::clone(&rpcs);
+    let gate_query = std::sync::Arc::new(AtomicBool::new(false));
+    let gate_query_server = std::sync::Arc::clone(&gate_query);
+    let query_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+    let query_seen_server = std::sync::Arc::clone(&query_seen);
+    let query_release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let query_release_server = std::sync::Arc::clone(&query_release);
+    let gate_adopt = std::sync::Arc::new(AtomicBool::new(false));
+    let gate_adopt_server = std::sync::Arc::clone(&gate_adopt);
+    let adopt_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+    let adopt_seen_server = std::sync::Arc::clone(&adopt_seen);
+    let adopt_release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let adopt_release_server = std::sync::Arc::clone(&adopt_release);
+    let stop_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+    let stop_seen_server = std::sync::Arc::clone(&stop_seen);
+    let disconnect_on_query = std::sync::Arc::new(AtomicBool::new(false));
+    let disconnect_server = std::sync::Arc::clone(&disconnect_on_query);
+    let disconnect_release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let disconnect_release_server = std::sync::Arc::clone(&disconnect_release);
+
+    let server = tokio::spawn(async move {
+        let caps = serde_json::to_value(dim_agent_types::CatalogCapabilities::with_limits(
+            128_000, 16_384,
+        ))
+        .unwrap();
+        let row = |model_id: &str| {
+            json!({
+                "providerId": "p1",
+                "providerName": "p1",
+                "version": 1,
+                "disabled": false,
+                "preferences": {},
+                "model": {
+                    "id": model_id,
+                    "name": model_id,
+                    "unavailableReason": null,
+                    "capabilities": caps.clone(),
+                    "metadata": null,
+                }
+            })
+        };
+        for _conn in 0..2 {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let (reader, writer) = stream.into_split();
+            let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
+            let mut lines = BufReader::new(reader).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    break;
+                };
+                let method = request["method"].as_str().unwrap_or("").to_owned();
+                if method == "provider.models.query" {
+                    recorded_rpcs
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), String::new()));
+                    query_seen_server.notify_one();
+                    if disconnect_server.load(Ordering::SeqCst) {
+                        disconnect_release_server.notified().await;
+                        drop(writer);
+                        break;
+                    }
+                    let id = request["id"].clone();
+                    let reply = json!({"jsonrpc":"2.0","id":id,"result":{
+                        "models": [row("alpha"), row("beta"), row("gamma")],
+                        "next": null,
+                        "empty": [],
+                    }});
+                    if gate_query_server.load(Ordering::SeqCst) {
+                        let writer_clone = std::sync::Arc::clone(&writer);
+                        let release = std::sync::Arc::clone(&query_release_server);
+                        tokio::spawn(async move {
+                            release.notified().await;
+                            let mut guard = writer_clone.lock().await;
+                            let _ = guard.write_all(format!("{reply}\n").as_bytes()).await;
+                        });
+                    } else {
+                        let mut guard = writer.lock().await;
+                        if guard
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                if method == "session.model.update" {
+                    let model_id = request["params"]["modelId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    recorded_rpcs
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), model_id.clone()));
+                    adopt_seen_server.notify_one();
+                    let reply = json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "outcome":"adopted",
+                        "model":{
+                            "providerId": request["params"]["providerId"],
+                            "modelId": model_id,
+                        }
+                    }});
+                    if gate_adopt_server.load(Ordering::SeqCst) {
+                        let writer_clone = std::sync::Arc::clone(&writer);
+                        let release = std::sync::Arc::clone(&adopt_release_server);
+                        tokio::spawn(async move {
+                            release.notified().await;
+                            let mut guard = writer_clone.lock().await;
+                            let _ = guard.write_all(format!("{reply}\n").as_bytes()).await;
+                        });
+                    } else {
+                        let mut guard = writer.lock().await;
+                        if guard
+                            .write_all(format!("{reply}\n").as_bytes())
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                let reply = match method.as_str() {
+                    "hello" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "instanceId":"boundary-test","serverVersion":"test","protocolVersion":4,
+                        "features":[
+                            "session.create",
+                            "session.attach",
+                            "session.branches",
+                            "session.methods",
+                            "session.history",
+                            "session.history.latestTurn",
+                            "session.input.pending.blockPresence",
+                            "session.model.get",
+                            "provider.models.query"
+                        ],
+                        "daemonProfile":{"kind":"product"}
+                    }}),
+                    "session.attach" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "sequence":1,
+                        "model":{"providerId":"p1","modelId":"alpha"},
+                        "cwd":"/tmp"
+                    }}),
+                    "session.methods" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "methods":[
+                            {"name":"session.input.pending","mutating":false},
+                            {"name":"session.turn.get","mutating":false}
+                        ]
+                    }}),
+                    "session.branches" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "defaultBranchId":"main",
+                        "branches":[{"branchId":"main","state":"open","head":1}]
+                    }}),
+                    "session.history" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "events":[],"through":1,"nextAfter":1,"done":true
+                    }}),
+                    "session.input.pending" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "branchId":"main","through":1,"inputs":[],"next":null
+                    }}),
+                    "session.turn.get" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "branchId":"main","through":1,"turn":null,"output":null
+                    }}),
+                    "session.stop" => {
+                        recorded_rpcs
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), String::new()));
+                        stop_seen_server.notify_one();
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{}})
+                    }
+                    "session.submit" => {
+                        let submission_id = request["params"]["submissionId"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        recorded_rpcs
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), submission_id));
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"event":{}}})
+                    }
+                    "account.providers" => json!({"jsonrpc":"2.0","id":request["id"],"result":[]}),
+                    _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+                };
+                let mut guard = writer.lock().await;
+                if guard
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+
+    let client = Client::connect(&dim_client::ConnectionConfig {
+        endpoint,
+        server: dim_client::Server {
+            program: std::env::current_exe().unwrap(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "cli",
+        client_name: "dim-cli-test",
+        protocol_version: 4,
+    })
+    .await
+    .unwrap();
+    let (cmd_tx, cmd_rx) = unbounded_channel();
+    let (update_tx, update_rx) = mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let ctx = rutis::Ctx::root().unwrap();
+                run(options, client, None, cmd_rx, update_tx, ctx).await;
+            });
+    });
+
+    async fn wait_update(
+        update_rx: &mpsc::Receiver<Update>,
+        label: &str,
+        predicate: impl Fn(&Update) -> bool,
+    ) -> Update {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match update_rx.try_recv() {
+                Ok(update) if predicate(&update) => return update,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for {label}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("update channel closed before {label}");
+                }
+            }
+        }
+    }
+
+    let ordered_actions = |rpcs: &std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>| {
+        rpcs.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "session.model.update" || m == "session.submit")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    wait_update(
+        &update_rx,
+        "Ready(alpha)",
+        |u| matches!(u, Update::Ready(config) if config.model_id == "alpha"),
+    )
+    .await;
+
+    rpcs.lock().unwrap().clear();
+    gate_query.store(true, Ordering::SeqCst);
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), query_seen.notified())
+        .await
+        .expect("lookup query sent");
+    cmd_tx
+        .send(Command::SubmitDraft {
+            submission_id: "sub-forward".into(),
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+            parts: vec![DraftPart::Text("run on beta".into())],
+            mode: crate::model::session::SubmitMode::Queue,
+            preparation: None,
+        })
+        .unwrap();
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    cmd_tx
+        .send(Command::Stop {
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), stop_seen.notified())
+        .await
+        .expect("Stop must respond immediately while F2 -> Submit -> F2 is pending");
+    assert!(
+        ordered_actions(&rpcs).is_empty(),
+        "no adopt or submit may fire before delayed lookup returns: {:?}",
+        ordered_actions(&rpcs)
+    );
+
+    gate_query.store(false, Ordering::SeqCst);
+    query_release.notify_one();
+    wait_update(&update_rx, "Switched(gamma)", |u| {
+        matches!(
+            u,
+            Update::ModelCycled(ModelCycleNotice::Switched { configuration, .. })
+                if configuration.model_id == "gamma"
+        )
+    })
+    .await;
+    assert_eq!(
+        ordered_actions(&rpcs),
+        vec![
+            ("session.model.update".into(), "beta".into()),
+            ("session.submit".into(), "sub-forward".into()),
+            ("session.model.update".into(), "gamma".into()),
+        ],
+        "delayed lookup F2 -> Submit -> F2 must adopt beta, submit, then adopt gamma"
+    );
+
+    rpcs.lock().unwrap().clear();
+    gate_query.store(true, Ordering::SeqCst);
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Previous))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), query_seen.notified())
+        .await
+        .expect("reverse lookup query sent");
+    cmd_tx
+        .send(Command::SubmitDraft {
+            submission_id: "sub-reverse".into(),
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+            parts: vec![DraftPart::Text("reverse on beta".into())],
+            mode: crate::model::session::SubmitMode::Queue,
+            preparation: None,
+        })
+        .unwrap();
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Previous))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    gate_query.store(false, Ordering::SeqCst);
+    query_release.notify_one();
+    wait_update(&update_rx, "Switched(alpha)", |u| {
+        matches!(
+            u,
+            Update::ModelCycled(ModelCycleNotice::Switched { configuration, .. })
+                if configuration.model_id == "alpha"
+        )
+    })
+    .await;
+    assert_eq!(
+        ordered_actions(&rpcs),
+        vec![
+            ("session.model.update".into(), "beta".into()),
+            ("session.submit".into(), "sub-reverse".into()),
+            ("session.model.update".into(), "alpha".into()),
+        ],
+        "delayed lookup Shift+F2 -> Submit -> Shift+F2 must adopt beta, submit, then adopt alpha"
+    );
+
+    rpcs.lock().unwrap().clear();
+    gate_adopt.store(true, Ordering::SeqCst);
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), adopt_seen.notified())
+        .await
+        .expect("adopt(beta) sent");
+    cmd_tx
+        .send(Command::SubmitDraft {
+            submission_id: "sub-during-adopt".into(),
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+            parts: vec![DraftPart::Text("after adopt beta".into())],
+            mode: crate::model::session::SubmitMode::Queue,
+            preparation: None,
+        })
+        .unwrap();
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        ordered_actions(&rpcs),
+        vec![("session.model.update".into(), "beta".into())],
+        "while adopt(beta) is in flight, neither submit nor trailing F2 may run"
+    );
+    gate_adopt.store(false, Ordering::SeqCst);
+    adopt_release.notify_one();
+    wait_update(&update_rx, "Switched(gamma) after adopt", |u| {
+        matches!(
+            u,
+            Update::ModelCycled(ModelCycleNotice::Switched { configuration, .. })
+                if configuration.model_id == "gamma"
+        )
+    })
+    .await;
+    assert_eq!(
+        ordered_actions(&rpcs),
+        vec![
+            ("session.model.update".into(), "beta".into()),
+            ("session.submit".into(), "sub-during-adopt".into()),
+            ("session.model.update".into(), "gamma".into()),
+        ],
+        "delayed adopt F2 -> Submit -> F2 must finish adopt beta, submit, then adopt gamma"
+    );
+
+    rpcs.lock().unwrap().clear();
+    disconnect_on_query.store(true, Ordering::SeqCst);
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), query_seen.notified())
+        .await
+        .expect("disconnect lookup query sent");
+    cmd_tx
+        .send(Command::SubmitDraft {
+            submission_id: "sub-disconnect".into(),
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+            parts: vec![DraftPart::Text("lost on disconnect".into())],
+            mode: crate::model::session::SubmitMode::Queue,
+            preparation: None,
+        })
+        .unwrap();
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    disconnect_release.notify_one();
+    wait_update(&update_rx, "DraftNotSent", |u| {
+        matches!(
+            u,
+            Update::DraftNotSent { parts, message }
+                if message == "Reconnecting to App Server"
+                    && matches!(parts.as_slice(), [DraftPart::Text(text)] if text == "lost on disconnect")
+        )
+    })
+    .await;
+    wait_update(&update_rx, "Reconnected", |u| {
+        matches!(u, Update::Reconnected { .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        ordered_actions(&rpcs).is_empty(),
+        "neither submit nor trailing F2 may replay after reconnect: {:?}",
+        ordered_actions(&rpcs)
+    );
+    let query_count = rpcs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "provider.models.query")
+        .count();
+    assert_eq!(
+        query_count, 1,
+        "trailing F2 must be discarded on disconnect instead of issuing a new query after reconnect"
+    );
+
+    drop(cmd_tx);
+    let _ = tokio::task::spawn_blocking(move || runner.join()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn model_cycling_coalesces_per_submit_segment_and_cancel_drops_trailing_cycles() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut options = Options::parse(
+        [
+            "--home".into(),
+            home.path().to_str().unwrap().to_owned(),
+            "--resume".into(),
+            "s-live".into(),
+        ]
+        .into_iter(),
+    )
+    .unwrap();
+    options.set_workspace_path(home.path().to_str().unwrap().to_owned());
+
+    let rpcs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+    let recorded_rpcs = std::sync::Arc::clone(&rpcs);
+    let gate_query = std::sync::Arc::new(AtomicBool::new(false));
+    let gate_query_server = std::sync::Arc::clone(&gate_query);
+    let query_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+    let query_seen_server = std::sync::Arc::clone(&query_seen);
+    let query_release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let query_release_server = std::sync::Arc::clone(&query_release);
+    let submit_seen = std::sync::Arc::new(tokio::sync::Notify::new());
+    let submit_seen_server = std::sync::Arc::clone(&submit_seen);
+
+    let server = tokio::spawn(async move {
+        let caps = serde_json::to_value(dim_agent_types::CatalogCapabilities::with_limits(
+            128_000, 16_384,
+        ))
+        .unwrap();
+        let row = |model_id: &str| {
+            json!({
+                "providerId": "p1",
+                "providerName": "p1",
+                "version": 1,
+                "disabled": false,
+                "preferences": {},
+                "model": {
+                    "id": model_id,
+                    "name": model_id,
+                    "unavailableReason": null,
+                    "capabilities": caps.clone(),
+                    "metadata": null,
+                }
+            })
+        };
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (reader, writer) = stream.into_split();
+        let writer = std::sync::Arc::new(tokio::sync::Mutex::new(writer));
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                break;
+            };
+            let method = request["method"].as_str().unwrap_or("").to_owned();
+            if method == "provider.models.query" {
+                recorded_rpcs
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), String::new()));
+                query_seen_server.notify_one();
+                let id = request["id"].clone();
+                let reply = json!({"jsonrpc":"2.0","id":id,"result":{
+                    "models": [row("alpha"), row("beta"), row("gamma"), row("delta")],
+                    "next": null,
+                    "empty": [],
+                }});
+                if gate_query_server.load(Ordering::SeqCst) {
+                    let writer_clone = std::sync::Arc::clone(&writer);
+                    let release = std::sync::Arc::clone(&query_release_server);
+                    tokio::spawn(async move {
+                        release.notified().await;
+                        let mut guard = writer_clone.lock().await;
+                        let _ = guard.write_all(format!("{reply}\n").as_bytes()).await;
+                    });
+                } else {
+                    let mut guard = writer.lock().await;
+                    if guard
+                        .write_all(format!("{reply}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                continue;
+            }
+            let reply = match method.as_str() {
+                "hello" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "instanceId":"coalesce-cancel-test","serverVersion":"test","protocolVersion":4,
+                    "features":[
+                        "session.create",
+                        "session.attach",
+                        "session.branches",
+                        "session.methods",
+                        "session.history",
+                        "session.history.latestTurn",
+                        "session.input.pending.blockPresence",
+                        "session.model.get",
+                        "provider.models.query"
+                    ],
+                    "daemonProfile":{"kind":"product"}
+                }}),
+                "session.attach" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "sequence":1,
+                    "model":{"providerId":"p1","modelId":"alpha"},
+                    "cwd":"/tmp"
+                }}),
+                "session.methods" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "methods":[
+                        {"name":"session.input.pending","mutating":false},
+                        {"name":"session.turn.get","mutating":false}
+                    ]
+                }}),
+                "session.branches" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "defaultBranchId":"main",
+                    "branches":[{"branchId":"main","state":"open","head":1}]
+                }}),
+                "session.history" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "events":[],"through":1,"nextAfter":1,"done":true
+                }}),
+                "session.input.pending" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "branchId":"main","through":1,"inputs":[],"next":null
+                }}),
+                "session.turn.get" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "branchId":"main","through":1,"turn":null,"output":null
+                }}),
+                "session.model.update" => {
+                    let model_id = request["params"]["modelId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    recorded_rpcs
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), model_id.clone()));
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "outcome":"adopted",
+                        "model":{
+                            "providerId": request["params"]["providerId"],
+                            "modelId": model_id,
+                        }
+                    }})
+                }
+                "session.submit" => {
+                    let submission_id = request["params"]["submissionId"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_owned();
+                    recorded_rpcs
+                        .lock()
+                        .unwrap()
+                        .push((method.clone(), submission_id));
+                    submit_seen_server.notify_one();
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":{"event":{}}})
+                }
+                "account.providers" => json!({"jsonrpc":"2.0","id":request["id"],"result":[]}),
+                _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{}}),
+            };
+            let mut guard = writer.lock().await;
+            if guard
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let client = Client::connect(&dim_client::ConnectionConfig {
+        endpoint,
+        server: dim_client::Server {
+            program: std::env::current_exe().unwrap(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "cli",
+        client_name: "dim-cli-test",
+        protocol_version: 4,
+    })
+    .await
+    .unwrap();
+    let (cmd_tx, cmd_rx) = unbounded_channel();
+    let (update_tx, update_rx) = mpsc::channel();
+    let runner = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let ctx = rutis::Ctx::root().unwrap();
+                run(options, client, None, cmd_rx, update_tx, ctx).await;
+            });
+    });
+
+    async fn wait_update(
+        update_rx: &mpsc::Receiver<Update>,
+        label: &str,
+        predicate: impl Fn(&Update) -> bool,
+    ) -> Update {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match update_rx.try_recv() {
+                Ok(update) if predicate(&update) => return update,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for {label}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("update channel closed before {label}");
+                }
+            }
+        }
+    }
+
+    let ordered_actions = |rpcs: &std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>| {
+        rpcs.lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "session.model.update" || m == "session.submit")
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    wait_update(
+        &update_rx,
+        "Ready(alpha)",
+        |u| matches!(u, Update::Ready(config) if config.model_id == "alpha"),
+    )
+    .await;
+
+    rpcs.lock().unwrap().clear();
+    gate_query.store(true, Ordering::SeqCst);
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), query_seen.notified())
+        .await
+        .expect("coalesced lookup query sent");
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    cmd_tx
+        .send(Command::SubmitDraft {
+            submission_id: "sub-gamma".into(),
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+            parts: vec![DraftPart::Text("on gamma".into())],
+            mode: crate::model::session::SubmitMode::Queue,
+            preparation: None,
+        })
+        .unwrap();
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    gate_query.store(false, Ordering::SeqCst);
+    query_release.notify_one();
+    wait_update(&update_rx, "Switched(alpha)", |u| {
+        matches!(
+            u,
+            Update::ModelCycled(ModelCycleNotice::Switched { configuration, .. })
+                if configuration.model_id == "alpha"
+        )
+    })
+    .await;
+    assert_eq!(
+        ordered_actions(&rpcs),
+        vec![
+            ("session.model.update".into(), "gamma".into()),
+            ("session.submit".into(), "sub-gamma".into()),
+            ("session.model.update".into(), "alpha".into()),
+        ],
+        "consecutive cycles before and after a submit must coalesce within their own segment"
+    );
+
+    rpcs.lock().unwrap().clear();
+    gate_query.store(true, Ordering::SeqCst);
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), query_seen.notified())
+        .await
+        .expect("cancelled lookup query sent");
+    cmd_tx
+        .send(Command::SubmitDraft {
+            submission_id: "sub-after-select".into(),
+            session: Origin::Session("s-live".into()),
+            line: "main".into(),
+            parts: vec![DraftPart::Text("on delta".into())],
+            mode: crate::model::session::SubmitMode::Queue,
+            preparation: None,
+        })
+        .unwrap();
+    cmd_tx
+        .send(Command::CycleModel(ModelCycleDirection::Next))
+        .unwrap();
+    cmd_tx
+        .send(Command::SelectModel {
+            provider_id: "p1".into(),
+            model_id: "delta".into(),
+            reasoning_effort: None,
+            label: "delta".into(),
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), submit_seen.notified())
+        .await
+        .expect("deferred submit runs after explicit SelectModel");
+    gate_query.store(false, Ordering::SeqCst);
+    query_release.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        ordered_actions(&rpcs),
+        vec![
+            ("session.model.update".into(), "delta".into()),
+            ("session.submit".into(), "sub-after-select".into()),
+        ],
+        "cancelling a model cycle via SelectModel must drop trailing queued CycleModel commands"
+    );
+
+    drop(cmd_tx);
+    let _ = tokio::task::spawn_blocking(move || runner.join()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), server).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn worker_resolves_caches_and_refreshes_provider_display_names() {
     use std::os::unix::fs::PermissionsExt;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

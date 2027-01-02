@@ -183,10 +183,10 @@ impl Drop for SessionHost {
 
 async fn next_command(
     commands: &mut UnboundedReceiver<Command>,
-    ready_submits: &mut std::collections::VecDeque<Command>,
+    deferred_commands: &mut std::collections::VecDeque<Command>,
     drain_ready: bool,
 ) -> Option<Command> {
-    if drain_ready && let Some(command) = ready_submits.pop_front() {
+    if drain_ready && let Some(command) = deferred_commands.pop_front() {
         return Some(command);
     }
     commands.recv().await
@@ -291,7 +291,7 @@ struct Worker {
     shell_stops: Vec<u64>,
     model: Option<Configuration>,
     model_cycle: Option<providers_auth::ModelCycle>,
-    ready_submits: std::collections::VecDeque<Command>,
+    deferred_commands: std::collections::VecDeque<Command>,
     provider_names: std::collections::HashMap<String, Option<String>>,
     line_configurations: std::collections::HashMap<String, LineConfiguration>,
     unreadable_line: Option<String>,
@@ -508,7 +508,7 @@ async fn run(
             .filter(|_| worker.output_request.is_none());
         let drain_ready = worker.model_cycle.is_none();
         tokio::select! {
-            command = next_command(&mut commands, &mut worker.ready_submits, drain_ready) => {
+            command = next_command(&mut commands, &mut worker.deferred_commands, drain_ready) => {
                 let Some(command) = command else { break };
                 let Some(command) = worker.typed_command(command) else { continue };
                 let Some(command) = worker.defer_submit_during_model_cycle(command) else {

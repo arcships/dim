@@ -201,7 +201,7 @@ impl Worker {
             shell_stops: Vec::new(),
             model: None,
             model_cycle: None,
-            ready_submits: std::collections::VecDeque::new(),
+            deferred_commands: std::collections::VecDeque::new(),
             provider_names: Default::default(),
             line_configurations: Default::default(),
             unreadable_line: None,

@@ -46,7 +46,6 @@ struct CycleState {
     directions: Vec<ModelCycleDirection>,
     after_adopt: Vec<ModelCycleDirection>,
     candidates: Vec<CycleCandidate>,
-    deferred_submits: std::collections::VecDeque<Command>,
 }
 
 pub(super) struct ModelCycle {
@@ -883,9 +882,9 @@ impl Worker {
         if matches!(
             command,
             Command::Submit { .. } | Command::SubmitDraft { .. } | Command::SubmitNow { .. }
-        ) && let Some(cycle) = &mut self.model_cycle
+        ) && self.model_cycle.is_some()
         {
-            cycle.state.deferred_submits.push_back(command);
+            self.deferred_commands.push_back(command);
             return None;
         }
         Some(command)
@@ -905,25 +904,17 @@ impl Worker {
     }
 
     pub(super) fn cancel_model_cycle(&mut self) {
-        if let Some(cycle) = self.model_cycle.take() {
-            self.ready_submits.extend(cycle.state.deferred_submits);
-        }
+        self.model_cycle = None;
+        self.deferred_commands
+            .retain(|command| !matches!(command, Command::CycleModel(_)));
     }
 
     pub(super) fn cancel_model_cycle_for_reconnect(&mut self) {
-        if let Some(cycle) = self.model_cycle.take() {
-            for command in cycle.state.deferred_submits {
+        self.model_cycle = None;
+        while let Some(command) = self.deferred_commands.pop_front() {
+            if !matches!(command, Command::CycleModel(_)) {
                 self.reject_reconnecting_command(command);
             }
-        }
-        while let Some(command) = self.ready_submits.pop_front() {
-            self.reject_reconnecting_command(command);
-        }
-    }
-
-    fn finish_model_cycle(&mut self) {
-        if let Some(cycle) = self.model_cycle.take() {
-            self.ready_submits.extend(cycle.state.deferred_submits);
         }
     }
 
@@ -931,7 +922,7 @@ impl Worker {
         if client::is_reconnectable_error(&error) {
             return Err(error);
         }
-        self.finish_model_cycle();
+        self.model_cycle = None;
         self.send(Update::Notice(format!("Model switch failed: {error}")));
         Ok(())
     }
@@ -942,6 +933,11 @@ impl Worker {
     ) -> crate::Result<()> {
         if let Some(cycle) = &mut self.model_cycle {
             if cycle.state.session_id == self.session_id && cycle.state.branch_id == self.focus {
+                if !self.deferred_commands.is_empty() {
+                    self.deferred_commands
+                        .push_back(Command::CycleModel(direction));
+                    return Ok(());
+                }
                 match &cycle.stage {
                     CycleStage::ReadLineConfig { .. }
                     | CycleStage::QueryShortlist { .. }
@@ -952,16 +948,20 @@ impl Worker {
             }
             self.cancel_model_cycle();
         }
+        let mut directions = vec![direction];
+        while let Some(Command::CycleModel(next)) = self.deferred_commands.front() {
+            directions.push(*next);
+            self.deferred_commands.pop_front();
+        }
         let session_id = self.session_id.clone();
         let branch_id = self.focus.clone();
         let shortlist = crate::client::configure::config::saved_model_shortlist(&self.options.home);
         let state = CycleState {
             session_id: session_id.clone(),
             branch_id: branch_id.clone(),
-            directions: vec![direction],
+            directions,
             after_adopt: Vec::new(),
             candidates: Vec::new(),
-            deferred_submits: std::collections::VecDeque::new(),
         };
         if !session_id.is_empty()
             && branch_id != self.default_branch
@@ -1060,7 +1060,8 @@ impl Worker {
             return Ok(());
         };
         if state.session_id != self.session_id || state.branch_id != self.focus {
-            self.ready_submits.extend(state.deferred_submits);
+            self.deferred_commands
+                .retain(|command| !matches!(command, Command::CycleModel(_)));
             return Ok(());
         }
         match stage {
@@ -1071,16 +1072,7 @@ impl Worker {
                 debug_assert_eq!(request_id, id);
                 let value = match result {
                     Ok(value) => value,
-                    Err(error) => {
-                        self.model_cycle = Some(ModelCycle {
-                            state,
-                            stage: CycleStage::ReadLineConfig {
-                                request_id,
-                                shortlist,
-                            },
-                        });
-                        return self.fail_model_cycle(error);
-                    }
+                    Err(error) => return self.fail_model_cycle(error),
                 };
                 if let Ok(reply) =
                     serde_json::from_value::<dim_client::wire::AdoptedConfiguration>(value)
@@ -1101,16 +1093,7 @@ impl Worker {
                 }
                 let stage = match self.begin_cycle_lookup(shortlist).await {
                     Ok(stage) => stage,
-                    Err(error) => {
-                        self.model_cycle = Some(ModelCycle {
-                            state,
-                            stage: CycleStage::QueryCatalog {
-                                request_id: 0,
-                                seen: std::collections::HashSet::new(),
-                            },
-                        });
-                        return self.fail_model_cycle(error);
-                    }
+                    Err(error) => return self.fail_model_cycle(error),
                 };
                 self.model_cycle = Some(ModelCycle { state, stage });
                 Ok(())
@@ -1136,33 +1119,11 @@ impl Worker {
                 let (_, slot) = in_flight.remove(pos);
                 let value = match result {
                     Ok(value) => value,
-                    Err(error) => {
-                        self.model_cycle = Some(ModelCycle {
-                            state,
-                            stage: CycleStage::QueryShortlist {
-                                in_flight,
-                                shortlist,
-                                resolved,
-                                next_index,
-                            },
-                        });
-                        return self.fail_model_cycle(error);
-                    }
+                    Err(error) => return self.fail_model_cycle(error),
                 };
                 let page = match parse_cycle_page(value) {
                     Ok(page) => page,
-                    Err(error) => {
-                        self.model_cycle = Some(ModelCycle {
-                            state,
-                            stage: CycleStage::QueryShortlist {
-                                in_flight,
-                                shortlist,
-                                resolved,
-                                next_index,
-                            },
-                        });
-                        return self.fail_model_cycle(error);
-                    }
+                    Err(error) => return self.fail_model_cycle(error),
                 };
                 for candidate in &page.candidates {
                     self.remember_provider_name(&candidate.provider_id, &candidate.provider_name);
@@ -1180,18 +1141,7 @@ impl Worker {
                             in_flight.push((request_id, next_index));
                             next_index += 1;
                         }
-                        Err(error) => {
-                            self.model_cycle = Some(ModelCycle {
-                                state,
-                                stage: CycleStage::QueryShortlist {
-                                    in_flight,
-                                    shortlist,
-                                    resolved,
-                                    next_index,
-                                },
-                            });
-                            return self.fail_model_cycle(error);
-                        }
+                        Err(error) => return self.fail_model_cycle(error),
                     }
                 }
                 if !in_flight.is_empty() {
@@ -1210,16 +1160,7 @@ impl Worker {
                 if candidates.is_empty() {
                     let request_id = match self.send_catalog_cycle_query(None).await {
                         Ok(request_id) => request_id,
-                        Err(error) => {
-                            self.model_cycle = Some(ModelCycle {
-                                state,
-                                stage: CycleStage::QueryCatalog {
-                                    request_id: 0,
-                                    seen: std::collections::HashSet::new(),
-                                },
-                            });
-                            return self.fail_model_cycle(error);
-                        }
+                        Err(error) => return self.fail_model_cycle(error),
                     };
                     self.model_cycle = Some(ModelCycle {
                         state,
@@ -1240,23 +1181,11 @@ impl Worker {
                 debug_assert_eq!(request_id, id);
                 let value = match result {
                     Ok(value) => value,
-                    Err(error) => {
-                        self.model_cycle = Some(ModelCycle {
-                            state,
-                            stage: CycleStage::QueryCatalog { request_id, seen },
-                        });
-                        return self.fail_model_cycle(error);
-                    }
+                    Err(error) => return self.fail_model_cycle(error),
                 };
                 let page = match parse_cycle_page(value) {
                     Ok(page) => page,
-                    Err(error) => {
-                        self.model_cycle = Some(ModelCycle {
-                            state,
-                            stage: CycleStage::QueryCatalog { request_id, seen },
-                        });
-                        return self.fail_model_cycle(error);
-                    }
+                    Err(error) => return self.fail_model_cycle(error),
                 };
                 for candidate in &page.candidates {
                     self.remember_provider_name(&candidate.provider_id, &candidate.provider_name);
@@ -1267,13 +1196,7 @@ impl Worker {
                 {
                     let request_id = match self.send_catalog_cycle_query(Some(&next)).await {
                         Ok(request_id) => request_id,
-                        Err(error) => {
-                            self.model_cycle = Some(ModelCycle {
-                                state,
-                                stage: CycleStage::QueryCatalog { request_id, seen },
-                            });
-                            return self.fail_model_cycle(error);
-                        }
+                        Err(error) => return self.fail_model_cycle(error),
                     };
                     self.model_cycle = Some(ModelCycle {
                         state,
@@ -1293,10 +1216,6 @@ impl Worker {
                     Ok(value) => value,
                     Err(error) => {
                         if client::is_reconnectable_error(&error) {
-                            self.model_cycle = Some(ModelCycle {
-                                state,
-                                stage: CycleStage::Adopt { request_id, target },
-                            });
                             return Err(error);
                         }
                         let error = crate::model_adoption_error(
@@ -1305,22 +1224,12 @@ impl Worker {
                             error,
                         )
                         .await;
-                        self.model_cycle = Some(ModelCycle {
-                            state,
-                            stage: CycleStage::Adopt { request_id, target },
-                        });
                         return self.fail_model_cycle(error);
                     }
                 };
                 let updated: Updated = match serde_json::from_value(value) {
                     Ok(updated) => updated,
-                    Err(error) => {
-                        self.model_cycle = Some(ModelCycle {
-                            state,
-                            stage: CycleStage::Adopt { request_id, target },
-                        });
-                        return self.fail_model_cycle(error.into());
-                    }
+                    Err(error) => return self.fail_model_cycle(error.into()),
                 };
                 let existing = self.branch_configuration(&state.branch_id).cloned();
                 let configuration = build_adopted_configuration(
@@ -1342,7 +1251,6 @@ impl Worker {
                     state.directions = std::mem::take(&mut state.after_adopt);
                     return self.dispatch_cycle_target(state).await;
                 }
-                self.ready_submits.extend(state.deferred_submits);
                 Ok(())
             }
         }
@@ -1351,7 +1259,6 @@ impl Worker {
     async fn dispatch_cycle_target(&mut self, mut state: CycleState) -> crate::Result<()> {
         if state.candidates.is_empty() {
             self.send(Update::ModelCycled(ModelCycleNotice::NoneAvailable));
-            self.ready_submits.extend(state.deferred_submits);
             return Ok(());
         }
         let current_config = self.branch_configuration(&state.branch_id).cloned();
@@ -1361,7 +1268,6 @@ impl Worker {
         let directions = std::mem::take(&mut state.directions);
         let Some(target) = cycle_target(&state.candidates, current, &directions).cloned() else {
             self.send(Update::ModelCycled(ModelCycleNotice::NoneAvailable));
-            self.ready_submits.extend(state.deferred_submits);
             return Ok(());
         };
         if current == Some((target.provider_id.as_str(), target.model_id.as_str())) {
@@ -1382,7 +1288,6 @@ impl Worker {
                 }
             };
             self.send(Update::ModelCycled(notice));
-            self.ready_submits.extend(state.deferred_submits);
             return Ok(());
         }
         if state.session_id.is_empty() {
@@ -1402,7 +1307,6 @@ impl Worker {
                 configuration: Box::new(configuration),
                 provider_name,
             }));
-            self.ready_submits.extend(state.deferred_submits);
             return Ok(());
         }
         let params = json!({
@@ -1413,16 +1317,7 @@ impl Worker {
         });
         let request_id = match self.client.send("session.model.update", params).await {
             Ok(request_id) => request_id,
-            Err(error) => {
-                self.model_cycle = Some(ModelCycle {
-                    state,
-                    stage: CycleStage::Adopt {
-                        request_id: 0,
-                        target,
-                    },
-                });
-                return self.fail_model_cycle(error);
-            }
+            Err(error) => return self.fail_model_cycle(error),
         };
         self.model_cycle = Some(ModelCycle {
             state,
