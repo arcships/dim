@@ -1738,7 +1738,7 @@ async fn managed_provider_selection_http_recovery_and_restart_flow() {
     fs::remove_dir_all(home).unwrap();
 }
 
-const WEBP: &str = "UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==";
+const GIF: &str = "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7";
 
 #[tokio::test]
 async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
@@ -1816,8 +1816,8 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
                     dim_agent_types::MessagePart::Image {
                         source: dim_agent_types::ImageSource {
                             source_type: dim_agent_types::ImageSourceType::Base64,
-                            media_type: "image/webp".into(),
-                            data: Some(WEBP.into()),
+                            media_type: "image/gif".into(),
+                            data: Some(GIF.into()),
                             url: None,
                             file_id: None,
                         },
@@ -1835,7 +1835,7 @@ async fn the_managed_grok_route_takes_only_the_native_xai_image_formats() {
     assert_eq!(
         f.model_requests.lock().unwrap().len(),
         sent,
-        "the Grok route refuses the WebP before sending"
+        "the Grok route refuses the GIF before sending"
     );
     root.shutdown().await.unwrap();
     server.abort();

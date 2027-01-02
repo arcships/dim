@@ -516,7 +516,7 @@ impl Worker {
             if branch_id == self.default_branch && event.sequence > self.model_through {
                 self.model_through = event.sequence;
                 self.model = Some(configuration.clone());
-                self.send(Update::Ready(configuration.clone()));
+                self.send_ready(configuration.clone());
             }
         }
         self.discover_task_branches(&event);

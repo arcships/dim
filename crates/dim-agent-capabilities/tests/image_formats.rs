@@ -53,8 +53,8 @@ fn a_destination_takes_only_the_image_formats_its_protocol_documents() {
         Destination {
             protocol: Some(ModelProtocol::OpenaiCompatible),
             preset: Some("xai"),
-            takes: &["image/png", "image/jpeg"],
-            refuses: &["image/webp", "image/gif", "image/heic"],
+            takes: &["image/png", "image/jpeg", "image/webp"],
+            refuses: &["image/gif", "image/heic"],
         },
         Destination {
             protocol: Some(ModelProtocol::Bedrock),
@@ -77,14 +77,14 @@ fn a_destination_takes_only_the_image_formats_its_protocol_documents() {
         Destination {
             protocol: Some(ModelProtocol::Xai),
             preset: None,
-            takes: &["image/png", "image/jpeg"],
-            refuses: &["image/webp", "image/gif", "image/heic"],
+            takes: &["image/png", "image/jpeg", "image/webp"],
+            refuses: &["image/gif", "image/heic"],
         },
         Destination {
             protocol: Some(ModelProtocol::XaiResponses),
             preset: None,
-            takes: &["image/png", "image/jpeg"],
-            refuses: &["image/webp", "image/gif", "image/heic"],
+            takes: &["image/png", "image/jpeg", "image/webp"],
+            refuses: &["image/gif", "image/heic"],
         },
     ];
     for destination in destinations {

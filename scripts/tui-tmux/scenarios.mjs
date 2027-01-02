@@ -3683,6 +3683,9 @@ const scenarios = [
 
       await terminal.sendPrompt('a turn through the added provider');
       await terminal.waitFor(ANSWER);
+      await terminal.waitFor('Fixture provider / fixture-model', {
+        describe: 'composer border shows custom provider display name',
+      });
       const turn = await waitForRequest(
         tui.model,
         (request) =>
@@ -3694,6 +3697,9 @@ const scenarios = [
 
       tui.stopDaemon();
       const restarted = await open();
+      await restarted.waitFor('Fixture provider / fixture-model', {
+        describe: 'restarted composer border shows custom provider display name instead of UUID',
+      });
       restarted.send('/connect');
       restarted.key('Enter');
       restarted.send('Fixture');

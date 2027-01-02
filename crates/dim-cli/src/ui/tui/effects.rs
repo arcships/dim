@@ -499,7 +499,8 @@ impl App {
                         super::remote_access::RemoteAccess::after_login(self.home.clone()),
                     )));
                 } else {
-                    let mut models = ModelsPanel::new();
+                    let shortlist = crate::ui::config::saved_model_shortlist(&self.home);
+                    let mut models = ModelsPanel::new(shortlist);
                     if provider_id == crate::commands::login::CHATGPT_PROVIDER_ID {
                         let effect = models.paste("OpenAI ChatGPT");
                         self.prompt = Some(Prompt::Models(Box::new(models)));
@@ -511,7 +512,8 @@ impl App {
                 }
             }
             Effect::OpenModels => {
-                self.prompt = Some(Prompt::Models(Box::new(ModelsPanel::new())));
+                let shortlist = crate::ui::config::saved_model_shortlist(&self.home);
+                self.prompt = Some(Prompt::Models(Box::new(ModelsPanel::new(shortlist))));
                 self.host.send(Command::ListModels);
             }
             Effect::Logout(target) => self.host.send(Command::Logout(target)),
@@ -564,6 +566,25 @@ impl App {
                     reasoning_effort,
                     label,
                 });
+            }
+            Effect::UpdateModelShortlist(change) => {
+                match crate::ui::config::update_model_shortlist(&self.home, &change) {
+                    Ok(committed) => {
+                        let follow_up = match &mut self.prompt {
+                            Some(Prompt::Models(panel)) => {
+                                panel.apply_shortlist(committed, &change)
+                            }
+                            _ => Effect::None,
+                        };
+                        self.apply_effect(follow_up);
+                    }
+                    Err(error) => {
+                        self.set_notice(tf(
+                            "Model shortlist not saved: {error}",
+                            &[("error", &error)],
+                        ));
+                    }
+                }
             }
             Effect::SetEffort { model, value } => {
                 self.prompt = None;

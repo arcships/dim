@@ -1284,6 +1284,10 @@ pub enum Update {
     },
     Ready(Configuration),
     NoModel,
+    ProviderName {
+        provider_id: String,
+        display_name: Option<String>,
+    },
     ModelFeatures {
         images: bool,
         service_tiers: bool,

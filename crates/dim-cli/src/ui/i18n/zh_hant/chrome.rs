@@ -739,8 +739,20 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "{unavailable} unavailable, {disabled} disabled" => {
             "{unavailable} 個不可用、{disabled} 個已停用"
         }
-        "Enter select + default · ←/→ effort · Tab section · Esc clear/close" => {
-            "Enter 選擇並設為預設 · ←/→ 推理強度 · Tab 切換區段 · Esc 清除/關閉"
+        "Models · Shortlist" => "模型 · 常用清單",
+        "Models · All" => "模型 · 全部",
+        "No shortlisted models available. Ctrl+L shows all." => {
+            "目前沒有可用的常用模型。按 Ctrl+L 顯示全部。"
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Tab · Esc" => {
+            "Enter 選擇並設為預設 · ←/→ 推理強度 · Ctrl+S 常用清單 · Tab · Esc"
+        }
+        "Enter select + default · ←/→ effort · Ctrl+S shortlist · Ctrl+L all/shortlist · Tab · Esc" => {
+            "Enter 選擇並設為預設 · ←/→ 推理強度 · Ctrl+S 常用清單 · Ctrl+L 全部/常用 · Tab · Esc"
+        }
+        "Model shortlist not saved: {error}" => "模型常用清單未儲存：{error}",
+        "In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all" => {
+            "在 /models 中：Ctrl+S 切換常用清單 · Ctrl+L 切換常用/全部"
         }
         "Enter change · Tab section · Esc clear/close" => {
             "Enter 變更 · Tab 切換區段 · Esc 清除/關閉"

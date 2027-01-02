@@ -126,7 +126,7 @@ impl App {
                         || configuration.model_id != shown.model_id
                 });
                 self.compaction_adopted = Some(configuration.clone());
-                self.label = Some(ModelLabel::new(&configuration));
+                self.label = Some(ModelLabel::new(&configuration, None));
                 let open = matches!(&self.prompt, Some(Prompt::Settings(_)));
                 if switched {
                     self.compaction_setting = None;
@@ -154,6 +154,16 @@ impl App {
                 self.compaction_setting = None;
                 self.compaction_adopted = None;
                 self.label = None;
+            }
+            Update::ProviderName {
+                provider_id,
+                display_name,
+            } => {
+                if let Some(label) = &mut self.label
+                    && label.provider_id == provider_id
+                {
+                    label.set_provider_name(display_name.as_deref());
+                }
             }
             Update::ModelFeatures {
                 images,
@@ -999,10 +1009,12 @@ impl App {
                 );
             }
             Update::ModelPolicy(update) => {
-                if let Some(Prompt::Models(panel)) = &mut self.prompt
-                    && let Some(notice) = panel.set_policy(update)
-                {
-                    self.set_notice(notice);
+                if let Some(Prompt::Models(panel)) = &mut self.prompt {
+                    let (notice, effect) = panel.set_policy(update);
+                    if let Some(notice) = notice {
+                        self.set_notice(notice);
+                    }
+                    self.apply_effect(effect);
                 }
             }
             Update::ShellProgress {

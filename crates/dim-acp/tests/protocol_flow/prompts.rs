@@ -5,6 +5,8 @@ use super::*;
 mod extensions;
 #[path = "resume.rs"]
 mod resume;
+#[path = "skills.rs"]
+mod skills;
 
 impl Controls {
     async fn clients(&mut self, count: usize) {

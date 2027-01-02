@@ -1270,7 +1270,7 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
     let gif_bytes = STANDARD
         .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
         .unwrap();
-    std::fs::write(&gif_path, gif_bytes).unwrap();
+    std::fs::write(&gif_path, &gif_bytes).unwrap();
     let gif_import = client
         .rpc(
             "attachment.import",
@@ -1278,8 +1278,19 @@ async fn imported_image_is_a_session_reference_and_reads_are_scoped() {
         )
         .await;
     let gif = &gif_import["result"]["image"];
-    assert_eq!(gif["mediaType"], "image/gif", "{gif_import}");
-    let gif_block = json!({"type":"image","source":gif});
+    assert_eq!(gif["mediaType"], "image/png", "{gif_import}");
+    let legacy_gif = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(
+        &*server.service::<SessionFiles>().unwrap(),
+    )
+    .put(
+        session.clone(),
+        "legacy.gif".into(),
+        gif_bytes,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let gif_block = json!({"type":"image","source":{"type":"file","fileId":legacy_gif.file_id,"mediaType":"image/gif"}});
     for provider in ["local", "restricted"] {
         selected.provider_id = provider.into();
         selected.model_id = "scripted".into();
@@ -1540,9 +1551,20 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
             )
             .await;
         assert_eq!(
-            imported["result"]["image"]["mediaType"], "image/gif",
+            imported["result"]["image"]["mediaType"], "image/png",
             "{imported}"
         );
+        let legacy_gif = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(
+            &*server.service::<SessionFiles>().unwrap(),
+        )
+        .put(
+            session.clone(),
+            "legacy.gif".into(),
+            std::fs::read(&gif).unwrap(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
         let disconnected = client.rpc("provider.update",json!({"providerId":provider, "expectedVersion":created["result"]["version"],"patch":{"credential":{"action":"clear"},"enabled":false}})).await;
         assert!(
             disconnected.get("error").is_none(),
@@ -1551,7 +1573,7 @@ async fn restored_selections_use_the_stored_protocol_for_image_admission() {
         cases.push((
             driver,
             session,
-            json!({"type":"image","source":imported["result"]["image"]}),
+            json!({"type":"image","source":{"type":"file","fileId":legacy_gif.file_id,"mediaType":"image/gif"}}),
         ));
     }
     drop(client);
@@ -2591,4 +2613,255 @@ async fn an_empty_image_file_id_keeps_the_base_invalid_id_message_at_submit() {
     );
     server.shutdown();
     server.join().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imported_still_gif_and_webp_reach_gemini_and_xai_as_pixels() {
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::Uri,
+        response::sse::{Event, Sse},
+    };
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use dim_agent_capabilities::{
+        defaults::adapters::DefaultPrepareModelPlugin,
+        history::HistoryRenderer,
+        host::{CompactionStrategyHost, ContextModelHost, IdentityContext, PrepareContextHost},
+    };
+    use dim_agent_runtime::Feature;
+    use dim_agent_types::{ModelCapabilities, ModelCapabilitySnapshot, ModelId};
+    use std::convert::Infallible;
+
+    async fn endpoint(
+        State(seen): State<Arc<Mutex<Vec<Value>>>>,
+        uri: Uri,
+        Json(body): Json<Value>,
+    ) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+        seen.lock().unwrap().push(body.clone());
+        let frames: Vec<Value> = if uri.path().ends_with("/responses") {
+            vec![
+                json!({"type":"response.created","response":{"id":"resp-1","created_at":1,"model":body["model"]}}),
+                json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","content":[]}}),
+                json!({"type":"response.content_part.added","item_id":"msg-1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+                json!({"type":"response.output_text.delta","item_id":"msg-1","output_index":0,"content_index":0,"delta":"seen"}),
+                json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","content":[{"type":"output_text","text":"seen","annotations":[]}]}}),
+                json!({"type":"response.completed","response":{"id":"resp-1","status":"completed","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}),
+            ]
+        } else if uri.path().contains(":streamGenerateContent") {
+            vec![
+                json!({"candidates":[{"content":{"role":"model","parts":[{"text":"seen"}]},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":3,"totalTokenCount":10}}),
+            ]
+        } else {
+            vec![
+                json!({"id":"c1","object":"chat.completion.chunk","created":0,"model":body["model"],"choices":[{"index":0,"delta":{"content":"seen"},"finish_reason":"stop"}]}),
+            ]
+        };
+        Sse::new(futures_util::stream::iter(frames.into_iter().map(
+            |frame| {
+                let event = Event::default().data(frame.to_string());
+                Ok(match frame["type"].as_str() {
+                    Some(kind) => event.event(kind),
+                    None => event,
+                })
+            },
+        )))
+    }
+
+    let seen: Arc<Mutex<Vec<Value>>> = Default::default();
+    let seen_server = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let fixture = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().fallback(endpoint).with_state(seen_server),
+        )
+        .await
+        .unwrap();
+    });
+
+    let home = Home::new();
+    let model = json!({"id":"vision","contextWindow":128000,"maxOutputTokens":4096,"config":{"maxTokens":64}});
+    let models = Arc::new(
+        AimuxModels::from_config(
+            serde_json::from_value::<ModelConfigFile>(json!({
+                "defaultModel": {"providerId": "gemini", "modelId": "vision"},
+                "providers": [
+                    {"id": "gemini", "kind": "gemini", "baseUrl": base_url, "models": [model]},
+                    {"id": "xai", "kind": "xai", "baseUrl": base_url, "models": [model]},
+                    {"id": "xai-responses", "kind": "xai-responses", "baseUrl": base_url, "models": [model]},
+                    {"id": "xai-compat", "kind": "openai-compatible", "compatible": {"preset": "xai"}, "baseUrl": base_url, "models": [model]}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut builder = AgentBuilder::new(AgentConfig::default());
+    defaults::install_with_process_model(&mut builder);
+    builder
+        .session_value(Arc::new(HistoryRenderer::default()))
+        .session_value(Arc::new(PrepareContextHost(Arc::new(IdentityContext))))
+        .session_value(Arc::new(ContextModelHost(None)))
+        .session_value(Arc::new(CompactionStrategyHost(None)))
+        .require_feature(
+            Feature::new("PrepareModelHost").session("PrepareModelHost", |names| {
+                Ok(Box::new(DefaultPrepareModelPlugin::new(names)?))
+            }),
+        );
+    workspace_tools::install(
+        &mut builder,
+        WorkspaceToolsConfig {
+            boundary: None,
+            output_root: home.0.join("command-output"),
+        },
+    );
+    let server = serve(
+        builder,
+        ServerConfig {
+            unix_path: Some(home.0.join("server.sock")),
+            websocket_address: None,
+            target_home: Some(home.0.clone()),
+            model_catalog: Some(models),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut client = Client::connect(&server).await;
+
+    let gif_bytes = STANDARD
+        .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+        .unwrap();
+    let gif_path = home.0.join("still.gif");
+    std::fs::write(&gif_path, &gif_bytes).unwrap();
+    let webp_bytes = STANDARD
+        .decode("UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==")
+        .unwrap();
+    let webp_path = home.0.join("shot.webp");
+    std::fs::write(&webp_path, &webp_bytes).unwrap();
+    let webp_b64 = STANDARD.encode(&webp_bytes);
+
+    for provider_id in ["gemini", "xai", "xai-responses", "xai-compat"] {
+        let session = client.create(&home.0.join("work")).await;
+        let active = server.agent().unwrap().get_session(&session).unwrap();
+        let gif_import = client
+            .rpc(
+                "attachment.import",
+                json!({"sessionId":session,"path":gif_path,"image":true}),
+            )
+            .await;
+        assert_eq!(
+            gif_import["result"]["image"]["mediaType"], "image/png",
+            "{gif_import}"
+        );
+        let gif_read = client
+            .rpc(
+                "attachment.read",
+                json!({"sessionId":session,"fileId":gif_import["result"]["image"]["fileId"],"offset":0}),
+            )
+            .await;
+        let stored_png_b64 = gif_read["result"]["data"].as_str().unwrap().to_owned();
+        let stored_png = STANDARD.decode(&stored_png_b64).unwrap();
+        assert!(stored_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let webp_import = client
+            .rpc(
+                "attachment.import",
+                json!({"sessionId":session,"path":webp_path,"image":true}),
+            )
+            .await;
+        assert_eq!(
+            webp_import["result"]["image"]["mediaType"], "image/webp",
+            "{webp_import}"
+        );
+
+        let legacy_gif = AsRef::<dyn dim_agent_capabilities::host::SessionFilesService>::as_ref(
+            &*server.service::<SessionFiles>().unwrap(),
+        )
+        .put(
+            session.clone(),
+            "legacy.gif".into(),
+            gif_bytes.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+        let mut selection = active.config().model.clone();
+        selection.provider_id = provider_id.into();
+        selection.model_id = "vision".into();
+        let mut caps = ModelCapabilities::with_limits(128_000, 4096);
+        caps.vision = true;
+        selection.capability_snapshot = Some(ModelCapabilitySnapshot {
+            target: ModelId {
+                provider_id: provider_id.into(),
+                model_id: "vision".into(),
+            },
+            capabilities: caps,
+            reasoning: None,
+            service_tier: None,
+        });
+        active
+            .line("main")
+            .and_then(|owner| owner.service::<dim_agent_capabilities::prompt::Prompt>())
+            .unwrap()
+            .configure(dim_agent_capabilities::prompt::PromptConfigure {
+                model: Some(selection),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        active.idle("main").await.unwrap();
+
+        let gif_block = json!({"type":"image","source":gif_import["result"]["image"]});
+        let webp_block = json!({"type":"image","source":webp_import["result"]["image"]});
+        let legacy_block = json!({"type":"image","source":{"type":"file","fileId":legacy_gif.file_id,"mediaType":"image/gif"}});
+        seen.lock().unwrap().clear();
+        let reply = client
+            .rpc(
+                "session.submit",
+                json!({"sessionId":session,"user":{"content":[gif_block,webp_block,legacy_block]}}),
+            )
+            .await;
+        assert!(
+            reply["result"]["event"].is_object(),
+            "{provider_id}: {reply}"
+        );
+        active.idle("main").await.unwrap();
+        let requests = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(
+            requests.len(),
+            1,
+            "expected exactly one request for {provider_id}"
+        );
+        let body = &requests[0];
+        let messages_wire = body
+            .get("contents")
+            .or_else(|| body.get("messages"))
+            .or_else(|| body.get("input"))
+            .unwrap()
+            .to_string();
+        assert!(
+            messages_wire.contains("image/png") && messages_wire.contains(&stored_png_b64),
+            "converted still GIF reaches {provider_id} as PNG pixels: {messages_wire}"
+        );
+        assert!(
+            messages_wire.contains("image/webp") && messages_wire.contains(&webp_b64),
+            "WebP reaches {provider_id} as pixels: {messages_wire}"
+        );
+        assert!(
+            !messages_wire.contains("image/gif"),
+            "legacy GIF does not reach {provider_id} as pixels: {messages_wire}"
+        );
+        assert_eq!(
+            messages_wire.matches("img:").count(),
+            1,
+            "legacy GIF becomes its reference on {provider_id}: {messages_wire}"
+        );
+    }
+    server.shutdown();
+    server.join().await.unwrap();
+    fixture.abort();
 }

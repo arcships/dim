@@ -115,6 +115,7 @@ pub(super) struct OutputWatch {
 
 pub(super) enum OpeningRead {
     Catalog(ModelId),
+    ProviderName(String),
     Permissions { line: String, generation: u64 },
     Skills,
 }

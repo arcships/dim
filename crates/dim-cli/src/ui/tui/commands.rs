@@ -713,7 +713,8 @@ impl App {
                 Outcome::Continue
             }
             "models" => {
-                self.open_prompt(Prompt::Models(Box::new(ModelsPanel::new())));
+                let shortlist = crate::ui::config::saved_model_shortlist(&self.home);
+                self.open_prompt(Prompt::Models(Box::new(ModelsPanel::new(shortlist))));
                 self.host.send(Command::ListModels);
                 Outcome::Continue
             }

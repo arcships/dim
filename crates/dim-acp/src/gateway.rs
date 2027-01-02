@@ -54,9 +54,9 @@ struct SessionId<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Target<'a> {
-    session_id: &'a str,
-    branch_id: &'a str,
+pub(crate) struct Target<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) branch_id: &'a str,
 }
 
 pub(crate) enum Incoming {
@@ -208,6 +208,12 @@ pub(crate) enum Work {
         branch: String,
         token: u64,
         result: Result<Value, Error>,
+    },
+    Skills {
+        id: String,
+        branch: String,
+        token: u64,
+        result: Result<Vec<crate::commands::Skill>, Error>,
     },
     Goal(String, u64, Responder, Result<GoalRead, Error>),
     GoalRefresh(String, u64, Result<GoalRunRead, Error>),
@@ -907,6 +913,30 @@ enum Removal {
     Closed,
 }
 
+const SKILLS_REFRESH_PERIOD: std::time::Duration = std::time::Duration::from_secs(5);
+const SKILLS_INFLIGHT_LIMIT: usize = 16;
+
+pub(super) struct SkillEntry {
+    branch: String,
+    skills: Vec<crate::commands::Skill>,
+    started: tokio::time::Instant,
+}
+
+pub(super) fn active_skills<'a>(
+    rpc: &Rpc,
+    skills: &'a HashMap<String, SkillEntry>,
+    id: &str,
+    branch: &str,
+) -> &'a [crate::commands::Skill] {
+    if !rpc.supports("session.skills") {
+        return &[];
+    }
+    skills
+        .get(id)
+        .filter(|entry| entry.branch == branch)
+        .map_or(&[], |entry| entry.skills.as_slice())
+}
+
 #[derive(Default)]
 struct Session {
     samples: exec_output::Samples,
@@ -1020,6 +1050,8 @@ pub(crate) struct Gateway {
     provider_route_admission: Arc<RwLock<()>>,
     creating: usize,
     sessions: HashMap<String, Slot>,
+    skills: HashMap<String, SkillEntry>,
+    skills_inflight: HashMap<String, u64>,
     interactions: HashMap<String, Interaction>,
     refused: HashMap<String, (String, String)>,
     replaying_notices: bool,
@@ -1554,6 +1586,8 @@ impl Gateway {
             initializing: false,
             creating: 0,
             sessions: HashMap::new(),
+            skills: HashMap::new(),
+            skills_inflight: HashMap::new(),
             interactions: HashMap::new(),
             refused: HashMap::new(),
             replaying_notices: false,
@@ -2733,6 +2767,7 @@ impl Gateway {
                                 self.goal_read(&id, None)?;
                             }
                             self.commands(&id)?;
+                            self.skills_refresh(&id);
                             return reply.respond(
                                 acp::ResumeSessionResponse::new()
                                     .modes(response.modes)
@@ -4367,7 +4402,15 @@ impl Gateway {
                                 session.agent_id.as_deref(),
                                 self.declarations.model_capabilities,
                             );
-                            let commands = crate::commands::v2_commands(&session.config);
+                            let commands = crate::commands::v2_commands(
+                                &session.config,
+                                active_skills(
+                                    &self.rpc,
+                                    &self.skills,
+                                    &id,
+                                    &session.projection.branch,
+                                ),
+                            );
                             session.v2.adopt_progress(&session.projection);
                             session.v2.bind_view(&session.projection.branch);
                             session.v2.available_commands = commands.clone();
@@ -4491,6 +4534,7 @@ impl Gateway {
                         self.interaction_state(&id)?;
                         self.questions(&id);
                         self.usage(&id);
+                        self.skills_refresh(&id);
                     }
                     Err(mut error) => {
                         let buffered = loading.buffered;
@@ -5010,6 +5054,63 @@ impl Gateway {
                     .await?;
                 }
             }
+            Work::Skills {
+                id,
+                branch,
+                token,
+                result,
+            } => {
+                if self.skills_inflight.get(&id) != Some(&token) {
+                    return Ok(());
+                }
+                self.skills_inflight.remove(&id);
+                let Some(Slot::Ready(session)) = self.sessions.get(&id) else {
+                    return Ok(());
+                };
+                if !self.rpc.ready()
+                    || !self.rpc.supports("session.skills")
+                    || self.closing.contains_key(&id)
+                    || session.recovery.is_some()
+                    || session.removal.is_some()
+                {
+                    return Ok(());
+                }
+                if session.projection.branch != branch {
+                    self.skills_refresh(&id);
+                    return Ok(());
+                }
+                match result {
+                    Ok(skills) => {
+                        let changed = active_skills(&self.rpc, &self.skills, &id, &branch)
+                            != skills.as_slice();
+                        match self.skills.get_mut(&id) {
+                            Some(entry) => {
+                                entry.branch = branch;
+                                entry.skills = skills;
+                            }
+                            None => {
+                                self.skills.insert(
+                                    id.clone(),
+                                    SkillEntry {
+                                        branch,
+                                        skills,
+                                        started: tokio::time::Instant::now(),
+                                    },
+                                );
+                            }
+                        }
+                        if self.protocol == ProtocolVersion::V2 || changed {
+                            self.commands(&id)?;
+                        }
+                    }
+                    Err(error) => tracing::debug!(
+                        session_id = %id,
+                        branch_id = %branch,
+                        %error,
+                        "session skills read failed; keeping previous command list"
+                    ),
+                }
+            }
             Work::RateLimits { reply, result } => match reply {
                 Some(reply) => reply.respond_with_result(result)?,
                 None => {
@@ -5278,6 +5379,7 @@ impl Gateway {
                 };
                 self.replay_notices(buffered).await?;
                 self.goal_read(&id, goal)?;
+                self.skills_refresh(&id);
                 self.questions(&id);
                 self.finish_recovery();
             }
@@ -5972,6 +6074,7 @@ impl Gateway {
         self.recovering = true;
         self.recovering_sessions = 0;
         self.rate_limits = RateLimits::default();
+        self.skills_inflight.clear();
         for token in self
             .interactions
             .drain()
@@ -7040,6 +7143,7 @@ impl Gateway {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return Ok(());
         };
+        let skills = active_skills(&self.rpc, &self.skills, id, &session.projection.branch);
         if self.protocol == ProtocolVersion::V2 {
             if session.config_delivery != resume::ConfigDelivery::Live
                 || session.v2.switching.is_some()
@@ -7047,7 +7151,7 @@ impl Gateway {
             {
                 return Ok(());
             }
-            let commands = crate::commands::v2_commands(&session.config);
+            let commands = crate::commands::v2_commands(&session.config, skills);
             if commands == session.v2.available_commands {
                 return Ok(());
             }
@@ -7065,7 +7169,7 @@ impl Gateway {
             crate::projection::notification(
                 id,
                 acp::SessionUpdate::AvailableCommandsUpdate(acp::AvailableCommandsUpdate::new(
-                    crate::commands::available(&session.config),
+                    crate::commands::available(&session.config, skills),
                 )),
             ),
         )
@@ -7286,6 +7390,83 @@ impl Gateway {
         });
     }
 
+    fn skills_ready(&self, id: &str, session: &Session) -> bool {
+        self.rpc.ready()
+            && self.rpc.supports("session.skills")
+            && !self.closing.contains_key(id)
+            && !self.resumes.contains_key(id)
+            && session.config_delivery == resume::ConfigDelivery::Live
+            && session.recovery.is_none()
+            && session.removal.is_none()
+            && session.v2.switching.is_none()
+            && !session.v2.switch_pending
+    }
+
+    pub(super) fn skills_refresh(&mut self, id: &str) {
+        let Some(Slot::Ready(session)) = self.sessions.get(id) else {
+            return;
+        };
+        if !self.skills_ready(id, session)
+            || self.skills_inflight.contains_key(id)
+            || self.skills_inflight.len() >= SKILLS_INFLIGHT_LIMIT
+        {
+            return;
+        }
+        let branch = session.projection.branch.clone();
+        self.next_preparation += 1;
+        let token = self.next_preparation;
+        let now = tokio::time::Instant::now();
+        self.skills_inflight.insert(id.to_owned(), token);
+        let entry = self.skills.entry(id.to_owned()).or_insert(SkillEntry {
+            branch: String::new(),
+            skills: Vec::new(),
+            started: now,
+        });
+        entry.started = now;
+        let (generation, id, rpc) = (self.rpc.generation(), id.to_owned(), self.rpc.clone());
+        self.spawn_generation(generation, async move {
+            let result = crate::commands::read_skills(&rpc, generation, &id, &branch).await;
+            Work::Skills {
+                id,
+                branch,
+                token,
+                result,
+            }
+        });
+    }
+
+    fn skills_tick(&mut self) {
+        self.skills.retain(|id, _| self.sessions.contains_key(id));
+        if !self.rpc.ready() || !self.rpc.supports("session.skills") {
+            return;
+        }
+        let budget = SKILLS_INFLIGHT_LIMIT.saturating_sub(self.skills_inflight.len());
+        if budget == 0 {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let mut due: Vec<_> = self
+            .sessions
+            .iter()
+            .filter_map(|(id, slot)| {
+                let Slot::Ready(s) = slot else { return None };
+                if !self.skills_ready(id, s) || self.skills_inflight.contains_key(id) {
+                    return None;
+                }
+                match self.skills.get(id) {
+                    Some(e) if now.saturating_duration_since(e.started) < SKILLS_REFRESH_PERIOD => {
+                        None
+                    }
+                    e => Some((e.map(|e| e.started), id.clone())),
+                }
+            })
+            .collect();
+        due.sort();
+        for (_, id) in due.into_iter().take(budget) {
+            self.skills_refresh(&id);
+        }
+    }
+
     fn usage(&mut self, id: &str) {
         let Some(Slot::Ready(session)) = self.sessions.get_mut(id) else {
             return;
@@ -7403,9 +7584,20 @@ impl Gateway {
         let outbox = self.outbox.clone();
         let run = async {
             let mut previews = exec_output::Sampler::new();
+            let mut skills = tokio::time::interval(SKILLS_REFRESH_PERIOD);
+            skills.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut polling_skills = false;
             loop {
                 self.follow_children();
                 previews.synchronize(&mut self);
+                let poll_skills = (!self.sessions.is_empty()
+                    && self.rpc.ready()
+                    && self.rpc.supports("session.skills"))
+                    || self.skills.keys().any(|id| !self.sessions.contains_key(id));
+                if poll_skills && !polling_skills {
+                    skills.reset();
+                }
+                polling_skills = poll_skills;
                 tokio::select! {
                     message = incoming.recv() => match message {
                         Some(Incoming::Request(request, reply)) => {
@@ -7447,6 +7639,13 @@ impl Gateway {
                             self.handle_native(Some(message)).await?;
                         }
                         previews.apply(&mut self, sample)?;
+                    }
+                    _ = skills.tick(), if poll_skills => {
+                        for message in native.pending() {
+                            self.handle_native(Some(message)).await?;
+                        }
+                        self.skills_tick();
+                        skills.reset();
                     }
                 }
             }

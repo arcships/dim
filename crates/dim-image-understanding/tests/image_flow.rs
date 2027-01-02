@@ -117,6 +117,10 @@ impl ModelDriver for Script {
 
 async fn provider(stream: tokio::net::TcpStream, script: Arc<Script>) {
     let mut stream = BufReader::new(stream);
+    let mut request_line = String::new();
+    if stream.read_line(&mut request_line).await.unwrap() == 0 {
+        return;
+    }
     let mut length = 0;
     loop {
         let mut line = String::new();
@@ -173,13 +177,34 @@ async fn provider(stream: tokio::net::TcpStream, script: Arc<Script>) {
         "stop"
     };
     let model = request["model"].as_str().unwrap_or("gemini");
-    let body = format!(
-        "data: {}\n\ndata: [DONE]\n\n",
-        json!({
-            "id":"answer","object":"chat.completion.chunk","created":0,"model":model,
-            "choices":[{"index":0,"delta":{"content":format!("answer from {model}")},"finish_reason":reason}]
-        })
-    );
+    let answer = format!("answer from {model}");
+    let body = if request_line.contains("/responses ") {
+        let frames = [
+            json!({"type":"response.created","response":{"id":"resp-1","created_at":1,"model":model}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","content":[]}}),
+            json!({"type":"response.content_part.added","item_id":"msg-1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+            json!({"type":"response.output_text.delta","item_id":"msg-1","output_index":0,"content_index":0,"delta":answer}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg-1","role":"assistant","content":[{"type":"output_text","text":answer,"annotations":[]}]}}),
+            json!({"type":"response.completed","response":{"id":"resp-1","status":"completed","usage":{"input_tokens":7,"output_tokens":3,"total_tokens":10}}}),
+        ];
+        frames
+            .into_iter()
+            .map(|frame| {
+                format!(
+                    "event: {}\ndata: {frame}\n\n",
+                    frame["type"].as_str().unwrap()
+                )
+            })
+            .collect()
+    } else {
+        format!(
+            "data: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id":"answer","object":"chat.completion.chunk","created":0,"model":model,
+                "choices":[{"index":0,"delta":{"content":answer},"finish_reason":reason}]
+            })
+        )
+    };
     let reply = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -1745,6 +1770,37 @@ async fn an_image_the_native_xai_target_cannot_take_fails_without_a_request() {
         &session,
         "main",
         session_model(&session),
+        "attached.gif",
+        GIF,
+        "image/gif",
+    )
+    .await;
+    for driver in NATIVE_XAI {
+        let provider = fixture.native_xai(driver).await;
+        fixture.configure_to(&provider, Some("grok-vision")).await;
+        let result = fixture
+            .ask(
+                &session,
+                "main",
+                driver,
+                json!({"image":gif_reference(),"question":"What is visible?"}),
+            )
+            .await;
+        assert_eq!(result.is_error, Some(true), "{driver}: {result:?}");
+        assert!(
+            text(&result).starts_with("image_understand_failed:"),
+            "{driver}: {result:?}"
+        );
+        assert!(
+            fixture.script.auxiliary.lock().unwrap().is_empty(),
+            "the {driver} route receives no request without the image"
+        );
+    }
+    attach_image(
+        &fixture,
+        &session,
+        "main",
+        session_model(&session),
         "attached.webp",
         WEBP,
         "image/webp",
@@ -1757,18 +1813,14 @@ async fn an_image_the_native_xai_target_cannot_take_fails_without_a_request() {
             .ask(
                 &session,
                 "main",
-                driver,
+                &format!("{driver}-webp"),
                 json!({"image":webp_reference(),"question":"What is visible?"}),
             )
             .await;
-        assert_eq!(result.is_error, Some(true), "{driver}: {result:?}");
-        assert!(
-            text(&result).starts_with("image_understand_failed:"),
+        assert_eq!(
+            text(&result),
+            "answer from grok-vision",
             "{driver}: {result:?}"
-        );
-        assert!(
-            fixture.script.auxiliary.lock().unwrap().is_empty(),
-            "the {driver} route receives no request without the image"
         );
     }
     fixture.close().await;
@@ -1783,9 +1835,9 @@ async fn an_image_the_builtin_xai_target_cannot_take_fails_without_a_request() {
         &session,
         "main",
         session_model(&session),
-        "attached.webp",
-        WEBP,
-        "image/webp",
+        "attached.gif",
+        GIF,
+        "image/gif",
     )
     .await;
     fixture.builtin_xai().await;
@@ -1794,8 +1846,8 @@ async fn an_image_the_builtin_xai_target_cannot_take_fails_without_a_request() {
         .ask(
             &session,
             "main",
-            "webp",
-            json!({"image":webp_reference(),"question":"What is visible?"}),
+            "gif",
+            json!({"image":gif_reference(),"question":"What is visible?"}),
         )
         .await;
     assert_eq!(result.is_error, Some(true), "{result:?}");
@@ -1806,6 +1858,29 @@ async fn an_image_the_builtin_xai_target_cannot_take_fails_without_a_request() {
     assert!(
         fixture.script.auxiliary.lock().unwrap().is_empty(),
         "the built-in xai route receives no request without the image"
+    );
+    attach_image(
+        &fixture,
+        &session,
+        "main",
+        session_model(&session),
+        "attached.webp",
+        WEBP,
+        "image/webp",
+    )
+    .await;
+    let webp_result = fixture
+        .ask(
+            &session,
+            "main",
+            "webp",
+            json!({"image":webp_reference(),"question":"What is visible?"}),
+        )
+        .await;
+    assert_eq!(
+        text(&webp_result),
+        "answer from grok-4.7",
+        "{webp_result:?}"
     );
     fixture.close().await;
 }
@@ -1836,12 +1911,12 @@ async fn an_answer_committed_for_the_builtin_xai_target_is_not_reused_for_an_uns
         &session,
         "main",
         session_model(&session),
-        "attached.webp",
+        "attached.gif",
         PNG,
-        "image/webp",
+        "image/gif",
     )
     .await;
-    let refused = fixture.ask(&session, "main", "webp", question()).await;
+    let refused = fixture.ask(&session, "main", "gif", question()).await;
     assert_eq!(refused.is_error, Some(true), "{refused:?}");
     assert!(
         text(&refused).starts_with("image_understand_failed:"),

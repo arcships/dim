@@ -139,7 +139,7 @@ pub fn from_bytes(bytes: Vec<u8>) -> Result<Attached> {
 pub fn from_pixels(image: image::DynamicImage) -> Result<Attached> {
     let image =
         dim_agent_capabilities::file_storage::images::scale_pixels(image).map_err(refusal)?;
-    attach(image, None)
+    Ok(Attached::new(image, None))
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -213,20 +213,7 @@ fn scale<R: BufRead + Seek>(source: R) -> Result<Attached> {
     let image =
         dim_agent_capabilities::file_storage::images::scale_image(source).map_err(refusal)?;
     let source_media_type = image.kind.media_type();
-    attach(image, Some(source_media_type))
-}
-
-fn attach(
-    image: dim_agent_capabilities::file_storage::images::ScaledImage,
-    source_media_type: Option<&'static str>,
-) -> Result<Attached> {
-    if image.original.width == 0 || image.original.height == 0 {
-        return Err(refusal(ImageRefusal::Invalid {
-            kind: image.kind,
-            reason: "the image dimensions are zero".into(),
-        }));
-    }
-    Ok(Attached::new(image, source_media_type))
+    Ok(Attached::new(image, Some(source_media_type)))
 }
 
 pub async fn import(
