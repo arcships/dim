@@ -1,24 +1,43 @@
 use super::*;
 
 pub(super) struct ModelLabel {
+    pub(super) provider_id: String,
+    pub(super) model_id: String,
     pub(super) model: String,
     pub(super) effort: Option<String>,
 }
 
+fn format_model(provider_id: &str, provider_name: Option<&str>, model_id: &str) -> String {
+    debug_assert!(provider_name.is_none_or(|name| !name.is_empty() && name == name.trim()));
+    let provider = provider_name.unwrap_or(provider_id);
+    let mut model = format!("{provider} / {model_id}");
+    if provider_id == crate::commands::login::LEGACY_CODEX_ID {
+        model.push_str(" · ");
+        model.push_str(t("Legacy"));
+    }
+    model
+}
+
 impl ModelLabel {
-    pub(super) fn new(configuration: &Configuration) -> Self {
-        let mut model = format!("{} / {}", configuration.provider_id, configuration.model_id);
-        if configuration.provider_id == crate::commands::login::LEGACY_CODEX_ID {
-            model.push_str(" · ");
-            model.push_str(t("Legacy"));
-        }
+    pub(super) fn new(configuration: &Configuration, provider_name: Option<&str>) -> Self {
+        let model = format_model(
+            &configuration.provider_id,
+            provider_name,
+            &configuration.model_id,
+        );
         Self {
+            provider_id: configuration.provider_id.clone(),
+            model_id: configuration.model_id.clone(),
             model,
             effort: configuration
                 .model_preferences
                 .as_ref()
                 .and_then(|preferences| preferences.reasoning_effort.clone()),
         }
+    }
+
+    pub(super) fn set_provider_name(&mut self, provider_name: Option<&str>) {
+        self.model = format_model(&self.provider_id, provider_name, &self.model_id);
     }
 
     pub(super) fn full(&self) -> String {

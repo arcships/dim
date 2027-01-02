@@ -278,6 +278,7 @@ struct Worker {
     ui_id: Option<String>,
     shell_stops: Vec<u64>,
     model: Option<Configuration>,
+    provider_names: std::collections::HashMap<String, Option<String>>,
     line_configurations: std::collections::HashMap<String, LineConfiguration>,
     unreadable_line: Option<String>,
     preview: Option<Configuration>,
@@ -481,6 +482,7 @@ async fn run(
         worker.poll_loops().await;
         worker.poll_context().await;
         worker.poll_compaction().await;
+        worker.poll_provider_name().await;
         let workflow_poll = worker.workflow.next_at.filter(|_| worker.workflow_ready());
         let inherited_poll = worker.inherited_deadline();
         let login_poll = worker.login.as_ref().and_then(|login| login.poll_at);

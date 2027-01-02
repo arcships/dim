@@ -2279,3 +2279,258 @@ async fn approval_grant_gate_and_cursor_reconnect_env_refresh() {
     drop(worker);
     server.await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_resolves_caches_and_refreshes_provider_display_names() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    const UUID_A: &str = "018ec73f-0000-7000-8000-000000000001";
+    const UUID_B: &str = "018ec73f-0000-7000-8000-000000000002";
+    const UUID_MISSING: &str = "018ec73f-0000-7000-8000-000000000099";
+
+    let home = tempfile::tempdir().unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let listener = tokio::net::UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut options =
+        Options::parse(["--home".into(), home.path().to_str().unwrap().to_owned()].into_iter())
+            .unwrap();
+    options.resolve_workspace().unwrap();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded = std::sync::Arc::clone(&sent);
+    let name_a = std::sync::Arc::new(std::sync::Mutex::new("Volcengine Ark".to_owned()));
+    let server_name_a = std::sync::Arc::clone(&name_a);
+
+    let server = tokio::spawn(async move {
+        let Ok((stream, _)) = listener.accept().await else {
+            return;
+        };
+        let (reader, mut writer) = stream.into_split();
+        let mut lines = BufReader::new(reader).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+                return;
+            };
+            let method = request["method"].as_str().unwrap_or("").to_owned();
+            recorded.lock().unwrap().push(request.clone());
+            let reply = match method.as_str() {
+                "hello" => {
+                    let mut features = TEST_FEATURES.to_vec();
+                    features.extend([
+                        "session.model.preview",
+                        "session.attach",
+                        "session.branches",
+                        "provider.management",
+                        "provider.management.list",
+                        "provider.create",
+                        "provider.update",
+                        "provider.probe",
+                    ]);
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "instanceId":"provider-names","serverVersion":"test","protocolVersion":4,
+                        "features":features,"daemonProfile":{"kind":"product"}
+                    }})
+                }
+                "session.model.preview" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "model":{"providerId":UUID_A,"modelId":"deepseek-v4-1-flash-261214"},
+                    "modelPreferences":{"reasoningEffort":"high"}
+                }}),
+                "session.attach" => {
+                    let provider_id = match request["params"]["sessionId"].as_str() {
+                        Some("s-a") => UUID_A,
+                        Some("s-b") => UUID_B,
+                        _ => UUID_MISSING,
+                    };
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "sequence":1,"cwd":"/tmp","model":{"providerId":provider_id,"modelId":"m1"}
+                    }})
+                }
+                "session.branches" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "defaultBranchId":"main",
+                    "branches":[{"branchId":"main","state":"open","head":1}]
+                }}),
+                "session.history" => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                    "events":[],"through":1,"nextAfter":1,"done":true
+                }}),
+                "provider.management.list" => {
+                    let current_a = server_name_a.lock().unwrap().clone();
+                    match request["params"].get("providerId").and_then(|v| v.as_str()) {
+                        Some(UUID_A) => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "drivers":[],"errors":[],"next":null,
+                            "providers":[{
+                                "providerId":UUID_A,"displayName":current_a,"source":"custom",
+                                "credentialAuthority":"static","version":2,"enabled":true,"actions":[],
+                                "connection":{"driverKind":"openai-compatible","auth":{"type":"bearer"},"baseUrl":"https://ark.example/v1","credentialConfigured":true,"headerNames":[],"proxyUrl":null,"proxyAuthConfigured":false,"timeoutMs":null}
+                            }]
+                        }}),
+                        Some(UUID_B) => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "drivers":[],"errors":[],"next":null,
+                            "providers":[{
+                                "providerId":UUID_B,"displayName":"SiliconFlow","source":"custom",
+                                "credentialAuthority":"static","version":1,"enabled":true,"actions":[],
+                                "connection":{"driverKind":"openai-compatible","auth":{"type":"bearer"},"baseUrl":"https://sf.example/v1","credentialConfigured":true,"headerNames":[],"proxyUrl":null,"proxyAuthConfigured":false,"timeoutMs":null}
+                            }]
+                        }}),
+                        Some(UUID_MISSING) => json!({"jsonrpc":"2.0","id":request["id"],"error":{
+                            "code":-32000,"message":"Provider not found","data":{"code":"provider_not_found"}
+                        }}),
+                        None => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "drivers":[],"errors":[],"next":null,
+                            "providers":[{
+                                "providerId":UUID_A,"displayName":current_a,"source":"custom",
+                                "credentialAuthority":"static","version":3,"enabled":true,"actions":[],
+                                "connection":{"driverKind":"openai-compatible","auth":{"type":"bearer"},"baseUrl":"https://ark.example/v1","credentialConfigured":true,"headerNames":[],"proxyUrl":null,"proxyAuthConfigured":false,"timeoutMs":null}
+                            }]
+                        }}),
+                        _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "drivers":[],"errors":[],"next":null,"providers":[]
+                        }}),
+                    }
+                }
+                "provider.update" => {
+                    let current_a = server_name_a.lock().unwrap().clone();
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                        "providerId":UUID_A,"displayName":current_a,"source":"custom",
+                        "credentialAuthority":"static","version":3,"enabled":true,"actions":[],
+                        "connection":{"driverKind":"openai-compatible","auth":{"type":"bearer"},"baseUrl":"https://ark.example/v1","credentialConfigured":true,"headerNames":[],"proxyUrl":null,"proxyAuthConfigured":false,"timeoutMs":null},
+                        "modelsListed":"listed"
+                    }})
+                }
+                _ => json!({"jsonrpc":"2.0","id":request["id"],"result":{"ok":true}}),
+            };
+            if writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+
+    let client = Client::connect(&dim_client::ConnectionConfig {
+        endpoint,
+        server: dim_client::Server {
+            program: std::env::current_exe().unwrap(),
+            embedded: false,
+        },
+        profile: None,
+        client_kind: "cli",
+        client_name: "dim-cli-test",
+        protocol_version: 4,
+    })
+    .await
+    .unwrap();
+    let (updates, receiver) = mpsc::channel();
+    let mut worker = Worker::new(options, client, updates, rutis::Ctx::root().unwrap());
+
+    worker
+        .preview_model(Instant::now() + Duration::from_secs(5))
+        .await
+        .unwrap();
+    while !worker.opening_reads.is_empty() {
+        let message = worker.client.next().await.unwrap();
+        worker.message(message).await.unwrap();
+    }
+    let resolved: Vec<_> = receiver
+        .try_iter()
+        .filter_map(|u| match u {
+            Update::ProviderName {
+                provider_id,
+                display_name,
+            } => Some((provider_id, display_name)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resolved, vec![(UUID_A.into(), "Volcengine Ark".into())]);
+
+    sent.lock().unwrap().clear();
+    worker
+        .attach("s-a".into(), SwitchKind::Resumed, false)
+        .await
+        .unwrap();
+    assert!(
+        !sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r["method"] == "provider.management.list"),
+        "cached provider name should not re-query on attach"
+    );
+
+    worker
+        .attach("s-b".into(), SwitchKind::Resumed, false)
+        .await
+        .unwrap();
+    while !worker.opening_reads.is_empty() {
+        let message = worker.client.next().await.unwrap();
+        worker.message(message).await.unwrap();
+    }
+    let resolved_b: Vec<_> = receiver
+        .try_iter()
+        .filter_map(|u| match u {
+            Update::ProviderName {
+                provider_id,
+                display_name,
+            } => Some((provider_id, display_name)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(resolved_b, vec![(UUID_B.into(), "SiliconFlow".into())]);
+
+    *name_a.lock().unwrap() = "Ark Renamed".into();
+    worker
+        .command(Command::Provider(ProviderAction::Configure {
+            provider_id: UUID_A.into(),
+            expected_version: 2,
+            api_key: None,
+            base_url: None,
+            enabled: Some(true),
+            glued_prefix: None,
+        }))
+        .await
+        .unwrap();
+    let updated_names: Vec<_> = receiver
+        .try_iter()
+        .filter_map(|u| match u {
+            Update::ProviderName {
+                provider_id,
+                display_name,
+            } => Some((provider_id, display_name)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(updated_names, vec![(UUID_A.into(), "Ark Renamed".into())]);
+
+    sent.lock().unwrap().clear();
+    worker
+        .attach("s-missing".into(), SwitchKind::Resumed, false)
+        .await
+        .unwrap();
+    while !worker.opening_reads.is_empty() {
+        let message = worker.client.next().await.unwrap();
+        worker.message(message).await.unwrap();
+    }
+    let missing_updates: Vec<_> = receiver.try_iter().collect();
+    assert!(
+        !missing_updates
+            .iter()
+            .any(|u| matches!(u, Update::Notice(_) | Update::ProviderName { .. })),
+        "unresolved provider should fall back silently"
+    );
+    sent.lock().unwrap().clear();
+    worker.poll_provider_name().await;
+    assert!(
+        !sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r["method"] == "provider.management.list"),
+        "unresolved provider lookup should not retry in a tight loop"
+    );
+
+    drop(worker);
+    server.await.unwrap();
+}

@@ -1278,6 +1278,165 @@ pub(super) fn model_labels_share_highlighting_and_fullscreen_clicks_open_the_pic
 }
 
 #[test]
+pub(super) fn composer_label_uses_provider_display_name_with_fallback_sanitization_and_updates() {
+    use crate::model::session::{ModelItem, ModelList, ModelOutcome, ProviderEntry};
+
+    const UUID_A: &str = "018ec73f-0000-7000-8000-000000000001";
+    const UUID_B: &str = "018ec73f-0000-7000-8000-000000000002";
+
+    let (mut app, _home) = status_app(UUID_A, "deepseek-v4-1-flash-261214", Some("high"));
+
+    for fullscreen in [false, true] {
+        app.fullscreen = fullscreen;
+        let (top, _, _) = composer_chrome(&mut app, 110);
+        assert!(
+            top.contains(&format!("{UUID_A} / deepseek-v4-1-flash-261214 · high")),
+            "unresolved provider falls back to provider_id: {top}"
+        );
+    }
+
+    app.apply(Update::ProviderName {
+        provider_id: UUID_A.into(),
+        display_name: "  Volcengine\nArk\x1b[31m  ".into(),
+    });
+    for fullscreen in [false, true] {
+        app.fullscreen = fullscreen;
+        let (top, _, _) = composer_chrome(&mut app, 110);
+        assert!(
+            top.contains("Volcengine Ark / deepseek-v4-1-flash-261214 · high"),
+            "sanitized display name replaces UUID: {top}"
+        );
+        assert!(!top.contains(UUID_A), "UUID no longer rendered: {top}");
+        let (narrow, _, _) = composer_chrome(&mut app, 54);
+        assert!(
+            narrow.contains("Volcengine Ark / deepseek-v4-1-flash-261214")
+                && !narrow.contains("· high"),
+            "narrow width drops reasoning effort while keeping display name: {narrow}"
+        );
+    }
+
+    app.apply(Update::ProviderName {
+        provider_id: UUID_A.into(),
+        display_name: "  \x1b[31m\n\t\x1b[0m  ".into(),
+    });
+    let (top, _, _) = composer_chrome(&mut app, 110);
+    assert!(
+        top.contains(&format!("{UUID_A} / deepseek-v4-1-flash-261214 · high")),
+        "blank sanitized display name falls back to provider_id: {top}"
+    );
+
+    let provider_entry = |id: &str, name: &str| ProviderEntry {
+        id: id.into(),
+        version: Some(2),
+        name: name.into(),
+        driver: "openai-compatible".into(),
+        status: "connected".into(),
+        is_current: true,
+        enabled: true,
+        custom: true,
+        base_url: Some("https://ark.example/v1".into()),
+        api_key_preview: Some("••••••••".into()),
+        glued_prefix: None,
+        account: None,
+    };
+    app.apply(Update::Providers(Ok(vec![provider_entry(
+        UUID_A,
+        "Volcengine Ark",
+    )])));
+    let (top, _, _) = composer_chrome(&mut app, 110);
+    assert!(
+        top.contains("Volcengine Ark / deepseek-v4-1-flash-261214 · high"),
+        "providers list refreshes active label: {top}"
+    );
+
+    app.apply(Update::Switched {
+        session_id: "s1".into(),
+        kind: SwitchKind::Resumed,
+        cwd: None,
+    });
+    app.apply(Update::Switched {
+        session_id: String::new(),
+        kind: SwitchKind::New,
+        cwd: None,
+    });
+    app.apply(Update::ProviderResult {
+        result: Ok("Updated".into()),
+        providers: Ok(vec![provider_entry(UUID_A, "Ark Prod")]),
+    });
+    let (top, _, _) = composer_chrome(&mut app, 110);
+    assert!(
+        top.contains("Ark Prod / deepseek-v4-1-flash-261214") && !top.contains("· high"),
+        "provider update renames active label without restoring cleared effort: {top}"
+    );
+
+    app.apply(Update::Models {
+        query: String::new(),
+        after: None,
+        result: Ok(vec![ModelList {
+            query: String::new(),
+            models: vec![ModelItem {
+                provider_id: UUID_B.into(),
+                provider_name: "SiliconFlow".into(),
+                provider_version: 1,
+                model_id: "deepseek-r1".into(),
+                display_name: "DeepSeek R1".into(),
+                zdr: false,
+                efforts: vec!["medium".into()],
+                default_effort: Some("medium".into()),
+                saved_effort: None,
+                outcome: ModelOutcome::Unidentified,
+            }],
+            next: None,
+            manage: true,
+            current: None,
+            empty: Vec::new(),
+            limits: Vec::new(),
+        }]),
+    });
+    app.apply(Update::Ready(Configuration {
+        catalog_provider_id: None,
+        provider_id: UUID_B.into(),
+        model_id: "deepseek-r1".into(),
+        model_preferences: Some(dim_agent_types::ModelPreferences {
+            reasoning_effort: Some("medium".into()),
+            ..Default::default()
+        }),
+        capability_snapshot: None,
+        auto_compact_window: None,
+        auto_compact_window_explicit: false,
+    }));
+    let (top, _, _) = composer_chrome(&mut app, 110);
+    assert!(
+        top.contains("SiliconFlow / deepseek-r1 · medium") && !top.contains(UUID_B),
+        "selecting a model seen in /models uses its display name immediately: {top}"
+    );
+
+    app.apply(Update::Ready(Configuration {
+        catalog_provider_id: None,
+        provider_id: crate::commands::login::LEGACY_CODEX_ID.into(),
+        model_id: "gpt-5.3-codex".into(),
+        model_preferences: None,
+        capability_snapshot: None,
+        auto_compact_window: None,
+        auto_compact_window_explicit: false,
+    }));
+    let (top, _, _) = composer_chrome(&mut app, 110);
+    assert!(
+        top.contains("openai-codex / gpt-5.3-codex · Legacy"),
+        "unresolved legacy codex preserves Legacy suffix: {top}"
+    );
+    app.apply(Update::ProviderName {
+        provider_id: crate::commands::login::LEGACY_CODEX_ID.into(),
+        display_name: "OpenAI Codex".into(),
+    });
+    let (top, _, _) = composer_chrome(&mut app, 110);
+    assert!(
+        top.contains("OpenAI Codex / gpt-5.3-codex · Legacy"),
+        "resolved legacy codex preserves Legacy suffix: {top}"
+    );
+}
+
+#[test]
 pub(super) fn settings_omits_model_selection_and_model_command_keeps_it() {
     for fullscreen in [false, true] {
         let mut drawn = Drawn::new((100, 32), None, true);
