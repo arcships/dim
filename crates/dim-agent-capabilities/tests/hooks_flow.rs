@@ -1,12 +1,20 @@
 use dim_agent_capabilities::{
-    agent_loop::input_queue::{Withdrawal, WithdrawalOutcome},
+    agent_loop::{
+        AgentLoop,
+        input_queue::{Withdrawal, WithdrawalOutcome},
+        submit_prepared,
+    },
     defaults,
     history::HistoryRenderer,
     hooks::{
         CallbackHookEvent, HookCallbackDecision, HookCallbackRegistration, HookCallbackReply,
         HookSourceId, HookSourceSnapshot, HookSourceState, HookSources, HookSourcesSnapshot,
         HookTruncationEvent, HooksBranchPlugin, HooksDocument, HooksSessionPlugin, OnFailure,
-        ReadHookSources, testing::watch_settled,
+        ReadHookSources,
+        testing::{
+            override_session_start_wait_cap, pause_session_start, watch_settled,
+            watch_startup_settled, watch_startup_waiting,
+        },
     },
     host::*,
     host_platform::{
@@ -38,15 +46,50 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone, Copy, Default)]
-struct Small;
+#[derive(Default)]
+struct Small {
+    hold: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+    cancelled: std::sync::atomic::AtomicBool,
+}
+impl Small {
+    fn hold_next(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.hold.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+}
 impl ResolveContextModel for Small {
     fn resolve(
         &self,
         _: Arc<ModelRequest>,
-        _: CancellationToken,
+        cancel: CancellationToken,
     ) -> HostFuture<'_, Arc<dyn ContextModel>> {
-        Box::pin(async move { Ok(Arc::new(Small) as Arc<dyn ContextModel>) })
+        let hold = self.hold.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        self.cancelled.store(true, Ordering::SeqCst);
+                        return Err(HostError::Cancelled("compaction cancelled".into()));
+                    }
+                    _ = release => {}
+                }
+            }
+            Ok(Arc::new(Small::default()) as Arc<dyn ContextModel>)
+        })
     }
 }
 impl ContextModel for Small {
@@ -116,8 +159,25 @@ struct Sources {
     home: Mutex<Option<PathBuf>>,
     reads: AtomicUsize,
     read: tokio::sync::Notify,
+    hold_next_read: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
 }
 impl Sources {
+    fn hold_next_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *self.hold_next_read.lock().unwrap() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
     fn set(&self, document: HooksDocument) {
         *self.user.lock().unwrap() = Some(document);
     }
@@ -189,11 +249,19 @@ impl Sources {
     }
 }
 impl ReadHookSources for Sources {
-    fn sources(&self, _: &Path, _: CancellationToken) -> HostFuture<'_, HookSourcesSnapshot> {
+    fn sources(&self, _: &Path, cancel: CancellationToken) -> HostFuture<'_, HookSourcesSnapshot> {
+        let hold = self.hold_next_read.lock().unwrap().take();
         let user = self.user.lock().unwrap().clone();
         let project = self.project.lock().unwrap().clone();
         let plugins = self.plugins.lock().unwrap().clone();
         Box::pin(async move {
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                tokio::select! {
+                    _ = release => {}
+                    _ = cancel.cancelled() => return Err(HostError::Cancelled("cancelled".into())),
+                }
+            }
             let mut sources = vec![HookSourceSnapshot {
                 id: HookSourceId::User,
                 path: None,
@@ -242,6 +310,7 @@ impl ReadHookSources for Sources {
 #[derive(Default)]
 struct Model {
     requests: Mutex<Vec<Arc<ModelRequest>>>,
+    connections: Mutex<Vec<ModelConnection>>,
     exhaust: bool,
     hold_from: Mutex<Option<usize>>,
     release: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -253,6 +322,7 @@ impl ModelDriver for Model {
         connection: ModelConnection,
         cancel: CancellationToken,
     ) -> HostFuture<'_, ModelStream> {
+        self.connections.lock().unwrap().push(connection.clone());
         let index = {
             let mut requests = self.requests.lock().unwrap();
             requests.push(request.clone());
@@ -1445,6 +1515,8 @@ async fn session_start_writes_one_keyed_block_per_hook_and_the_model_sees_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_start_context_is_dropped_once_the_first_turn_has_run() {
     let env = Env::new().await;
+    let cwd = env.dir.join("work");
+    let _cap = override_session_start_wait_cap(&cwd, Duration::from_millis(50));
     let entered = env.path("session-start-entered");
     let gate = env.path("session-start-gate");
     let finished = env.path("session-start-finished");
@@ -1452,30 +1524,20 @@ async fn session_start_context_is_dropped_once_the_first_turn_has_run() {
         "SessionStart": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf 'finished' > {}; printf 'late context'",
+                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'late context'; printf 'finished' > {}",
                 entered.display(),
                 gate.display(),
                 finished.display(),
             ),
         }))],
     })));
+    let mut settled = watch_settled(&cwd, "user");
     let session = env.session().await;
-    for _ in 0..500 {
-        if entered.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(entered.exists(), "the SessionStart hook did not start");
+    wait_file(&entered, "the SessionStart hook did not start").await;
     turn(&session, "hello").await;
     std::fs::write(&gate, "").unwrap();
-    for _ in 0..500 {
-        if finished.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(finished.exists(), "the SessionStart command did not end");
+    wait_file(&finished, "the SessionStart command did not end").await;
+    assert_eq!(settled.settled().await, "success");
     turn(&session, "again").await;
     let late = hook_blocks(&session, "session-start").await;
     assert!(
@@ -1486,44 +1548,77 @@ async fn session_start_context_is_dropped_once_the_first_turn_has_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn session_start_context_is_dropped_by_an_interrupt() {
+async fn session_start_context_survives_turn_interrupt_and_is_dropped_by_branch_interrupt() {
     let env = Env::new().await;
-    let entered = env.path("session-start-interrupt-entered");
-    let gate = env.path("session-start-interrupt-gate");
-    let finished = env.path("session-start-interrupt-finished");
+    let cwd = env.dir.join("work");
+    let entered = env.path("session-start-turn-interrupt-entered");
+    let gate = env.path("session-start-turn-interrupt-gate");
     env.sources.set(document(serde_json::json!({
         "SessionStart": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "printf 'entered' > {}; while [ ! -f {} ]; do sleep 0.05; done; printf 'finished' > {}; printf 'late context'",
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'survived turn stop'",
                 entered.display(),
                 gate.display(),
-                finished.display(),
             ),
         }))],
     })));
     let session = env.session().await;
-    for _ in 0..500 {
-        if entered.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(entered.exists(), "the SessionStart hook did not start");
+    wait_file(&entered, "SessionStart entered").await;
     session.interrupt("main", "stop".into()).unwrap();
     std::fs::write(&gate, "").unwrap();
-    for _ in 0..500 {
-        if finished.exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    assert!(finished.exists(), "the SessionStart command did not end");
-    turn(&session, "after").await;
-    let late = hook_blocks(&session, "session-start").await;
+    turn(&session, "after turn stop").await;
+    let kept = hook_blocks(&session, "session-start").await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].contains("survived turn stop"), "{kept:?}");
+    assert!(last_request(&env.model).contains("survived turn stop"));
+
+    let entered2 = env.path("session-start-branch-interrupt-entered");
+    let gate2 = env.path("session-start-branch-interrupt-gate");
+    let finished2 = env.path("session-start-branch-interrupt-finished");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'late branch ctx'; printf 'f' > {}",
+                entered2.display(),
+                gate2.display(),
+                finished2.display(),
+            ),
+        }))],
+    })));
+    let mut settled2 = watch_settled(&cwd, "user");
+    let mut startup_done = watch_startup_settled(&cwd);
+    let session2 = env.session().await;
+    wait_file(&entered2, "second SessionStart entered").await;
+    let stop = session2
+        .line("main")
+        .unwrap()
+        .timeline()
+        .append(
+            EventKind::StopInterrupt(StopInterruptData {
+                scope: InterruptScope::Branch,
+                reason: "branch stop".into(),
+            })
+            .into(),
+        )
+        .unwrap();
+    session2
+        .line("main")
+        .unwrap()
+        .reached(stop.sequence)
+        .await
+        .unwrap();
+    std::fs::write(&gate2, "").unwrap();
+    wait_file(&finished2, "second SessionStart finished").await;
+    assert_eq!(settled2.settled().await, "success");
+    tokio::time::timeout(Duration::from_secs(5), startup_done.next())
+        .await
+        .expect("startup settled after branch interrupt");
+    let dropped = hook_blocks(&session2, "session-start").await;
     assert!(
-        late.is_empty(),
-        "SessionStart context was appended after an interrupt: {late:?}"
+        dropped.is_empty(),
+        "SessionStart context must be dropped after InterruptScope::Branch: {dropped:?}"
     );
     env.close().await;
 }
@@ -2801,7 +2896,7 @@ async fn the_session_start_block_is_still_in_context_after_compaction() {
             exhaust: true,
             ..Model::default()
         }),
-        Some(Arc::new(Small)),
+        Some(Arc::new(Small::default())),
     )
     .await;
     env.sources.set(document(serde_json::json!({
@@ -7456,5 +7551,938 @@ async fn turn_approval_hooks_receive_only_the_turn_identity() {
         assert!(payload.get("tool_use_id").is_none(), "{payload}");
     }
     session.idle("main").await.unwrap();
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_turn_waits_for_session_start_even_before_task_enters() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+    let mut pause = pause_session_start(&cwd);
+    let mut waiting = watch_startup_waiting(&cwd);
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": "printf 'EARLY_RACE_CTX'",
+        }))],
+    })));
+
+    let session = env.session().await;
+    tokio::time::timeout(Duration::from_secs(5), pause.entered())
+        .await
+        .expect("start_session paused before reading sources");
+    session
+        .submit("first prompt".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting.next())
+        .await
+        .expect("first turn hit the startup model gate");
+    assert!(env.model.requests.lock().unwrap().is_empty());
+
+    pause.release();
+    session.idle("main").await.unwrap();
+
+    let request = last_request(&env.model);
+    assert!(request.contains("EARLY_RACE_CTX"), "{request}");
+    assert!(request.contains("first prompt"), "{request}");
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let user_seq = events
+        .iter()
+        .find(|e| matches!(&e.kind, EventKind::InputMessage(d) if d.user.is_some()))
+        .expect("user message")
+        .sequence;
+    let start_seq = events
+        .iter()
+        .find(|e| {
+            matches!(&e.kind, EventKind::InputMessage(d) if d.blocks.iter().any(|b| matches!(b, InputBlock::Raw { key: Some(k), .. } if k == "hooks:session-start/1")))
+        })
+        .expect("session-start block")
+        .sequence;
+    let model_seq = events
+        .iter()
+        .find(|e| matches!(e.kind, EventKind::ModelStart(_)))
+        .expect("model start")
+        .sequence;
+    assert!(
+        user_seq < start_seq && start_seq < model_seq,
+        "expected user ({user_seq}) < session-start ({start_seq}) < model-start ({model_seq})"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorized_first_submission_waits_preserves_request_id_and_detects_model_change() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+    let entered = env.path("auth-start-entered");
+    let gate = env.path("auth-start-gate");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'AUTH_START_CTX'",
+                entered.display(),
+                gate.display(),
+            ),
+        }))],
+    })));
+    let mut waiting = watch_startup_waiting(&cwd);
+    let session = env.session().await;
+    wait_file(&entered, "SessionStart entered").await;
+
+    let line = session.line("main").unwrap();
+    let through = line.sequence();
+    let mut input = InputMessageData::text("authorized first", Some(InputMode::Queue));
+    input.submission_id = Some(uuid::Uuid::new_v4().to_string());
+    let authorized_url = "https://authorized.example/v1".to_owned();
+    let connection = ResolvedModelConnection {
+        connection: ModelConnection::Http(HttpModelConnection {
+            protocol: ModelProtocol::OpenaiResponses,
+            base_url: authorized_url.clone(),
+            network: ModelNetwork::default(),
+            headers: Default::default(),
+            bearer: None,
+            api_key: None,
+            preset: None,
+        }),
+        failure_policy: None,
+        recovery: None,
+    };
+    let cfg = env.session_config();
+    let model = ModelId {
+        provider_id: cfg.model.provider_id.clone(),
+        model_id: cfg.model.model_id.clone(),
+    };
+    let written = submit_prepared(&line, through, input, model.clone(), connection.clone())
+        .await
+        .unwrap()
+        .expect("authorized first submit succeeds while SessionStart is blocked");
+    assert!(written.written);
+    let handover_request_id = match &written.event.kind {
+        EventKind::InputMessage(data) => data
+            .handover
+            .as_ref()
+            .expect("handover recorded")
+            .request_id
+            .clone(),
+        other => panic!("expected input/message, got {other:?}"),
+    };
+    tokio::time::timeout(Duration::from_secs(5), waiting.next())
+        .await
+        .expect("authorized turn reached model gate");
+    assert!(env.model.requests.lock().unwrap().is_empty());
+
+    std::fs::write(&gate, "").unwrap();
+    session.idle("main").await.unwrap();
+
+    let events = chain_events(&session, "main", through + 1..).await.unwrap();
+    let model_start_request_id = events
+        .iter()
+        .find_map(|event| match &event.kind {
+            EventKind::ModelStart(data) => Some(data.request_id.clone()),
+            _ => None,
+        })
+        .expect("model/start emitted");
+    assert_eq!(
+        model_start_request_id, handover_request_id,
+        "deferred ModelStart must reuse handover.request_id"
+    );
+    let request = last_request(&env.model);
+    assert!(request.contains("AUTH_START_CTX"), "{request}");
+    assert!(request.contains("authorized first"), "{request}");
+    let used = env.model.connections.lock().unwrap().last().cloned();
+    assert!(
+        matches!(used, Some(ModelConnection::Http(http)) if http.base_url == authorized_url),
+        "expected authorized connection to be used"
+    );
+
+    let entered2 = env.path("auth-change-entered");
+    let gate2 = env.path("auth-change-gate");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'CTX2'",
+                entered2.display(),
+                gate2.display(),
+            ),
+        }))],
+    })));
+    let mut waiting2 = watch_startup_waiting(&cwd);
+    let session2 = env.session().await;
+    wait_file(&entered2, "second SessionStart entered").await;
+    let line2 = session2.line("main").unwrap();
+    let through2 = line2.sequence();
+    let mut input2 = InputMessageData::text("model switch", Some(InputMode::Queue));
+    input2.submission_id = Some(uuid::Uuid::new_v4().to_string());
+    submit_prepared(&line2, through2, input2, model, connection)
+        .await
+        .unwrap()
+        .expect("second authorized submit accepted");
+    tokio::time::timeout(Duration::from_secs(5), waiting2.next())
+        .await
+        .expect("second authorized turn reached gate");
+    line2
+        .timeline()
+        .append(
+            EventKind::ContextConfigured(ContextConfiguredData {
+                timeline: "main".into(),
+                revision: "rev-switch".into(),
+                previous: None,
+                prompt: None,
+                system: None,
+                system_source: None,
+                settings: Box::new(ModelConfiguration {
+                    provider_id: "other-provider".into(),
+                    model_id: "other-model".into(),
+                    capability_snapshot: None,
+                    tools: None,
+                    tool_sources: Vec::new(),
+                    config: None,
+                    metadata: None,
+                }),
+            })
+            .into(),
+        )
+        .unwrap();
+    std::fs::write(&gate2, "").unwrap();
+    session2.idle("main").await.unwrap();
+    let turn_end = chain_events(&session2, "main", through2 + 1..)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|event| match &event.kind {
+            EventKind::TurnEnd(data) => Some(data.outcome.clone()),
+            _ => None,
+        })
+        .expect("turn ended");
+    assert!(
+        matches!(turn_end, TurnOutcome::Failed { ref error } if error.contains("Prepared model changed")),
+        "expected Prepared model changed failure, got {turn_end:?}"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_start_reading_cap_and_fast_paths_do_not_block() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+
+    {
+        let _cap = override_session_start_wait_cap(&cwd, Duration::from_millis(50));
+        let (read_entered, read_release) = env.sources.hold_next_read();
+        let session = env.session().await;
+        tokio::time::timeout(Duration::from_secs(5), read_entered)
+            .await
+            .expect("empty source read entered")
+            .unwrap();
+        let started = Instant::now();
+        turn(&session, "hello while read hung").await;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "empty config read hung past 50ms reading cap"
+        );
+        let _ = read_release.send(());
+    }
+
+    let async_entered = env.path("async-only-entered");
+    let async_gate = env.path("async-only-gate");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "async": true,
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done",
+                async_entered.display(),
+                async_gate.display(),
+            ),
+        }))],
+    })));
+    let async_session = env.session().await;
+    wait_file(&async_entered, "async SessionStart entered").await;
+    turn(&async_session, "fast async turn").await;
+    std::fs::write(&async_gate, "").unwrap();
+
+    let runs = env.path("reload-runs");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!("{}; printf 'ONCE_CTX'", marker_command(&runs, "run\n")),
+        }))],
+    })));
+    let reload_session = env.session().await;
+    turn(&reload_session, "first").await;
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+    let branch_hooks_id = reload_session
+        .branch_diagnostics("main")
+        .unwrap()
+        .plugins
+        .iter()
+        .find(|p| p.name == "HooksBranch")
+        .unwrap()
+        .id;
+    env.agent
+        .root()
+        .view(branch_hooks_id)
+        .unwrap()
+        .restart()
+        .await
+        .unwrap();
+    turn(&reload_session, "second").await;
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_start_budget_expiry_flushes_completed_and_keeps_late_before_model() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [
+            command(serde_json::json!({
+                "type": "command",
+                "timeout": 1,
+                "command": "printf 'FAST_TIMEOUT_ONE'",
+            })),
+            command(serde_json::json!({
+                "type": "command",
+                "timeout": 1,
+                "command": "sleep 10",
+            })),
+        ],
+    })));
+    let s1 = env.session().await;
+    turn(&s1, "one second pair").await;
+    let req1 = last_request(&env.model);
+    assert!(req1.contains("FAST_TIMEOUT_ONE"), "{req1}");
+
+    let _cap = override_session_start_wait_cap(&cwd, Duration::from_millis(500));
+    let fast_done = env.path("mixed-fast-done");
+    let slow_entered = env.path("mixed-slow-entered");
+    let slow_gate = env.path("mixed-slow-gate");
+    let slow_done = env.path("mixed-slow-done");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [
+            command(serde_json::json!({
+                "type": "command",
+                "timeout": 12,
+                "command": format!("printf 'FAST_TWELVE'; printf 'd' > {}", fast_done.display()),
+            })),
+            command(serde_json::json!({
+                "type": "command",
+                "command": format!(
+                    "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'SLOW_UNTIMED'; printf 'd' > {}",
+                    slow_entered.display(),
+                    slow_gate.display(),
+                    slow_done.display(),
+                ),
+            })),
+        ],
+    })));
+    let s2 = env.session().await;
+    wait_file(&fast_done, "fast timeout:12 hook finished").await;
+    wait_file(&slow_entered, "slow untimed hook entered").await;
+    let started = Instant::now();
+    turn(&s2, "mixed timeouts").await;
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "untimed slow hook must release at short cap instead of 12s"
+    );
+    let req2 = last_request(&env.model);
+    assert!(req2.contains("FAST_TWELVE"), "{req2}");
+    assert!(!req2.contains("SLOW_UNTIMED"), "{req2}");
+    let mut slow_settled = watch_settled(&cwd, "user");
+    std::fs::write(&slow_gate, "").unwrap();
+    wait_file(&slow_done, "slow untimed hook finished").await;
+    assert_eq!(slow_settled.settled().await, "success");
+    turn(&s2, "after mixed").await;
+    let blocks2 = hook_blocks(&s2, "session-start").await;
+    assert_eq!(
+        blocks2.len(),
+        1,
+        "late slow hook must be dropped: {blocks2:?}"
+    );
+
+    let _idle_cap = override_session_start_wait_cap(&cwd, Duration::from_millis(80));
+    let idle_entered = env.path("idle-slow-entered");
+    let idle_gate = env.path("idle-slow-gate");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'LATE_BEFORE_MODEL'",
+                idle_entered.display(),
+                idle_gate.display(),
+            ),
+        }))],
+    })));
+    let mut idle_settled = watch_startup_settled(&cwd);
+    let s3 = env.session().await;
+    wait_file(&idle_entered, "idle slow hook entered").await;
+    tokio::time::timeout(Duration::from_secs(5), idle_settled.next())
+        .await
+        .expect("idle startup wait cap expired");
+    std::fs::write(&idle_gate, "").unwrap();
+    let written = wait_blocks(&s3, "session-start", 1).await;
+    assert!(written[0].contains("LATE_BEFORE_MODEL"), "{written:?}");
+    turn(&s3, "first after late write").await;
+    assert!(last_request(&env.model).contains("LATE_BEFORE_MODEL"));
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unnamed_stop_ends_gated_turn_and_steer_joins_first_model_request() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+    let entered = env.path("steer-entered");
+    let gate = env.path("steer-gate");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'STEER_START_CTX'",
+                entered.display(),
+                gate.display(),
+            ),
+        }))],
+    })));
+    let mut waiting = watch_startup_waiting(&cwd);
+    let session = env.session().await;
+    wait_file(&entered, "steer SessionStart entered").await;
+
+    session
+        .submit("first msg".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting.next())
+        .await
+        .expect("turn waiting at gate");
+    session
+        .submit("steered msg".into(), InputMode::Steer, "main")
+        .await
+        .unwrap();
+    std::fs::write(&gate, "").unwrap();
+    session.idle("main").await.unwrap();
+
+    let first = last_request(&env.model);
+    assert!(first.contains("first msg"), "{first}");
+    assert!(first.contains("steered msg"), "{first}");
+    assert!(first.contains("STEER_START_CTX"), "{first}");
+
+    let entered2 = env.path("unnamed-stop-entered");
+    let gate2 = env.path("unnamed-stop-gate");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'STOP_START_CTX'",
+                entered2.display(),
+                gate2.display(),
+            ),
+        }))],
+    })));
+    let mut waiting2 = watch_startup_waiting(&cwd);
+    let session2 = env.session().await;
+    wait_file(&entered2, "unnamed stop SessionStart entered").await;
+    session2
+        .submit("cancelled msg".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting2.next())
+        .await
+        .expect("second turn waiting at gate");
+    session2.interrupt("main", "unnamed stop".into()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), session2.idle("main"))
+        .await
+        .expect("unnamed stop must end gated turn immediately")
+        .unwrap();
+    let ends: Vec<_> = chain_events(&session2, "main", ..)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::TurnEnd(d) => Some(d.outcome.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends.len(), 1);
+    assert!(matches!(ends[0], TurnOutcome::Cancelled { .. }), "{ends:?}");
+
+    std::fs::write(&gate2, "").unwrap();
+    turn(&session2, "retry msg").await;
+    let retry_req = last_request(&env.model);
+    assert!(retry_req.contains("STOP_START_CTX"), "{retry_req}");
+    assert!(retry_req.contains("retry msg"), "{retry_req}");
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_stop_during_gated_manual_compaction_ends_turn_without_cancelling_compaction() {
+    let strategy = Arc::new(Small::default());
+    let env = Env::with(Arc::new(Model::default()), Some(strategy.clone())).await;
+    let cwd = env.dir.join("work");
+    let entered = env.path("compact-stop-entered");
+    let gate = env.path("compact-stop-gate");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'COMPACT_START_CTX'",
+                entered.display(),
+                gate.display(),
+            ),
+        }))],
+    })));
+    let mut waiting = watch_startup_waiting(&cwd);
+    let session = env.session().await;
+    wait_file(&entered, "SessionStart entered").await;
+
+    session
+        .submit("hello".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting.next())
+        .await
+        .expect("turn waiting at startup gate");
+    let line = session.line("main").unwrap();
+    line.reached(line.timeline().committed()).await.unwrap();
+    let agent_loop = line.service::<AgentLoop>().unwrap();
+    let turn_id = agent_loop.state().turn_id.expect("turn open while gated");
+
+    let (compact_entered, compact_release) = strategy.hold_next();
+    agent_loop.compact().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), compact_entered)
+        .await
+        .expect("manual compaction running while gated")
+        .unwrap();
+
+    agent_loop
+        .stop_turn(turn_id.clone(), "named stop".into())
+        .unwrap()
+        .expect("named stop accepted");
+    tokio::time::timeout(Duration::from_secs(5), session.idle("main"))
+        .await
+        .expect("named stop must end gated turn immediately without waiting for compaction")
+        .unwrap();
+    assert!(
+        !strategy.cancelled.load(Ordering::SeqCst),
+        "named stop must not cancel running manual compaction"
+    );
+
+    let _ = compact_release.send(());
+    wait_event(&session, |kind| match kind {
+        EventKind::ContextCompaction(data) => Some(data.outcome.clone()),
+        _ => None,
+    })
+    .await;
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    assert!(events.iter().any(|e| match &e.kind {
+        EventKind::TurnEnd(d) => {
+            d.turn_id == turn_id && matches!(d.outcome, TurnOutcome::Cancelled { .. })
+        }
+        _ => false,
+    }));
+    assert!(events.iter().any(|e| match &e.kind {
+        EventKind::ContextCompaction(d) => {
+            !matches!(d.outcome, ContextCompactionResult::Cancelled { .. })
+        }
+        _ => false,
+    }));
+    assert!(!strategy.cancelled.load(Ordering::SeqCst));
+
+    std::fs::write(&gate, "").unwrap();
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_while_gated_settles_turn_and_avoids_duplicate_session_start() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+    let entered = env.path("restore-gated-entered");
+    let gate = env.path("restore-gated-gate");
+    let runs = env.path("restore-gated-runs");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; {}; printf 'RESTORE_CTX'",
+                entered.display(),
+                gate.display(),
+                marker_command(&runs, "run\n"),
+            ),
+        }))],
+    })));
+    stored_session(
+        &env,
+        "crashed-gated",
+        vec![
+            EventDraft::from(EventKind::InputMessage(InputMessageData::text(
+                "before crash",
+                Some(InputMode::Queue),
+            )))
+            .with_id("u-crashed"),
+            EventDraft::from(EventKind::InputApplied(InputAppliedData {
+                input_id: "u-crashed".into(),
+                mode: Some(InputMode::Queue),
+            })),
+            EventDraft::from(EventKind::TurnStart(TurnStartData {
+                turn_id: "t-crashed".into(),
+            })),
+        ],
+    )
+    .await;
+    let mut waiting = watch_startup_waiting(&cwd);
+    let restored = env
+        .agent
+        .restore_session("crashed-gated".into(), Default::default())
+        .await
+        .unwrap();
+    wait_file(&entered, "restored SessionStart entered").await;
+    tokio::time::timeout(Duration::from_secs(5), waiting.next())
+        .await
+        .expect("restarted turn hit startup model gate");
+    assert!(env.model.requests.lock().unwrap().is_empty());
+
+    std::fs::write(&gate, "").unwrap();
+    restored.idle("main").await.unwrap();
+
+    let events = chain_events(&restored, "main", ..).await.unwrap();
+    assert!(
+        events.iter().any(|e| matches!(
+            &e.kind,
+            EventKind::TurnEnd(d) if d.turn_id == "t-crashed" && matches!(d.outcome, TurnOutcome::Failed { .. })
+        )),
+        "orphaned gated turn must settle as failed on restore"
+    );
+    assert_eq!(std::fs::read_to_string(&runs).unwrap(), "run\n");
+    assert_eq!(hook_blocks(&restored, "session-start").await.len(), 1);
+    let request = last_request(&env.model);
+    assert!(request.contains("RESTORE_CTX"), "{request}");
+    assert!(request.contains("before crash"), "{request}");
+
+    let runs2 = env.path("no-dup-runs");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!("{}; printf 'DEDUP_CTX'", marker_command(&runs2, "run\n")),
+        }))],
+    })));
+    stored_session(
+        &env,
+        "consumed-start-before-model",
+        vec![
+            EventDraft::from(EventKind::InputMessage(InputMessageData {
+                blocks: vec![dim_agent_capabilities::context::block::raw(
+                    "<dim-hooks kind=\"session-start\">EXISTING_START</dim-hooks>".into(),
+                    Some("hooks:session-start/1".into()),
+                )],
+                mode: Some(InputMode::Append),
+                ..InputMessageData::default()
+            }))
+            .with_id("h-start"),
+            EventDraft::from(EventKind::InputApplied(InputAppliedData {
+                input_id: "h-start".into(),
+                mode: Some(InputMode::Append),
+            })),
+            EventDraft::from(EventKind::InputConsumed(InputConsumedData {
+                input_id: "h-start".into(),
+            })),
+        ],
+    )
+    .await;
+    let restored2 = env
+        .agent
+        .restore_session("consumed-start-before-model".into(), Default::default())
+        .await
+        .unwrap();
+    turn(&restored2, "after restore").await;
+    assert!(
+        !runs2.exists(),
+        "SessionStart must not re-run when hooks:session-start/ already exists"
+    );
+    assert_eq!(hook_blocks(&restored2, "session-start").await.len(), 1);
+    assert!(last_request(&env.model).contains("EXISTING_START"));
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorized_first_submission_does_not_duplicate_consumed_when_gate_opens_mid_batch() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+    let (read_entered, read_release) = env.sources.hold_next_read();
+    let settled_watch = Arc::new(Mutex::new(Some(watch_startup_settled(&cwd))));
+    let session = env.session().await;
+    tokio::time::timeout(Duration::from_secs(5), read_entered)
+        .await
+        .expect("empty source read entered")
+        .unwrap();
+
+    let append = session
+        .submit("initial append context".into(), InputMode::Append, "main")
+        .await
+        .unwrap();
+    let line = session.line("main").unwrap();
+    line.reached(append.sequence).await.unwrap();
+    line.reached(line.timeline().committed()).await.unwrap();
+
+    let release_cell = Arc::new(Mutex::new(Some(read_release)));
+    let settled_for_hook = settled_watch.clone();
+    let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let triggered_in_hook = triggered.clone();
+    let _before = dim_agent_runtime::core::before(
+        line.timeline(),
+        env.agent.root(),
+        "release-startup-on-turn-start",
+        &["turn/start"],
+        move |draft| {
+            if let Some(release) = release_cell.lock().unwrap().take() {
+                triggered_in_hook.store(true, Ordering::SeqCst);
+                let _ = release.send(());
+                if let Some(mut watch) = settled_for_hook.lock().unwrap().take() {
+                    tokio::task::block_in_place(|| watch.blocking_next());
+                }
+            }
+            Ok(draft)
+        },
+    )
+    .unwrap();
+
+    let through = line.sequence();
+    let mut input = InputMessageData::text("authorized mid-batch", Some(InputMode::Queue));
+    input.submission_id = Some(uuid::Uuid::new_v4().to_string());
+    let cfg = env.session_config();
+    let model = ModelId {
+        provider_id: cfg.model.provider_id.clone(),
+        model_id: cfg.model.model_id.clone(),
+    };
+    let written = submit_prepared(
+        &line,
+        through,
+        input,
+        model,
+        ResolvedModelConnection {
+            connection: ModelConnection::Local,
+            failure_policy: None,
+            recovery: None,
+        },
+    )
+    .await
+    .unwrap()
+    .expect("authorized submit accepted");
+    assert!(written.written);
+
+    session.idle("main").await.unwrap();
+    let events = chain_events(&session, "main", ..).await.unwrap();
+    let mut consumed_counts = std::collections::HashMap::<String, usize>::new();
+    for event in &events {
+        if let EventKind::InputConsumed(data) = &event.kind {
+            *consumed_counts.entry(data.input_id.clone()).or_default() += 1;
+        }
+    }
+    assert_eq!(
+        consumed_counts.get(&append.id).copied(),
+        Some(1),
+        "append input must be consumed exactly once: {consumed_counts:?}"
+    );
+    assert_eq!(
+        consumed_counts.get(&written.event.id).copied(),
+        Some(1),
+        "authorized user input must be consumed exactly once: {consumed_counts:?}"
+    );
+    assert!(
+        triggered.load(Ordering::SeqCst),
+        "turn/start before hook must trigger mid-batch gate release"
+    );
+    assert_eq!(env.model.requests.lock().unwrap().len(), 1);
+    let request = last_request(&env.model);
+    assert!(request.contains("initial append context"), "{request}");
+    assert!(request.contains("authorized mid-batch"), "{request}");
+    drop(_before);
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_session_while_gated_does_not_auto_restart_turn_on_restore() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+    let entered = env.path("close-restore-entered");
+    let gate = env.path("close-restore-gate");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'START_CTX'",
+                entered.display(),
+                gate.display(),
+            ),
+        }))],
+    })));
+    let mut waiting = watch_startup_waiting(&cwd);
+    let session = env.session().await;
+    let id = session.id().to_owned();
+    wait_file(&entered, "SessionStart entered").await;
+
+    session
+        .submit("do not replay on restore".into(), InputMode::Queue, "main")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), waiting.next())
+        .await
+        .expect("turn hit startup gate");
+    session.close().await.unwrap();
+    assert!(env.model.requests.lock().unwrap().is_empty());
+
+    std::fs::write(&gate, "").unwrap();
+    let restored = env
+        .agent
+        .restore_session(id, Default::default())
+        .await
+        .unwrap();
+    restored.idle("main").await.unwrap();
+    let turn_starts = chain_events(&restored, "main", ..)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::TurnStart(_)))
+        .count();
+    assert_eq!(
+        turn_starts, 1,
+        "restoring a session closed while gated must not start a new turn"
+    );
+    assert!(
+        env.model.requests.lock().unwrap().is_empty(),
+        "restoring a session closed while gated must not invoke the model"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closing_session_reaps_background_child_of_session_start_hook() {
+    let env = Env::new().await;
+    let child_pid = env.path("bg-child-pid");
+    let child_pid_tmp = env.path("bg-child-pid.tmp");
+    let trigger = env.path("bg-child-trigger");
+    let leaked = env.path("bg-child-leaked");
+    env.sources.set(document(serde_json::json!({
+        "SessionStart": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "sh -c 'printf \"%s\" \"$$\" > {} && mv {} {}; while [ ! -f {} ]; do sleep 0.02; done; printf leaked > {}' &",
+                child_pid_tmp.display(),
+                child_pid_tmp.display(),
+                child_pid.display(),
+                trigger.display(),
+                leaked.display(),
+            ),
+        }))],
+    })));
+    let session = env.session().await;
+    wait_file(&child_pid, "background child pid recorded").await;
+    let pid: u32 = std::fs::read_to_string(&child_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    session.close().await.unwrap();
+    let is_alive = || {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    };
+    assert!(
+        !is_alive(),
+        "background child holding pipes must be reaped before session.close returns"
+    );
+    std::fs::write(&trigger, "").unwrap();
+    assert!(
+        !leaked.exists() && !is_alive(),
+        "reaped background child must not write after session.close"
+    );
+    env.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_tool_use_and_stop_hooks_run_while_session_start_is_blocked() {
+    let env = Env::new().await;
+    let cwd = env.dir.join("work");
+    let _cap = override_session_start_wait_cap(&cwd, Duration::from_millis(50));
+    let entered = env.path("drain-start-entered");
+    let gate = env.path("drain-start-gate");
+    let finished = env.path("drain-start-finished");
+    let stop_once = env.path("drain-stop-once");
+    let start_plugin = env.path("start-only-plugin");
+    std::fs::create_dir_all(&start_plugin).unwrap();
+    env.sources.set_plugin(
+        "start-only",
+        &start_plugin,
+        document(serde_json::json!({
+            "SessionStart": [command(serde_json::json!({
+                "type": "command",
+                "command": format!(
+                    "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'LATE_START_CTX'; printf 'f' > {}",
+                    entered.display(),
+                    gate.display(),
+                    finished.display(),
+                ),
+            }))],
+        })),
+    );
+    env.sources.set(document(serde_json::json!({
+        "PostToolUse": [command(serde_json::json!({
+            "type": "command",
+            "command": "printf '{\"hookSpecificOutput\":{\"additionalContext\":\"POST_TOOL_WHILE_START_BLOCKED\"}}'",
+        }))],
+        "Stop": [command(serde_json::json!({
+            "type": "command",
+            "command": format!(
+                "if [ ! -f {} ]; then touch {}; printf '{{\"decision\":\"block\",\"reason\":\"STOP_FOLLOWUP_WHILE_START_BLOCKED\"}}'; fi",
+                stop_once.display(),
+                stop_once.display(),
+            ),
+        }))],
+    })));
+
+    let mut settled = watch_settled(&cwd, "plugin:start-only");
+    let session = env.session().await;
+    wait_file(&entered, "SessionStart entered").await;
+    let note = env.path("work/note.txt");
+    std::fs::write(&note, "note\n").unwrap();
+    turn(
+        &session,
+        &format!("tool:read {{\"path\":{:?}}}", note.to_str().unwrap()),
+    )
+    .await;
+
+    let post_tool = wait_blocks(&session, "post-tool", 1).await;
+    assert!(
+        post_tool[0].contains("POST_TOOL_WHILE_START_BLOCKED"),
+        "{post_tool:?}"
+    );
+    let follow_up = wait_blocks(&session, "follow-up", 1).await;
+    assert!(
+        follow_up[0].contains("STOP_FOLLOWUP_WHILE_START_BLOCKED"),
+        "{follow_up:?}"
+    );
+    session.idle("main").await.unwrap();
+    assert!(
+        !finished.exists(),
+        "SessionStart should still be blocked while PostToolUse and Stop completed"
+    );
+
+    std::fs::write(&gate, "").unwrap();
+    wait_file(&finished, "late SessionStart finished").await;
+    assert_eq!(settled.settled().await, "success");
+    turn(&session, "after").await;
+    let late = hook_blocks(&session, "session-start").await;
+    assert!(
+        late.is_empty(),
+        "late SessionStart context must still be dropped: {late:?}"
+    );
     env.close().await;
 }

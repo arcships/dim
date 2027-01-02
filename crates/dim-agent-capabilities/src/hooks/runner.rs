@@ -1,6 +1,10 @@
 use crate::{
-    agent_loop::branch_input::append_own,
-    agent_loop::input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+    agent_loop::{
+        AgentLoop, ModelGateFuture,
+        branch_input::append_own,
+        input_queue::{CheckCancelled, SubmitCheckReply, SubmitCheckRequest, SubmitChecks},
+        register_model_gate,
+    },
     context::block::{element, raw},
     hooks::{
         CallbackHookEvent, HookCallbackCancelled, HookCallbackDecision, HookCallbackEvent,
@@ -26,10 +30,11 @@ use dim_agent_runtime::{
 };
 use dim_agent_types::{
     AgentEvent, ApprovalDecision, ApprovalRequestData, ApprovalSource, ContentBlock, EventKind,
-    InputBlock, InputMessageData, InputMode, JsonObject, PermissionPreset, PromptReference,
-    ROOT_BRANCH_ID, TimelinePosition, ToolCall, ToolDefinition, ToolResultData, TurnOutcome,
-    UserInput,
+    InputBlock, InputMessageData, InputMode, InterruptScope, JsonObject, PermissionPreset,
+    PromptReference, ROOT_BRANCH_ID, TimelinePosition, ToolCall, ToolDefinition, ToolResultData,
+    TurnOutcome, UserInput,
 };
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use rutis::Ctx;
 use rutis::host::{BoxFuture, CtxHost, DynPlugin, Effect, Key, TypeKey};
 use serde_json::{Value, json};
@@ -42,12 +47,13 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 const STDOUT_LIMIT_BYTES: usize = 64 * 1024;
 const STDERR_LIMIT_BYTES: usize = 2 * 1024;
 const CONTEXT_LIMIT_BYTES: usize = 16 * 1024;
+const DEFAULT_STARTUP_WAIT_CAP: Duration = Duration::from_secs(30);
 const STOP_FOLLOW_UP_LIMIT: u32 = 3;
 const FOLLOW_UP_TAG: &str = "hooks:stop-follow-up:";
 const SESSION_START_KEY: &str = "hooks:session-start/";
@@ -110,12 +116,161 @@ impl EventFields {
 
 type PendingRun = Pin<Box<dyn Future<Output = (usize, HookResult)> + Send>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartupPhase {
+    Idle,
+    Reading {
+        started_at: tokio::time::Instant,
+        deadline: tokio::time::Instant,
+    },
+    Running,
+    Settled,
+}
+
+struct RootStartup {
+    phase: watch::Sender<StartupPhase>,
+    #[cfg(feature = "testing")]
+    cwd: String,
+}
+
+impl RootStartup {
+    fn new(#[cfg(feature = "testing")] cwd: String) -> Self {
+        Self {
+            phase: watch::channel(StartupPhase::Idle).0,
+            #[cfg(feature = "testing")]
+            cwd,
+        }
+    }
+
+    fn begin(self: &Arc<Self>, default_cap: Duration) -> Option<StartupGuard> {
+        let mut started = false;
+        let now = tokio::time::Instant::now();
+        self.phase.send_if_modified(|phase| {
+            if *phase == StartupPhase::Settled {
+                return false;
+            }
+            *phase = StartupPhase::Reading {
+                started_at: now,
+                deadline: now + default_cap,
+            };
+            started = true;
+            true
+        });
+        started.then(|| StartupGuard {
+            startup: self.clone(),
+            armed: true,
+        })
+    }
+
+    fn gate(self: &Arc<Self>) -> Option<ModelGateFuture> {
+        match *self.phase.borrow() {
+            StartupPhase::Idle | StartupPhase::Settled => return None,
+            StartupPhase::Reading { deadline, .. } if tokio::time::Instant::now() >= deadline => {
+                return None;
+            }
+            StartupPhase::Reading { .. } | StartupPhase::Running => {}
+        }
+        let mut rx = self.phase.subscribe();
+        #[cfg(feature = "testing")]
+        super::testing::notify_startup_waiting(Path::new(&self.cwd));
+        Some(Box::pin(async move {
+            loop {
+                let phase = *rx.borrow_and_update();
+                match phase {
+                    StartupPhase::Idle | StartupPhase::Settled => return,
+                    StartupPhase::Reading { deadline, .. } => {
+                        if tokio::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = tokio::time::sleep_until(deadline) => return,
+                            changed = rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    StartupPhase::Running => {
+                        if rx.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+        }))
+    }
+}
+
+struct StartupGuard {
+    startup: Arc<RootStartup>,
+    armed: bool,
+}
+
+impl StartupGuard {
+    fn enter_running(&mut self) -> Option<tokio::time::Instant> {
+        let mut started_at = None;
+        let now = tokio::time::Instant::now();
+        self.startup.phase.send_if_modified(|phase| match *phase {
+            StartupPhase::Reading {
+                started_at: began,
+                deadline,
+            } if now < deadline => {
+                *phase = StartupPhase::Running;
+                started_at = Some(began);
+                true
+            }
+            StartupPhase::Settled => false,
+            _ => {
+                *phase = StartupPhase::Settled;
+                true
+            }
+        });
+        if started_at.is_none() {
+            self.armed = false;
+            #[cfg(feature = "testing")]
+            super::testing::notify_startup_settled(Path::new(&self.startup.cwd));
+        }
+        started_at
+    }
+
+    fn finish(mut self) {
+        self.armed = false;
+        self.startup.phase.send_if_modified(|phase| {
+            if *phase == StartupPhase::Settled {
+                return false;
+            }
+            *phase = StartupPhase::Settled;
+            true
+        });
+        #[cfg(feature = "testing")]
+        super::testing::notify_startup_settled(Path::new(&self.startup.cwd));
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.startup.phase.send_if_modified(|phase| match *phase {
+            StartupPhase::Idle | StartupPhase::Settled => false,
+            StartupPhase::Reading { .. } | StartupPhase::Running => {
+                *phase = StartupPhase::Idle;
+                true
+            }
+        });
+    }
+}
+
 pub struct HooksRuntime {
     sources: Arc<HookSources>,
     platform: Arc<HostPlatform>,
     host: HostInfo,
     config: Arc<SessionConfig>,
     session_id: String,
+    startup: Arc<RootStartup>,
     cancel: CancellationToken,
     tasks: TaskTracker,
 }
@@ -217,6 +372,20 @@ impl HooksRuntime {
             tool_response: fields.tool_response.clone(),
             stop_hook_active: fields.stop_hook_active,
         }
+    }
+
+    fn startup_wait_cap(&self) -> Duration {
+        #[cfg(feature = "testing")]
+        if let Some(cap) = super::testing::session_start_wait_cap(Path::new(&self.config.cwd)) {
+            return cap;
+        }
+        DEFAULT_STARTUP_WAIT_CAP
+    }
+
+    fn handler_stdin(&self, payload: &JsonObject, source: &HookSourceId) -> Vec<u8> {
+        let mut stdin_fields = payload.clone();
+        stdin_fields.insert("dim_source".into(), Value::String(source.to_string()));
+        serde_json::to_vec(&Value::Object(stdin_fields)).unwrap_or_default()
     }
 
     fn contribution_of(&self, event: HookEvent, run: &HookRun) -> Option<String> {
@@ -619,7 +788,7 @@ impl HooksRuntime {
             source = %handler.source,
             event = handler.event.name(),
             reason = %reason,
-            stderr = %stderr,
+            stderr_bytes = stderr.len(),
             duration_ms = duration.as_millis() as u64,
             "{message}"
         );
@@ -1165,7 +1334,7 @@ fn report_ignored_fields(object: &serde_json::Map<String, Value>) {
         named.extend(named_in(output));
     }
     if !named.is_empty() {
-        tracing::warn!(
+        tracing::info!(
             fields = %named.join(","),
             "hook output fields ignored"
         );
@@ -1259,12 +1428,17 @@ impl DynPlugin for HooksSessionPlugin {
             );
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let checks = ctx.require_at(&self.checks)?;
+            let startup = Arc::new(RootStartup::new(
+                #[cfg(feature = "testing")]
+                config.cwd.clone(),
+            ));
             let runtime = Arc::new(HooksRuntime {
                 sources,
                 platform,
                 host,
                 config,
                 session_id: lifecycle.session_id(),
+                startup,
                 cancel: ctx.cancellation_token(),
                 tasks: TaskTracker::new(),
             });
@@ -1311,7 +1485,8 @@ struct View {
     interrupted: u64,
     consumed: u64,
     turn_start: Option<u64>,
-    started: bool,
+    model_started: bool,
+    branch_ended: bool,
 }
 
 fn alias(
@@ -1707,11 +1882,22 @@ impl Branch {
             through: Some(through),
             include_publishing: true,
             query: QuerySpec {
-                filter: Some(QueryFilter::In {
-                    value: QueryOperand::Field {
-                        path: "kind".into(),
-                    },
-                    values: vec!["turn/start".into()],
+                filter: Some(QueryFilter::And {
+                    conditions: vec![
+                        QueryFilter::In {
+                            value: QueryOperand::Field {
+                                path: "kind".into(),
+                            },
+                            values: vec!["step/model-start".into()],
+                        },
+                        QueryFilter::Not {
+                            condition: Box::new(QueryFilter::Present {
+                                value: QueryOperand::Field {
+                                    path: "parent_call_id".into(),
+                                },
+                            }),
+                        },
+                    ],
                 }),
                 select: QuerySelect::Exists,
                 group_by: vec![],
@@ -1722,7 +1908,7 @@ impl Branch {
         };
         let QueryOutput::Exists { exists } = self.timeline.query(request.clone()).await?.result
         else {
-            unreachable!("turn existence")
+            unreachable!("model start existence")
         };
         if exists {
             return Ok(true);
@@ -1736,13 +1922,6 @@ impl Branch {
                     values: vec!["input/message".into()],
                 },
                 QueryFilter::Not {
-                    condition: Box::new(QueryFilter::Present {
-                        value: QueryOperand::Field {
-                            path: "data.handover".into(),
-                        },
-                    }),
-                },
-                QueryFilter::Not {
                     condition: Box::new(QueryFilter::Exists {
                         condition: Box::new(QueryFilter::And {
                             conditions: vec![
@@ -1750,7 +1929,7 @@ impl Branch {
                                     value: QueryOperand::Field {
                                         path: "kind".into(),
                                     },
-                                    values: vec!["input/consumed".into(), "input/deleted".into()],
+                                    values: vec!["input/deleted".into()],
                                 },
                                 QueryFilter::Compare {
                                     left: QueryOperand::Field {
@@ -2092,8 +2271,23 @@ impl Branch {
         let mut view = self.view.lock().unwrap();
         view.last = event.sequence;
         let job = match &event.kind {
-            EventKind::StopInterrupt(_) => {
+            EventKind::StopInterrupt(data) => {
                 view.interrupted = event.sequence;
+                if data.scope == InterruptScope::Branch {
+                    view.branch_ended = true;
+                }
+                None
+            }
+            EventKind::BranchEnd(_) => {
+                if event.parent_call_id.is_none() {
+                    view.branch_ended = true;
+                }
+                None
+            }
+            EventKind::ModelStart(_) => {
+                if event.parent_call_id.is_none() {
+                    view.model_started = true;
+                }
                 None
             }
             EventKind::InputConsumed(_) => {
@@ -2101,7 +2295,6 @@ impl Branch {
                 None
             }
             EventKind::TurnStart(_) => {
-                view.started = true;
                 view.turn_start = Some(event.sequence);
                 None
             }
@@ -2182,24 +2375,57 @@ impl Branch {
         }
     }
 
-    async fn start_session(self: &Arc<Self>) -> dim_agent_runtime::Result<()> {
+    fn session_start_blocks(&self, runs: &[(usize, HookRun)]) -> Vec<InputBlock> {
+        runs.iter()
+            .filter_map(|(index, run)| {
+                let context = self.runtime.contribution_of(HookEvent::SessionStart, run)?;
+                Some(raw(
+                    element(
+                        "dim-hooks",
+                        &[("kind", "session-start")],
+                        &escaped(&[context]),
+                    ),
+                    Some(format!("{SESSION_START_KEY}{}", index + 1)),
+                ))
+            })
+            .collect()
+    }
+
+    async fn wait_dispatched(&self, sequence: u64) {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {}
+            _ = self.dispatcher.reached(sequence) => {}
+        }
+    }
+
+    async fn start_session(
+        self: &Arc<Self>,
+        mut guard: StartupGuard,
+    ) -> dim_agent_runtime::Result<()> {
         if self.branch_id != ROOT_BRANCH_ID {
+            guard.finish();
             return Ok(());
         }
+        #[cfg(feature = "testing")]
+        super::testing::wait_session_start(Path::new(&self.runtime.config.cwd)).await;
         let trigger = {
             let view = self.view.lock().unwrap();
-            if view.started {
+            if view.model_started || view.branch_ended {
+                guard.finish();
                 return Ok(());
             }
             view.last
         };
         let Some(snapshot) = self.runtime.snapshot().await else {
+            guard.finish();
             return Ok(());
         };
         let matching = self
             .runtime
             .matching(&snapshot, HookEvent::SessionStart, None, &[]);
-        if matching.is_empty() || self.session_started(trigger).await? {
+        if matching.is_empty() {
+            guard.finish();
             return Ok(());
         }
         let mut payload = self
@@ -2211,38 +2437,132 @@ impl Branch {
             source: Some("startup".into()),
             ..EventFields::default()
         };
-        let runs = self
-            .runtime
-            .run(&matching, &payload, &fields, &self.cancel)
-            .await;
-        if runs
+        let mut async_handlers = Vec::new();
+        let mut sync_handlers = Vec::new();
+        for handler in matching {
+            if handler.asynchronous {
+                async_handlers.push(handler);
+            } else {
+                sync_handlers.push(handler);
+            }
+        }
+        if sync_handlers.is_empty() {
+            guard.finish();
+            if self.session_started(trigger).await? {
+                return Ok(());
+            }
+            for handler in async_handlers {
+                let stdin = self.runtime.handler_stdin(&payload, &handler.source);
+                self.runtime
+                    .spawn_async(handler, stdin, fields.clone(), self.cancel.clone());
+            }
+            return Ok(());
+        }
+        if self.session_started(trigger).await? {
+            guard.finish();
+            return Ok(());
+        }
+        for handler in async_handlers {
+            let stdin = self.runtime.handler_stdin(&payload, &handler.source);
+            self.runtime
+                .spawn_async(handler, stdin, fields.clone(), self.cancel.clone());
+        }
+        let default_cap = self.runtime.startup_wait_cap();
+        let mut remaining: Vec<Option<Duration>> = sync_handlers
             .iter()
-            .any(|run| has_contribution(HookEvent::SessionStart, run))
-        {
-            self.write(
-                trigger,
-                InputMode::Append,
-                Validity::Unstarted,
-                Vec::new(),
-                || {
-                    runs.iter()
-                        .enumerate()
-                        .filter_map(|(index, run)| {
-                            let context =
-                                self.runtime.contribution_of(HookEvent::SessionStart, run)?;
-                            Some(raw(
-                                element(
-                                    "dim-hooks",
-                                    &[("kind", "session-start")],
-                                    &escaped(&[context]),
-                                ),
-                                Some(format!("{SESSION_START_KEY}{}", index + 1)),
-                            ))
-                        })
-                        .collect()
-                },
-            )
-            .await?;
+            .map(|handler| {
+                Some(if handler.explicit_timeout {
+                    handler.timeout
+                } else {
+                    default_cap
+                })
+            })
+            .collect();
+        let mut completed: Vec<Option<HookRun>> = (0..sync_handlers.len()).map(|_| None).collect();
+        let mut pending = FuturesUnordered::new();
+        for (index, handler) in sync_handlers.into_iter().enumerate() {
+            let runtime = self.runtime.clone();
+            let stdin = runtime.handler_stdin(&payload, &handler.source);
+            let fields = fields.clone();
+            let cancel = self.cancel.clone();
+            pending.push(async move {
+                let callback_lifetime = handler.callback_lifetime().cloned();
+                let run = HookRun {
+                    result: runtime
+                        .run_one(&handler, stdin, &fields, &cancel, None)
+                        .await,
+                    on_failure: handler.on_failure,
+                    source: handler.source,
+                    callback_lifetime,
+                };
+                (index, run)
+            });
+        }
+        let mut cancelled = false;
+        if let Some(started_at) = guard.enter_running() {
+            while !pending.is_empty() {
+                let Some(budget) = remaining.iter().flatten().copied().max() else {
+                    break;
+                };
+                let deadline = started_at + budget;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    _ = self.cancel.cancelled() => {
+                        cancelled = true;
+                        break;
+                    }
+                    Some((index, run)) = pending.next() => {
+                        remaining[index] = None;
+                        completed[index] = Some(run);
+                    }
+                    _ = tokio::time::sleep_until(deadline) => break,
+                }
+            }
+            if cancelled {
+                drop(guard);
+            } else {
+                let ready: Vec<(usize, HookRun)> = completed
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(index, run)| run.map(|run| (index, run)))
+                    .collect();
+                if ready
+                    .iter()
+                    .any(|(_, run)| has_contribution(HookEvent::SessionStart, run))
+                    && let Some(sequence) = self
+                        .write(
+                            trigger,
+                            InputMode::Append,
+                            Validity::Unstarted,
+                            Vec::new(),
+                            || self.session_start_blocks(&ready),
+                        )
+                        .await?
+                {
+                    self.wait_dispatched(sequence).await;
+                    self.wait_dispatched(self.timeline.committed()).await;
+                }
+                guard.finish();
+            }
+        }
+        while let Some((index, run)) = pending.next().await {
+            if self.cancel.is_cancelled() {
+                continue;
+            }
+            if has_contribution(HookEvent::SessionStart, &run) {
+                let late = [(index, run)];
+                self.write(
+                    trigger,
+                    InputMode::Append,
+                    Validity::Unstarted,
+                    Vec::new(),
+                    || self.session_start_blocks(&late),
+                )
+                .await?;
+            }
         }
         Ok(())
     }
@@ -2789,39 +3109,49 @@ impl Branch {
         validity: Validity,
         tags: Vec<String>,
         build_blocks: F,
-    ) -> dim_agent_runtime::Result<()>
+    ) -> dim_agent_runtime::Result<Option<u64>>
     where
         F: FnOnce() -> Vec<InputBlock>,
     {
+        let moved_on = |view: &View| match validity {
+            Validity::Unstarted => view.model_started || view.branch_ended,
+            Validity::Branch => view.interrupted > trigger,
+        };
         let mut checked = trigger;
-        loop {
+        let _view = loop {
             let consumed = {
                 let view = self.view.lock().unwrap();
-                if view.interrupted > trigger || (validity == Validity::Unstarted && view.started) {
+                if moved_on(&view) {
                     tracing::warn!("hook output dropped: the branch moved on");
-                    return Ok(());
+                    return Ok(None);
+                }
+                if validity == Validity::Unstarted {
+                    break view;
                 }
                 view.consumed
             };
             if consumed > checked && self.operator_consumed(checked, consumed).await? {
                 tracing::warn!("hook output dropped: a newer operator input was consumed");
-                return Ok(());
+                return Ok(None);
             }
             checked = checked.max(consumed);
             let view = self.view.lock().unwrap();
-            if view.interrupted > trigger || (validity == Validity::Unstarted && view.started) {
+            if moved_on(&view) {
                 tracing::warn!("hook output dropped: the branch moved on");
-                return Ok(());
+                return Ok(None);
             }
             if view.consumed > checked {
                 continue;
             }
-            let blocks = build_blocks();
-            if blocks.is_empty() {
-                tracing::warn!("hook output dropped: all contributing callbacks retired");
-                return Ok(());
-            }
-            if let Err(error) = append_own(
+            break view;
+        };
+        let blocks = build_blocks();
+        if blocks.is_empty() {
+            tracing::warn!("hook output dropped: all contributing callbacks retired");
+            return Ok(None);
+        }
+        Ok(
+            match append_own(
                 &self.timeline,
                 InputMessageData {
                     blocks,
@@ -2830,10 +3160,13 @@ impl Branch {
                 },
                 tags,
             ) {
-                tracing::warn!(%error, "hook output could not be written");
-            }
-            return Ok(());
-        }
+                Ok(event) => Some(event.sequence),
+                Err(error) => {
+                    tracing::warn!(%error, "hook output could not be written");
+                    None
+                }
+            },
+        )
     }
 }
 
@@ -2907,8 +3240,10 @@ async fn approval_point(
     Some(paired)
 }
 
-const FOLLOWED_EVENTS: [&str; 9] = [
+const FOLLOWED_EVENTS: [&str; 11] = [
     "stop/interrupt",
+    "branch/end",
+    "step/model-start",
     "input/consumed",
     "turn/start",
     "turn/end",
@@ -2926,6 +3261,7 @@ pub struct HooksBranchPlugin {
     approval: Key<Approval>,
     binding: Key<ToolBinding>,
     permission: Key<Permission>,
+    agent_loop: Key<AgentLoop>,
     lifecycle: Key<BranchLifecycle>,
     registry: Key<ToolRegistry>,
 }
@@ -2938,6 +3274,7 @@ impl HooksBranchPlugin {
             approval: names.key()?,
             binding: names.key()?,
             permission: names.key()?,
+            agent_loop: names.key()?,
             lifecycle: names.key()?,
             registry: names.key()?,
         })
@@ -2955,6 +3292,7 @@ impl DynPlugin for HooksBranchPlugin {
             self.approval.erase(),
             self.binding.erase(),
             self.permission.erase(),
+            self.agent_loop.erase(),
             self.lifecycle.erase(),
             self.registry.erase(),
         ]
@@ -2967,7 +3305,7 @@ impl DynPlugin for HooksBranchPlugin {
             let approval = ctx.require_at(&self.approval)?;
             let binding = ctx.require_at(&self.binding)?;
             let permission = ctx.require_at(&self.permission)?;
-            let _lifecycle = ctx.require_at(&self.lifecycle)?;
+            let agent_loop = ctx.require_at(&self.agent_loop)?;
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let registry = ctx.require_at(&self.registry)?;
             let (sender, receiver) = mpsc::unbounded_channel();
@@ -3027,15 +3365,41 @@ impl DynPlugin for HooksBranchPlugin {
                         .map_err(|error| rutis::Error::msg(error.to_string()))
                 })
             })?;
+            let startup = (branch.branch_id == ROOT_BRANCH_ID)
+                .then(|| {
+                    branch
+                        .runtime
+                        .startup
+                        .begin(branch.runtime.startup_wait_cap())
+                })
+                .flatten();
+            if startup.is_some() {
+                let startup_state = branch.runtime.startup.clone();
+                register_model_gate(
+                    &agent_loop,
+                    ctx,
+                    "hooks".into(),
+                    Arc::new(move || startup_state.gate()),
+                )?;
+            }
+            if let Some(guard) = startup {
+                let owner = branch.clone();
+                let lifecycle = lifecycle.clone();
+                tracker.spawn(async move {
+                    let guard = guard;
+                    if !lifecycle.activated().await {
+                        return;
+                    }
+                    if let Err(error) = owner.start_session(guard).await
+                        && !owner.cancel.is_cancelled()
+                    {
+                        owner.dispatcher.fail(error.into());
+                    }
+                });
+            }
             let owner = branch.clone();
             tracker.spawn(async move {
                 if !lifecycle.activated().await {
-                    return;
-                }
-                if let Err(error) = owner.start_session().await {
-                    if !owner.cancel.is_cancelled() {
-                        owner.dispatcher.fail(error.into());
-                    }
                     return;
                 }
                 Branch::drain(owner, receiver).await;
@@ -3075,6 +3439,7 @@ mod tests {
             event: HookEvent::UserPromptSubmit,
             source: HookSourceId::User,
             timeout: Duration::from_secs(30),
+            explicit_timeout: false,
             on_failure: OnFailure::Continue,
             asynchronous: false,
             execution: HookExecution::Command {
@@ -3747,6 +4112,10 @@ mod tests {
                 ..SessionConfig::default()
             }),
             session_id: "session".into(),
+            startup: Arc::new(RootStartup::new(
+                #[cfg(feature = "testing")]
+                dir.to_string_lossy().into_owned(),
+            )),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
         })
@@ -3819,6 +4188,163 @@ mod tests {
             "a request answered during the read ran its commands"
         );
         assert!(!marker.exists(), "a cancelled request started its command");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn root_startup_gate_caps_reading_does_not_reclose_and_recovers_on_drop() {
+        let startup = Arc::new(RootStartup::new(
+            #[cfg(feature = "testing")]
+            ".".into(),
+        ));
+        assert!(startup.gate().is_none());
+
+        let mut guard = startup.begin(Duration::from_secs(30)).expect("first begin");
+        let first_wait = startup.gate().expect("reading blocks first waiter");
+        let first_handle = tokio::spawn(first_wait);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert!(!first_handle.is_finished());
+        first_handle.abort();
+        let _ = first_handle.await;
+
+        let second_wait = startup
+            .gate()
+            .expect("second waiter shares remaining window");
+        let second_handle = tokio::spawn(second_wait);
+        tokio::time::advance(Duration::from_secs(19)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !second_handle.is_finished(),
+            "reading should still gate until original 30s deadline"
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_millis(100), second_handle)
+            .await
+            .expect("original reading deadline releases second waiter without resetting")
+            .unwrap();
+
+        assert!(
+            guard.enter_running().is_none(),
+            "expired reading must settle instead of re-closing the gate"
+        );
+        assert!(startup.gate().is_none());
+        assert!(startup.begin(Duration::from_secs(30)).is_none());
+
+        let dropped = Arc::new(RootStartup::new(
+            #[cfg(feature = "testing")]
+            ".".into(),
+        ));
+        let guard = dropped.begin(Duration::from_secs(30)).expect("begin");
+        let wait = dropped.gate().expect("reading blocks");
+        let handle = tokio::spawn(wait);
+        tokio::task::yield_now().await;
+        assert!(!handle.is_finished());
+        drop(guard);
+        tokio::time::timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("guard drop releases waiter")
+            .unwrap();
+        assert!(dropped.gate().is_none());
+
+        let mut running = dropped.begin(Duration::from_secs(30)).expect("re-begin");
+        assert!(running.enter_running().is_some());
+        let wait = dropped.gate().expect("running blocks");
+        let handle = tokio::spawn(wait);
+        tokio::task::yield_now().await;
+        assert!(!handle.is_finished());
+        running.finish();
+        tokio::time::timeout(Duration::from_millis(100), handle)
+            .await
+            .expect("finish releases waiter")
+            .unwrap();
+        assert!(dropped.gate().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_hook_warning_logs_stderr_bytes_without_plaintext_stderr() {
+        type CapturedEvent = (tracing::Level, std::collections::BTreeMap<String, String>);
+        #[derive(Clone, Default)]
+        struct CapturedLog {
+            events: Arc<Mutex<Vec<CapturedEvent>>>,
+        }
+        struct CapturedFields<'a>(&'a mut std::collections::BTreeMap<String, String>);
+        impl tracing::field::Visit for CapturedFields<'_> {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.insert(field.name().into(), format!("{value:?}"));
+            }
+            fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                self.0.insert(field.name().into(), value.into());
+            }
+            fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+                self.0.insert(field.name().into(), value.to_string());
+            }
+        }
+        impl tracing::Subscriber for CapturedLog {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = std::collections::BTreeMap::new();
+                event.record(&mut CapturedFields(&mut fields));
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push((*event.metadata().level(), fields));
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("dim-hooks-stderr-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = test_runtime(
+            &dir,
+            Arc::new(DocumentSources {
+                document: HooksDocument::default(),
+            }),
+        )
+        .await;
+        let handler = HookHandler {
+            event: HookEvent::SessionStart,
+            source: HookSourceId::User,
+            timeout: Duration::from_secs(30),
+            explicit_timeout: false,
+            on_failure: OnFailure::Continue,
+            asynchronous: false,
+            execution: HookExecution::Command {
+                plugin_root: None,
+                command: "false".into(),
+                command_windows: None,
+            },
+        };
+        let secret = "SECRET_TOKEN_SHOULD_NOT_LOG";
+        let result = HookResult::Failed {
+            reason: "exited with exit status: 1".into(),
+            stderr: secret.into(),
+        };
+        let log = CapturedLog::default();
+        tracing::subscriber::with_default(log.clone(), || {
+            runtime.report(&handler, &result, Duration::from_millis(7));
+        });
+        let events = log.events.lock().unwrap();
+        assert!(
+            events.iter().any(|(level, fields)| {
+                *level == tracing::Level::WARN
+                    && fields.get("message").map(String::as_str) == Some("hook command failed")
+                    && fields.get("stderr_bytes").map(String::as_str)
+                        == Some(secret.len().to_string().as_str())
+                    && !fields.contains_key("stderr")
+                    && fields.values().all(|value| !value.contains(secret))
+            }),
+            "expected WARN hook command failed with stderr_bytes and no plaintext stderr, got {events:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

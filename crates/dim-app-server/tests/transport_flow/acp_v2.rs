@@ -7,6 +7,8 @@ use tokio::sync::oneshot;
 mod directories;
 #[path = "acp_v2/fast_mode.rs"]
 mod fast_mode;
+#[path = "acp_v2/hooks.rs"]
+mod hooks;
 #[path = "acp_v2/skills.rs"]
 mod skills;
 #[path = "acp_v2/tool_live.rs"]
