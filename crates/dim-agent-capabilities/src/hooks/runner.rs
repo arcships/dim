@@ -129,13 +129,15 @@ enum StartupPhase {
 
 struct RootStartup {
     phase: watch::Sender<StartupPhase>,
+    #[cfg(feature = "testing")]
     cwd: String,
 }
 
 impl RootStartup {
-    fn new(cwd: String) -> Self {
+    fn new(#[cfg(feature = "testing")] cwd: String) -> Self {
         Self {
             phase: watch::channel(StartupPhase::Idle).0,
+            #[cfg(feature = "testing")]
             cwd,
         }
     }
@@ -1426,7 +1428,10 @@ impl DynPlugin for HooksSessionPlugin {
             );
             let lifecycle = ctx.require_at(&self.lifecycle)?;
             let checks = ctx.require_at(&self.checks)?;
-            let startup = Arc::new(RootStartup::new(config.cwd.clone()));
+            let startup = Arc::new(RootStartup::new(
+                #[cfg(feature = "testing")]
+                config.cwd.clone(),
+            ));
             let runtime = Arc::new(HooksRuntime {
                 sources,
                 platform,
@@ -4107,7 +4112,10 @@ mod tests {
                 ..SessionConfig::default()
             }),
             session_id: "session".into(),
-            startup: Arc::new(RootStartup::new(dir.to_string_lossy().into_owned())),
+            startup: Arc::new(RootStartup::new(
+                #[cfg(feature = "testing")]
+                dir.to_string_lossy().into_owned(),
+            )),
             cancel: CancellationToken::new(),
             tasks: TaskTracker::new(),
         })
@@ -4185,7 +4193,10 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn root_startup_gate_caps_reading_does_not_reclose_and_recovers_on_drop() {
-        let startup = Arc::new(RootStartup::new(".".into()));
+        let startup = Arc::new(RootStartup::new(
+            #[cfg(feature = "testing")]
+            ".".into(),
+        ));
         assert!(startup.gate().is_none());
 
         let mut guard = startup.begin(Duration::from_secs(30)).expect("first begin");
@@ -4220,7 +4231,10 @@ mod tests {
         assert!(startup.gate().is_none());
         assert!(startup.begin(Duration::from_secs(30)).is_none());
 
-        let dropped = Arc::new(RootStartup::new(".".into()));
+        let dropped = Arc::new(RootStartup::new(
+            #[cfg(feature = "testing")]
+            ".".into(),
+        ));
         let guard = dropped.begin(Duration::from_secs(30)).expect("begin");
         let wait = dropped.gate().expect("reading blocks");
         let handle = tokio::spawn(wait);
