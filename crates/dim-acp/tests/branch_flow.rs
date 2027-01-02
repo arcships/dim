@@ -3453,7 +3453,7 @@ async fn new_session_with_fast_succeeds_when_default_model_changes_to_unsupporte
 }
 
 #[tokio::test]
-async fn set_fast_unchanged_reads_actual_state_without_overwriting_newer_event() {
+async fn set_fast_unchanged_updates_local_state_without_overwriting_newer_event() {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let endpoint = home.path().join("daemon.sock");
     let cwd = std::fs::canonicalize(home.path())
@@ -3464,8 +3464,8 @@ async fn set_fast_unchanged_reads_actual_state_without_overwriting_newer_event()
     let listener = UnixListener::bind(&endpoint).unwrap();
     std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
     let daemon_cwd = cwd.clone();
-    let (hold_get_seen_tx, hold_get_seen_rx) = oneshot::channel::<()>();
-    let (release_get_tx, release_get_rx) = oneshot::channel::<()>();
+    let (hold_update_seen_tx, hold_update_seen_rx) = oneshot::channel::<()>();
+    let (release_update_tx, release_update_rx) = oneshot::channel::<()>();
     let (push_newer_tx, push_newer_rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -3481,11 +3481,11 @@ async fn set_fast_unchanged_reads_actual_state_without_overwriting_newer_event()
             Value::Null,
             json!({"supported":true,"options":["default","priority"]}),
         );
-        let mut get_calls = 0usize;
-        let mut hold_get_seen_tx = Some(hold_get_seen_tx);
-        let mut release_get_rx = Some(release_get_rx);
+        let mut update_calls = 0usize;
+        let mut hold_update_seen_tx = Some(hold_update_seen_tx);
+        let mut release_update_rx = Some(release_update_rx);
         let mut push_newer_rx = Some(push_newer_rx);
-        let mut held_get_id: Option<Value> = None;
+        let mut held_update_id: Option<Value> = None;
         loop {
             let request = tokio::select! {
                 Ok(()) = async {
@@ -3499,14 +3499,14 @@ async fn set_fast_unchanged_reads_actual_state_without_overwriting_newer_event()
                     continue;
                 }
                 Ok(()) = async {
-                    match release_get_rx.as_mut() {
+                    match release_update_rx.as_mut() {
                         Some(rx) => rx.await,
                         None => std::future::pending().await,
                     }
                 } => {
-                    release_get_rx = None;
-                    let id = held_get_id.take().unwrap();
-                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":7,"configuration":{"model":{"providerId":"fixture","modelId":"fast-model"},"capabilitySnapshot":fast_snap,"modelPreferences":{"serviceTier":"default"}}}})).await;
+                    release_update_rx = None;
+                    let id = held_update_id.take().unwrap();
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"model":{"providerId":"fixture","modelId":"fast-model"},"outcome":"unchanged"}})).await;
                     continue;
                 }
                 req = read_frame(&mut read) => match req {
@@ -3549,18 +3549,20 @@ async fn set_fast_unchanged_reads_actual_state_without_overwriting_newer_event()
                     send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":5,"turn":null,"output":null}})).await;
                 }
                 "session.model.update" => {
-                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"model":{"providerId":"fixture","modelId":"fast-model"},"outcome":"unchanged"}})).await;
-                }
-                "session.model.get" => {
-                    get_calls += 1;
-                    if get_calls == 1 {
-                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":6,"configuration":{"model":{"providerId":"fixture","modelId":"fast-model"},"capabilitySnapshot":fast_snap,"modelPreferences":{"serviceTier":"default"}}}})).await;
+                    update_calls += 1;
+                    if update_calls == 1 {
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"model":{"providerId":"fixture","modelId":"fast-model"},"outcome":"unchanged"}})).await;
                     } else {
-                        held_get_id = Some(id);
-                        if let Some(tx) = hold_get_seen_tx.take() {
+                        held_update_id = Some(id);
+                        if let Some(tx) = hold_update_seen_tx.take() {
                             let _ = tx.send(());
                         }
                     }
+                }
+                "session.model.get" => {
+                    panic!(
+                        "unchanged preference update must not call session.model.get: {request}"
+                    );
                 }
                 "session.detach" => {
                     send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
@@ -3643,11 +3645,11 @@ async fn set_fast_unchanged_reads_actual_state_without_overwriting_newer_event()
         json!({"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"session","configId":"fast","type":"boolean","value":false}}),
     )
     .await;
-    hold_get_seen_rx.await.unwrap();
+    hold_update_seen_rx.await.unwrap();
     push_newer_tx.send(()).unwrap();
     let newer_update = config_update(&mut read).await;
     assert_eq!(fast_val(&newer_update), json!(true), "{newer_update}");
-    release_get_tx.send(()).unwrap();
+    release_update_tx.send(()).unwrap();
     let stale_reply = reply(&mut read, 4).await;
     assert_eq!(fast_val(&stale_reply), json!(true), "{stale_reply}");
 
@@ -4138,6 +4140,202 @@ async fn v1_reopen_with_fast_during_new_returns_busy_while_plain_reopen_coalesce
     assert!(plain_new["error"].is_null(), "{plain_new}");
     let plain_resume = reply(&mut read, 9).await;
     assert!(plain_resume["error"].is_null(), "{plain_resume}");
+
+    drop(read);
+    let _ = write.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), finished).await;
+    mounted.dispose().await.unwrap();
+    root.shutdown().await.unwrap();
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_effort_unchanged_skips_model_get_and_allows_immediate_follow_up() {
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    let endpoint = home.path().join("daemon.sock");
+    let cwd = std::fs::canonicalize(home.path())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let listener = UnixListener::bind(&endpoint).unwrap();
+    std::fs::set_permissions(&endpoint, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon_cwd = cwd.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut read = BufReader::new(read);
+        let hello = frame(&mut read).await;
+        send(&mut write,json!({"jsonrpc":"2.0","id":hello["id"],"result":{"instanceId":"fixture","serverVersion":"fixture","protocolVersion":3,"daemonProfile":{"kind":"product"},"features":["session.create","session.attach","session.attach.expectedCwd","session.branches","session.detach","session.history","session.history.latestTurn","session.input_lookup","session.methods","session.model.get","session.model.update","session.stop","session.submit","session.turn.get","provider.models.query"]}})).await;
+        let snap = capability_snapshot(
+            "fixture",
+            "reason-model",
+            json!({"supported":true,"effortOptions":["low","medium","high"]}),
+        );
+        let mut current_effort: Option<String> = Some("high".to_owned());
+        let mut allow_get = false;
+        let mut unexpected_get_calls = 0usize;
+        let mut adopted_get_calls = 0usize;
+        while let Some(request) = read_frame(&mut read).await {
+            let method = request["method"].as_str().unwrap_or_default().to_owned();
+            let id = request["id"].clone();
+            match method.as_str() {
+                "provider.models.query" => {
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{"models":[
+                            {"providerId":"fixture","model":{"id":"reason-model","name":"Reason"}}
+                        ],"next":null}}),
+                    )
+                    .await;
+                }
+                "session.create" => {
+                    send(
+                        &mut write,
+                        json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"effort-session"}}),
+                    )
+                    .await;
+                }
+                "session.attach" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"sequence":2,"cwd":daemon_cwd,"model":{"providerId":"fixture","modelId":"reason-model"},"capabilitySnapshot":snap,"modelPreferences":{"reasoningEffort":"high"},"defaultBranch":{"branchId":"main","sequence":2}}})).await;
+                }
+                "session.branches" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"defaultBranchId":"main","branches":[{"branchId":"main","state":"open","head":2}]}})).await;
+                }
+                "session.history" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"events":[],"through":2,"nextBefore":null,"nextAfter":2}})).await;
+                }
+                "session.methods" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"methods":[{"name":"session.model.update","mutating":true}]}})).await;
+                }
+                "session.turn.get" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":2,"turn":null,"output":null}})).await;
+                }
+                "session.model.update" => {
+                    let next = request["params"]
+                        .pointer("/modelPreferences/reasoningEffort")
+                        .and_then(Value::as_str)
+                        .expect("reasoningEffort value")
+                        .to_owned();
+                    if current_effort.as_deref() == Some(next.as_str()) {
+                        allow_get = false;
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"model":{"providerId":"fixture","modelId":"reason-model"},"outcome":"unchanged"}})).await;
+                    } else if next == "medium" {
+                        current_effort = Some(next);
+                        allow_get = false;
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"model":{"providerId":"fixture","modelId":"reason-model"},"outcome":"unchanged"}})).await;
+                    } else {
+                        current_effort = Some(next);
+                        allow_get = true;
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"model":{"providerId":"fixture","modelId":"reason-model"},"outcome":"adopted"}})).await;
+                    }
+                }
+                "session.model.get" => {
+                    if !allow_get {
+                        unexpected_get_calls += 1;
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"unexpected session.model.get on unchanged"}})).await;
+                    } else {
+                        allow_get = false;
+                        adopted_get_calls += 1;
+                        let prefs = current_effort
+                            .as_ref()
+                            .map(|effort| json!({"reasoningEffort":effort}))
+                            .unwrap_or(Value::Null);
+                        send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{"branchId":"main","through":3,"configuration":{"model":{"providerId":"fixture","modelId":"reason-model"},"capabilitySnapshot":snap,"modelPreferences":prefs}}})).await;
+                    }
+                }
+                "session.detach" => {
+                    send(&mut write, json!({"jsonrpc":"2.0","id":id,"result":{}})).await;
+                    break;
+                }
+                other => panic!("unexpected {other}: {request}"),
+            }
+        }
+        assert_eq!(unexpected_get_calls, 0);
+        assert_eq!(adopted_get_calls, 1);
+    });
+
+    let client = Client::connect(&ConnectionConfig {
+        endpoint,
+        server: Server {
+            program: "unused".into(),
+            embedded: false,
+        },
+        profile: Some(DaemonProfile::Product),
+        client_kind: "other",
+        client_name: "AcpGateway",
+        protocol_version: 3,
+    })
+    .await
+    .unwrap();
+    let (peer, transport) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(transport);
+    let (gateway, finished) = AcpGateway::new(
+        client,
+        Io {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+        },
+        None,
+        env!("CARGO_PKG_VERSION").to_owned(),
+    );
+    let root = rutis::Ctx::root().unwrap();
+    let mounted = root.plugin(gateway);
+    (&mounted).await.unwrap();
+    let (read, mut write) = tokio::io::split(peer);
+    let mut read = BufReader::new(read);
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
+    )
+    .await;
+    assert!(reply(&mut read, 1).await["error"].is_null());
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}}),
+    )
+    .await;
+    let created = reply(&mut read, 2).await;
+    assert!(created["error"].is_null(), "{created}");
+    let effort_val = |msg: &Value| {
+        msg["result"]["configOptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["id"] == "effort")
+            .unwrap()["currentValue"]
+            .clone()
+    };
+    assert_eq!(effort_val(&created), json!("high"));
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":3,"method":"session/set_config_option","params":{"sessionId":"effort-session","configId":"effort","value":"high"}}),
+    )
+    .await;
+    let unchanged = reply(&mut read, 3).await;
+    assert!(unchanged["error"].is_null(), "{unchanged}");
+    assert_eq!(effort_val(&unchanged), json!("high"), "{unchanged}");
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":4,"method":"session/set_config_option","params":{"sessionId":"effort-session","configId":"effort","value":"low"}}),
+    )
+    .await;
+    let lowered = reply(&mut read, 4).await;
+    assert!(lowered["error"].is_null(), "{lowered}");
+    assert_eq!(effort_val(&lowered), json!("low"), "{lowered}");
+
+    send(
+        &mut write,
+        json!({"jsonrpc":"2.0","id":5,"method":"session/set_config_option","params":{"sessionId":"effort-session","configId":"effort","value":"medium"}}),
+    )
+    .await;
+    let synced = reply(&mut read, 5).await;
+    assert!(synced["error"].is_null(), "{synced}");
+    assert_eq!(effort_val(&synced), json!("medium"), "{synced}");
 
     drop(read);
     let _ = write.shutdown().await;

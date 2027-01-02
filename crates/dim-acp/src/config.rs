@@ -776,18 +776,32 @@ impl Config {
         struct Request<'a> {
             session_id: &'a str,
             branch_id: &'a str,
-            model_preferences: ModelPreferenceUpdate,
+            model_preferences: &'a ModelPreferenceUpdate,
         }
         let params = crate::gateway::encode_native(Request {
             session_id: id,
             branch_id: branch,
-            model_preferences,
+            model_preferences: &model_preferences,
         })?;
         let result: Adopted = rpc.typed("session.model.update", params).await?;
         if !matches!(result.outcome.as_str(), "adopted" | "unchanged") {
             return Err(Error::internal_error());
         }
-        if rpc.supports("session.model.get") {
+        if let Some(model) = &mut self.model {
+            if let Some(PreferenceUpdate::Value(reasoning_effort)) =
+                &model_preferences.reasoning_effort
+            {
+                model
+                    .model_preferences
+                    .get_or_insert_default()
+                    .reasoning_effort = Some(reasoning_effort.clone());
+            }
+            if let Some(PreferenceUpdate::Value(service_tier)) = &model_preferences.service_tier {
+                model.model_preferences.get_or_insert_default().service_tier =
+                    Some(service_tier.clone());
+            }
+        }
+        if result.outcome == "adopted" && rpc.supports("session.model.get") {
             let (through, current) = adopted(rpc, id, branch, None).await?;
             if let Some(current) = current {
                 self.model = Some(current);
