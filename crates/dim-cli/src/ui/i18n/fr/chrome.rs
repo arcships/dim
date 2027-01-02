@@ -924,6 +924,11 @@ pub fn lookup(english: &str) -> Option<&'static str> {
         "Ctrl+C clear, twice to exit · Ctrl+D exit on an empty draft" => {
             "Ctrl+C effacer, deux fois pour quitter · Ctrl+D quitter si brouillon vide"
         }
+        "Ctrl+L models · F2 / Shift+F2 cycle models" => {
+            "Ctrl+L modèles · F2 / Shift+F2 faire défiler les modèles"
+        }
+        "Model: {model}" => "Modèle : {model}",
+        "Only one selectable model available" => "Un seul modèle sélectionnable disponible",
         "Shift+Tab cycle permissions (composer focused)" => {
             "Shift+Tab changer les permissions (zone de saisie active)"
         }

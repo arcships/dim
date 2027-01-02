@@ -432,6 +432,7 @@ impl HistoryRequest {
 impl Worker {
     pub(super) fn invalidate_projection(&mut self) -> String {
         self.opening_reads.clear();
+        self.cancel_model_cycle();
         self.pending_switch = None;
         self.compaction_targets(Default::default());
         self.release_members();
@@ -750,6 +751,7 @@ impl Worker {
                     } else {
                         self.line_projection(&parent);
                     }
+                    self.cancel_model_cycle();
                     self.focus = parent;
                     self.following_default = self.focus == self.default_branch;
                     self.focus_reset_revision += 1;

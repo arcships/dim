@@ -1,9 +1,11 @@
 use std::path::Path;
 
 use dim_agent_types::ModelId;
-use serde_json::Value;
 
-pub(crate) use crate::client::configure::config::{read, remove, update, write};
+pub(crate) use crate::client::configure::config::{
+    MODEL_SHORTLIST_KEY, contains_model_shortlist, parse_model_shortlist, read, remove,
+    saved_model_shortlist, update, write,
+};
 
 const TERMINAL_MODE_KEY: &str = "tuiMode";
 
@@ -38,18 +40,10 @@ pub fn saved_permission(home: &Path) -> Option<String> {
         .and_then(|value| value.as_str().map(str::to_owned))
 }
 
-const MODEL_SHORTLIST_KEY: &str = "tuiModelShortlist";
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelShortlistChange {
     Add(ModelId),
     Remove(ModelId),
-}
-
-pub fn saved_model_shortlist(home: &Path) -> Vec<ModelId> {
-    read(home, MODEL_SHORTLIST_KEY)
-        .map(parse_model_shortlist)
-        .unwrap_or_default()
 }
 
 pub fn update_model_shortlist(
@@ -74,36 +68,25 @@ pub fn update_model_shortlist(
 fn apply_model_shortlist_change(shortlist: &mut Vec<ModelId>, change: &ModelShortlistChange) {
     match change {
         ModelShortlistChange::Add(target) => {
-            if !target.provider_id.trim().is_empty()
-                && !target.model_id.trim().is_empty()
-                && !contains_model_shortlist(shortlist, &target.provider_id, &target.model_id)
+            let provider_id = target.provider_id.trim();
+            let model_id = target.model_id.trim();
+            if !provider_id.is_empty()
+                && !model_id.is_empty()
+                && !contains_model_shortlist(shortlist, provider_id, model_id)
             {
-                shortlist.push(target.clone());
+                shortlist.push(ModelId {
+                    provider_id: provider_id.to_owned(),
+                    model_id: model_id.to_owned(),
+                });
             }
         }
         ModelShortlistChange::Remove(target) => {
-            shortlist.retain(|entry| {
-                !(entry.provider_id == target.provider_id && entry.model_id == target.model_id)
-            });
+            let provider_id = target.provider_id.trim();
+            let model_id = target.model_id.trim();
+            shortlist
+                .retain(|entry| !(entry.provider_id == provider_id && entry.model_id == model_id));
         }
     }
-}
-
-pub fn parse_model_shortlist(value: Value) -> Vec<ModelId> {
-    let Value::Array(entries) = value else {
-        return Vec::new();
-    };
-    normalize_model_shortlist(
-        entries
-            .into_iter()
-            .filter_map(|entry| serde_json::from_value::<ModelId>(entry).ok()),
-    )
-}
-
-pub fn contains_model_shortlist(shortlist: &[ModelId], provider_id: &str, model_id: &str) -> bool {
-    shortlist
-        .iter()
-        .any(|entry| entry.provider_id == provider_id && entry.model_id == model_id)
 }
 
 pub fn resolve_model_shortlist<'a, T>(
@@ -120,19 +103,6 @@ pub fn resolve_model_shortlist<'a, T>(
             })
         })
         .collect()
-}
-
-fn normalize_model_shortlist(entries: impl IntoIterator<Item = ModelId>) -> Vec<ModelId> {
-    let mut normalized = Vec::new();
-    for entry in entries {
-        if entry.provider_id.trim().is_empty() || entry.model_id.trim().is_empty() {
-            continue;
-        }
-        if !contains_model_shortlist(&normalized, &entry.provider_id, &entry.model_id) {
-            normalized.push(entry);
-        }
-    }
-    normalized
 }
 
 #[cfg(test)]

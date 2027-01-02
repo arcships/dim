@@ -499,11 +499,28 @@ pub enum Command {
         reasoning_effort: Option<String>,
         label: String,
     },
+    CycleModel(ModelCycleDirection),
     ReadModelPolicy,
     SetModelPolicy {
         expected_revision: String,
         policy: SubagentModelPolicy,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelCycleDirection {
+    Next,
+    Previous,
+}
+
+#[derive(Clone)]
+pub enum ModelCycleNotice {
+    Switched {
+        configuration: Box<Configuration>,
+        provider_name: Option<String>,
+    },
+    OnlyOne,
+    NoneAvailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1345,6 +1362,7 @@ pub enum Update {
         folder: Option<String>,
         model: String,
     },
+    ModelCycled(ModelCycleNotice),
     Notice(String),
     DimSubscriptionExpired(Option<String>),
     SubmitNotSent(String),

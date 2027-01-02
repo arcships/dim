@@ -4,6 +4,52 @@ use serde_json::Value;
 
 use super::atomic;
 
+pub(crate) const MODEL_SHORTLIST_KEY: &str = "tuiModelShortlist";
+
+pub(crate) fn saved_model_shortlist(home: &Path) -> Vec<dim_agent_types::ModelId> {
+    read(home, MODEL_SHORTLIST_KEY)
+        .map(parse_model_shortlist)
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_model_shortlist(value: Value) -> Vec<dim_agent_types::ModelId> {
+    let Value::Array(entries) = value else {
+        return Vec::new();
+    };
+    normalize_model_shortlist(
+        entries
+            .into_iter()
+            .filter_map(|entry| serde_json::from_value::<dim_agent_types::ModelId>(entry).ok()),
+    )
+}
+
+pub(crate) fn contains_model_shortlist(
+    shortlist: &[dim_agent_types::ModelId],
+    provider_id: &str,
+    model_id: &str,
+) -> bool {
+    shortlist
+        .iter()
+        .any(|entry| entry.provider_id == provider_id && entry.model_id == model_id)
+}
+
+fn normalize_model_shortlist(
+    entries: impl IntoIterator<Item = dim_agent_types::ModelId>,
+) -> Vec<dim_agent_types::ModelId> {
+    let mut normalized = Vec::new();
+    for mut entry in entries {
+        entry.provider_id = entry.provider_id.trim().to_owned();
+        entry.model_id = entry.model_id.trim().to_owned();
+        if entry.provider_id.is_empty() || entry.model_id.is_empty() {
+            continue;
+        }
+        if !contains_model_shortlist(&normalized, &entry.provider_id, &entry.model_id) {
+            normalized.push(entry);
+        }
+    }
+    normalized
+}
+
 pub(crate) fn read(home: &Path, key: &str) -> Option<Value> {
     let text = std::fs::read_to_string(path(home)).ok()?;
     let mut value: Value = serde_json::from_str(&text).ok()?;

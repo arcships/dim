@@ -19,11 +19,12 @@ use crate::model::session::submission::{
 use crate::model::session::{
     ACCOUNT_NAMESPACE, Account, AccountDescriptor, Command, CompactReply, CompactionSetting,
     ContextReading, DIM_OAUTH_ID, DeleteOutcome, DeleteReply, DraftPart, EmptyProvider,
-    EmptyReason, ExecutionSnapshot, ManagementReply, ModelItem, ModelList, ModelOutcome,
-    ModelPolicyUpdate, NeedsLimitsProvider, OauthEvent, OauthStart, Origin, PluginItem,
-    PluginReply, PromptField, PromptSetting, ProviderAction, ProviderEntry, RuntimeAction,
-    RuntimeItem, RuntimesError, SandboxBackend, SessionItem, SessionPort, SessionsScope,
-    SubagentModelPolicy, SuggestionSetting, SwitchKind, Update, Usage, stored_title,
+    EmptyReason, ExecutionSnapshot, ManagementReply, ModelCycleDirection, ModelCycleNotice,
+    ModelItem, ModelList, ModelOutcome, ModelPolicyUpdate, NeedsLimitsProvider, OauthEvent,
+    OauthStart, Origin, PluginItem, PluginReply, PromptField, PromptSetting, ProviderAction,
+    ProviderEntry, RuntimeAction, RuntimeItem, RuntimesError, SandboxBackend, SessionItem,
+    SessionPort, SessionsScope, SubagentModelPolicy, SuggestionSetting, SwitchKind, Update, Usage,
+    stored_title,
 };
 use crate::model::view::{
     Earlier, LineState, LineView, LoopCount, SideLine, TaskOutputState, TaskTarget,
@@ -180,6 +181,17 @@ impl Drop for SessionHost {
     }
 }
 
+async fn next_command(
+    commands: &mut UnboundedReceiver<Command>,
+    deferred_commands: &mut std::collections::VecDeque<Command>,
+    drain_ready: bool,
+) -> Option<Command> {
+    if drain_ready && let Some(command) = deferred_commands.pop_front() {
+        return Some(command);
+    }
+    commands.recv().await
+}
+
 struct LineProjection {
     projection: Projection,
     cursor: u64,
@@ -278,6 +290,8 @@ struct Worker {
     ui_id: Option<String>,
     shell_stops: Vec<u64>,
     model: Option<Configuration>,
+    model_cycle: Option<providers_auth::ModelCycle>,
+    deferred_commands: std::collections::VecDeque<Command>,
     provider_names: std::collections::HashMap<String, Option<String>>,
     line_configurations: std::collections::HashMap<String, LineConfiguration>,
     unreadable_line: Option<String>,
@@ -492,10 +506,14 @@ async fn run(
             .as_ref()
             .and_then(|output| output.poll_at)
             .filter(|_| worker.output_request.is_none());
+        let drain_ready = worker.model_cycle.is_none();
         tokio::select! {
-            command = commands.recv() => {
+            command = next_command(&mut commands, &mut worker.deferred_commands, drain_ready) => {
                 let Some(command) = command else { break };
                 let Some(command) = worker.typed_command(command) else { continue };
+                let Some(command) = worker.defer_submit_during_model_cycle(command) else {
+                    continue;
+                };
                 if worker.session_id.is_empty()
                     && matches!(
                         command,

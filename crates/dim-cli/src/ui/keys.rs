@@ -94,6 +94,7 @@ pub fn report(fullscreen: bool, mouse: bool, default_send_mode: SubmitMode) -> V
             "  {}",
             t("Ctrl+C clear, twice to exit · Ctrl+D exit on an empty draft")
         ),
+        format!("  {}", t("Ctrl+L models · F2 / Shift+F2 cycle models")),
         format!("  {}", t("Shift+Tab cycle permissions (composer focused)")),
         format!(
             "  {}",
@@ -165,6 +166,10 @@ mod tests {
                     ),
                     "{report}"
                 );
+                assert!(
+                    report.contains("Ctrl+L models · F2 / Shift+F2 cycle models"),
+                    "{report}"
+                );
                 assert!(report.contains("Shift+Tab cycle permissions"), "{report}");
                 assert!(
                     report.contains(
@@ -195,6 +200,7 @@ mod tests {
             for fullscreen in [false, true] {
                 let report = report(fullscreen, false, SubmitMode::Steer).join("\n");
                 for (key, visible) in [
+                    ("Ctrl+L models · F2 / Shift+F2 cycle models", true),
                     ("Shift+Tab cycle permissions (composer focused)", true),
                     (
                         "In /models: Ctrl+S toggle shortlist · Ctrl+L switch shortlist/all",

@@ -10846,3 +10846,154 @@ fn line_mode_approval_shows_resolved_grant_path_only_when_it_differs() {
     assert!(terminal.wait().success());
     daemon.join().unwrap();
 }
+
+#[test]
+fn tui_model_shortcuts_open_picker_and_cycle_without_changing_default() {
+    for fullscreen in [false, true] {
+        let home = Home::new();
+        let (calls, observed) = std::sync::mpsc::channel::<Value>();
+        let daemon = home.daemon(move |wire| {
+            wire.2 = true;
+            let limits = dim_agent_types::CatalogCapabilities::with_limits(128_000, 16_384);
+            let mut reasoning_caps = serde_json::to_value(limits).unwrap();
+            reasoning_caps["reasoning"] = json!(true);
+            let row = |id: &str, disabled: bool, unavailable: Option<&str>, saved: Option<&str>| {
+                json!({
+                    "providerId": "test",
+                    "providerName": "Test",
+                    "version": 1,
+                    "disabled": disabled,
+                    "preferences": saved.map_or_else(|| json!({}), |effort| json!({"reasoningEffort": effort})),
+                    "model": {
+                        "id": id,
+                        "name": id,
+                        "unavailableReason": unavailable,
+                        "capabilities": reasoning_caps,
+                        "metadata": {
+                            "reasoning": {
+                                "supported": true,
+                                "effort": "medium",
+                                "effortOptions": ["low", "medium", "high"]
+                            }
+                        }
+                    }
+                })
+            };
+            let mut line = String::new();
+            while wire.0.read_line(&mut line).is_ok_and(|read| read > 0) {
+                let request: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                if wire.2 && wire.empty_state(&request) {
+                    continue;
+                }
+                calls.send(request.clone()).unwrap();
+                let result = match request["method"].as_str().unwrap() {
+                    "hello" => json!({
+                        "instanceId": "server",
+                        "serverVersion": env!("CARGO_PKG_VERSION"),
+                        "protocolVersion": 4,
+                        "daemonProfile": {"kind": "product"},
+                        "features": [
+                            "session.create",
+                            "session.history",
+                            "session.history.latestTurn",
+                            "session.input.pending.blockPresence",
+                            "session.methods",
+                            "provider.list",
+                            "provider.catalog",
+                            "provider.selection",
+                            "provider.select"
+                        ]
+                    }),
+                    "session.create" => panic!("resuming must not create a Session"),
+                    "session.attach" => attach_record(&request),
+                    "session.history" => json!({"events":[],"through":8,"nextAfter":8,"done":true}),
+                    "session.idle" => json!({"sequence":8}),
+                    "provider.models.query" => {
+                        if request["params"]["after"].is_null() {
+                            json!({
+                                "models": [
+                                    row("model", false, None, Some("low")),
+                                    row("disabled", true, None, None),
+                                    row("unavail", false, Some("provider_unavailable"), None),
+                                ],
+                                "next": {"providerId": "test", "modelId": "unavail"},
+                                "empty": []
+                            })
+                        } else {
+                            json!({
+                                "models": [
+                                    row("second", false, None, Some("high")),
+                                ],
+                                "next": null,
+                                "empty": []
+                            })
+                        }
+                    }
+                    "session.model.update" => json!({
+                        "outcome": "adopted",
+                        "model": {
+                            "providerId": request["params"]["providerId"],
+                            "modelId": request["params"]["modelId"],
+                        }
+                    }),
+                    "account.providers" => json!([]),
+                    _ => json!({}),
+                };
+                wire.reply(&request, result);
+            }
+        });
+
+        let mut command = home.command();
+        if fullscreen {
+            command.arg("--fullscreen");
+        }
+        let mut terminal = Terminal::resume_tui(command);
+        terminal.until("test / model");
+        terminal.write(b"keep draft");
+        terminal.until("keep draft");
+
+        terminal.raw(b"\x0c");
+        terminal.until("Test / model");
+        terminal.raw(b"\x1b[27u");
+        terminal.write(b"!");
+        terminal.until("keep draft!");
+
+        terminal.raw(b"\x1bOQ");
+        terminal.until("Test / second");
+        terminal.until("Model: Test / second · high");
+
+        terminal.raw(b"\x1b[1;2Q");
+        terminal.until("Model: Test / model · low");
+        terminal.write(b"?");
+        terminal.until("keep draft!?");
+
+        home.kill(&terminal);
+        terminal.wait();
+        daemon.join().unwrap();
+
+        let calls: Vec<Value> = observed.try_iter().collect();
+        let updates: Vec<(&str, &str)> = calls
+            .iter()
+            .filter(|call| call["method"] == "session.model.update")
+            .map(|call| {
+                (
+                    call["params"]["providerId"].as_str().unwrap(),
+                    call["params"]["modelId"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            updates,
+            vec![("test", "second"), ("test", "model")],
+            "fullscreen={fullscreen}: expected forward then backward cycle"
+        );
+        assert!(
+            !calls.iter().any(|call| matches!(
+                call["method"].as_str(),
+                Some("provider.select" | "provider.selection")
+            )),
+            "fullscreen={fullscreen}: cycling must never overwrite default: {calls:?}"
+        );
+    }
+}

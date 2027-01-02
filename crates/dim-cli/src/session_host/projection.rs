@@ -104,6 +104,9 @@ impl Worker {
             }
             return Ok(());
         }
+        if self.owns_model_cycle(id) {
+            return self.model_cycle_reply(id, result.map_err(Into::into)).await;
+        }
         if let Some(index) = self
             .opening_reads
             .iter()
@@ -712,6 +715,7 @@ impl Worker {
     }
 
     pub(super) async fn continue_on_line(&mut self) {
+        self.cancel_model_cycle();
         self.side = None;
         self.reset_inherited();
         self.directory_request = None;
@@ -775,6 +779,7 @@ impl Worker {
             self.line_projection(&line);
         }
         if self.focus != line {
+            self.cancel_model_cycle();
             self.focus = line;
             self.reset_loops();
         }
