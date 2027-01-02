@@ -8229,14 +8229,16 @@ async fn authorized_first_submission_does_not_duplicate_consumed_when_gate_opens
 
     let release_cell = Arc::new(Mutex::new(Some(read_release)));
     let settled_for_hook = settled_watch.clone();
-    let ctx = Ctx::root().unwrap();
+    let triggered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let triggered_in_hook = triggered.clone();
     let _before = dim_agent_runtime::core::before(
         line.timeline(),
-        &ctx,
+        env.agent.root(),
         "release-startup-on-turn-start",
         &["turn/start"],
         move |draft| {
             if let Some(release) = release_cell.lock().unwrap().take() {
+                triggered_in_hook.store(true, Ordering::SeqCst);
                 let _ = release.send(());
                 if let Some(mut watch) = settled_for_hook.lock().unwrap().take() {
                     tokio::task::block_in_place(|| watch.blocking_next());
@@ -8289,12 +8291,15 @@ async fn authorized_first_submission_does_not_duplicate_consumed_when_gate_opens
         Some(1),
         "authorized user input must be consumed exactly once: {consumed_counts:?}"
     );
+    assert!(
+        triggered.load(Ordering::SeqCst),
+        "turn/start before hook must trigger mid-batch gate release"
+    );
     assert_eq!(env.model.requests.lock().unwrap().len(), 1);
     let request = last_request(&env.model);
     assert!(request.contains("initial append context"), "{request}");
     assert!(request.contains("authorized mid-batch"), "{request}");
     drop(_before);
-    ctx.shutdown().await.unwrap();
     env.close().await;
 }
 
@@ -8357,13 +8362,16 @@ async fn closing_session_while_gated_does_not_auto_restart_turn_on_restore() {
 async fn closing_session_reaps_background_child_of_session_start_hook() {
     let env = Env::new().await;
     let child_pid = env.path("bg-child-pid");
+    let child_pid_tmp = env.path("bg-child-pid.tmp");
     let trigger = env.path("bg-child-trigger");
     let leaked = env.path("bg-child-leaked");
     env.sources.set(document(serde_json::json!({
         "SessionStart": [command(serde_json::json!({
             "type": "command",
             "command": format!(
-                "sh -c 'printf \"%s\" \"$$\" > {}; while [ ! -f {} ]; do sleep 0.02; done; printf leaked > {}' &",
+                "sh -c 'printf \"%s\" \"$$\" > {} && mv {} {}; while [ ! -f {} ]; do sleep 0.02; done; printf leaked > {}' &",
+                child_pid_tmp.display(),
+                child_pid_tmp.display(),
                 child_pid.display(),
                 trigger.display(),
                 leaked.display(),
@@ -8379,20 +8387,21 @@ async fn closing_session_reaps_background_child_of_session_start_hook() {
         .unwrap();
 
     session.close().await.unwrap();
-    let alive = std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
+    let is_alive = || {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    };
     assert!(
-        !alive,
+        !is_alive(),
         "background child holding pipes must be reaped before session.close returns"
     );
     std::fs::write(&trigger, "").unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
     assert!(
-        !leaked.exists(),
+        !leaked.exists() && !is_alive(),
         "reaped background child must not write after session.close"
     );
     env.close().await;
@@ -8407,16 +8416,24 @@ async fn post_tool_use_and_stop_hooks_run_while_session_start_is_blocked() {
     let gate = env.path("drain-start-gate");
     let finished = env.path("drain-start-finished");
     let stop_once = env.path("drain-stop-once");
+    let start_plugin = env.path("start-only-plugin");
+    std::fs::create_dir_all(&start_plugin).unwrap();
+    env.sources.set_plugin(
+        "start-only",
+        &start_plugin,
+        document(serde_json::json!({
+            "SessionStart": [command(serde_json::json!({
+                "type": "command",
+                "command": format!(
+                    "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'LATE_START_CTX'; printf 'f' > {}",
+                    entered.display(),
+                    gate.display(),
+                    finished.display(),
+                ),
+            }))],
+        })),
+    );
     env.sources.set(document(serde_json::json!({
-        "SessionStart": [command(serde_json::json!({
-            "type": "command",
-            "command": format!(
-                "printf 'e' > {}; while [ ! -f {} ]; do sleep 0.02; done; printf 'LATE_START_CTX'; printf 'f' > {}",
-                entered.display(),
-                gate.display(),
-                finished.display(),
-            ),
-        }))],
         "PostToolUse": [command(serde_json::json!({
             "type": "command",
             "command": "printf '{\"hookSpecificOutput\":{\"additionalContext\":\"POST_TOOL_WHILE_START_BLOCKED\"}}'",
@@ -8431,7 +8448,7 @@ async fn post_tool_use_and_stop_hooks_run_while_session_start_is_blocked() {
         }))],
     })));
 
-    let mut settled = watch_settled(&cwd, "user");
+    let mut settled = watch_settled(&cwd, "plugin:start-only");
     let session = env.session().await;
     wait_file(&entered, "SessionStart entered").await;
     let note = env.path("work/note.txt");

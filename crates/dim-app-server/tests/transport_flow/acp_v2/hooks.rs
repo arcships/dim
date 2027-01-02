@@ -544,11 +544,14 @@ async fn close_session_and_shutdown_while_gated_do_not_hang() {
     let (server, mut client, _model) = hooks_server(&root).await;
 
     let close_pid = root.join("close-pid");
+    let close_pid_tmp = root.join("close-pid.tmp");
     save_session_start_hook(
         &mut client,
         &format!(
-            "printf '%s' \"$$\" > {}; exec sleep 60",
-            close_pid.display()
+            "printf '%s' \"$$\" > {} && mv {} {}; exec sleep 60",
+            close_pid_tmp.display(),
+            close_pid_tmp.display(),
+            close_pid.display(),
         ),
     )
     .await;
@@ -576,11 +579,14 @@ async fn close_session_and_shutdown_while_gated_do_not_hang() {
     wait_pid_gone(pid, "SessionStart hook killed on session.close").await;
 
     let shutdown_pid = root.join("shutdown-pid");
+    let shutdown_pid_tmp = root.join("shutdown-pid.tmp");
     save_session_start_hook(
         &mut client,
         &format!(
-            "printf '%s' \"$$\" > {}; exec sleep 60",
-            shutdown_pid.display()
+            "printf '%s' \"$$\" > {} && mv {} {}; exec sleep 60",
+            shutdown_pid_tmp.display(),
+            shutdown_pid_tmp.display(),
+            shutdown_pid.display(),
         ),
     )
     .await;
