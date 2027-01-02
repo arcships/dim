@@ -156,6 +156,9 @@ impl Worker {
                 break;
             }
         }
+        for entry in &providers {
+            self.remember_provider_name(&entry.provider_id, &entry.display_name);
+        }
         Ok(providers)
     }
 
@@ -208,6 +211,7 @@ impl Worker {
                     }),
                 )
                 .await?;
+            self.remember_provider_name(&provider_id, &name);
             Ok(format!("Added {name}"))
         }
         .await;
@@ -285,6 +289,7 @@ impl Worker {
                 listing_unsupported = true;
             }
             let updated: ManagementUpdateSummary = self.client.typed("provider.update", json!({"providerId":provider_id,"expectedVersion":expected_version,"patch":patch,"reply":"summary"})).await?;
+            self.remember_provider_name(&updated.info.provider_id, &updated.info.display_name);
             let mut message = format!("{notice} {}", updated.info.display_name);
             match updated.models_listed {
                 Some(ModelsListed::Listed) => message.push_str("; listed its models"),
@@ -355,6 +360,12 @@ impl Worker {
                 json!({"query":query,"after":after}),
             )
             .await?;
+        for row in &page.models {
+            self.remember_provider_name(&row.provider_id, &row.provider_name);
+        }
+        for entry in &page.empty {
+            self.remember_provider_name(&entry.provider_id, &entry.provider_name);
+        }
         let mut empty = page.empty;
         let mut limits = std::collections::BTreeMap::<String, NeedsLimitsProvider>::new();
         let mut unavailable = std::collections::BTreeMap::<String, (String, usize, usize)>::new();
@@ -673,7 +684,8 @@ impl Worker {
         if self.model.is_some() {
             self.model = Some(configuration.clone());
         }
-        self.send(Update::Ready(configuration));
+        self.send_ready(configuration);
+        self.poll_provider_name().await;
     }
 
     pub(super) async fn select_model(
@@ -710,7 +722,8 @@ impl Worker {
             };
             self.model = Some(configuration.clone());
             self.preview = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
+            self.send_ready(configuration);
+            self.poll_provider_name().await;
             self.send(features);
             model
         } else {
@@ -759,7 +772,8 @@ impl Worker {
                 auto_compact_window_explicit: inherited.is_some_and(|(_, explicit)| explicit),
             };
             self.model = Some(configuration.clone());
-            self.send(Update::Ready(configuration));
+            self.send_ready(configuration);
+            self.poll_provider_name().await;
             self.send(features);
             self.context_stale = true;
             updated.model

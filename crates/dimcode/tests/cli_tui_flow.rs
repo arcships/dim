@@ -1936,7 +1936,7 @@ fn repicking_the_current_model_keeps_the_effort() {
     terminal.write(b"/models\r");
     terminal.until("‹ high ›");
     terminal.write(b"\r");
-    terminal.until("test / model · high");
+    terminal.until("Test / model · high");
     terminal.until("Ask anything...");
     let deadline = Instant::now() + PATIENCE;
     let mut calls: Vec<Value> = Vec::new();
